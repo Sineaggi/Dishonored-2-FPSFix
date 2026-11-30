@@ -8582,21 +8582,42 @@ bool WriteCorrectedEmitterPose(unsigned char* model, const std::array<float, 12>
 // True when the placed model is still listed by its own world. The world is
 // only read if it flushed a moment ago (worlds are flushed on the thread that
 // runs the camera hook), and the model itself is not touched.
-bool ScreenPlacementModelLive(const ScreenParticlePlacement& placement) {
-    if (placement.generation != g_sourceWorldGeneration.load(std::memory_order_acquire) ||
-        !SourceWorldFlushedWithin(placement.world, kSourceWorldLiveSeconds)) {
-        return false;
+enum class ScreenPlacementState { Live, OtherGeneration, WorldNotFlushed, NoWorldView, NotListed };
+
+ScreenPlacementState ScreenPlacementModelLive(const ScreenParticlePlacement& placement) {
+    if (placement.generation != g_sourceWorldGeneration.load(std::memory_order_acquire)) {
+        return ScreenPlacementState::OtherGeneration;
+    }
+    if (!SourceWorldFlushedWithin(placement.world, kSourceWorldLiveSeconds)) {
+        return ScreenPlacementState::WorldNotFlushed;
     }
     SourceWorldView view{};
-    return ResolveSourceWorldView(placement.world, view) &&
-           SourceModelRegistered(view, placement.model, placement.handle);
+    if (!ResolveSourceWorldView(placement.world, view)) {
+        return ScreenPlacementState::NoWorldView;
+    }
+    return SourceModelRegistered(view, placement.model, placement.handle)
+        ? ScreenPlacementState::Live
+        : ScreenPlacementState::NotListed;
 }
 
-void NoteDroppedScreenPlacement(const char* reason) {
-    static std::atomic<int> logged{0};
-    if (logged.fetch_add(1) < 8) {
-        Log("Screen particles: dropped a placement without touching its model (%s).", reason);
+// Counts per outcome, logged every 10 s while there are placements, so a drop
+// of live particles shows up as drops without corrections.
+void NoteScreenPlacementOutcome(ScreenPlacementState state) {
+    static std::array<std::uint64_t, 5> counts{};  // camera thread only
+    static std::uint64_t lastLog = 0;
+    ++counts[static_cast<std::size_t>(state)];
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    const std::uint64_t now = ReadPerformanceCounter();
+    if (lastLog != 0 && now - lastLog < static_cast<std::uint64_t>(frequency.QuadPart) * 10) {
+        return;
     }
+    lastLog = now;
+    Log("Screen particles: placements live=%llu; dropped untouched: generation=%llu "
+        "world-not-flushed=%llu no-world-view=%llu not-listed=%llu (totals).",
+        static_cast<unsigned long long>(counts[0]), static_cast<unsigned long long>(counts[1]),
+        static_cast<unsigned long long>(counts[2]), static_cast<unsigned long long>(counts[3]),
+        static_cast<unsigned long long>(counts[4]));
 }
 
 void RefreshScreenParticlesForCamera(const Transform& predicted) {
@@ -8618,8 +8639,9 @@ void RefreshScreenParticlesForCamera(const Transform& predicted) {
             placement = ScreenParticlePlacement{};  // no longer placed: possibly freed
             continue;
         }
-        if (!ScreenPlacementModelLive(placement)) {
-            NoteDroppedScreenPlacement("its world no longer lists it");
+        const ScreenPlacementState state = ScreenPlacementModelLive(placement);
+        NoteScreenPlacementOutcome(state);
+        if (state != ScreenPlacementState::Live) {
             placement = ScreenParticlePlacement{};
             continue;
         }
