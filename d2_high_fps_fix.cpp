@@ -7500,18 +7500,95 @@ SRWLOCK g_sourceDirtyLock = SRWLOCK_INIT;
 // Each entry records the world the model belonged to at MarkDirty time, while
 // the model was certainly alive, so the flush never reads a model that may
 // have been deleted since.
+// The handle lets the flush look the model up in the world's live list without
+// touching the model, and the generation drops entries from before a level change.
 struct SourceDirtyEntry {
     void* model;
     void* world;
     std::uint32_t deferrals;
+    std::uint16_t handle;
+    std::uint64_t generation;
 };
+
+// What a flush may look up: the model pointer is only an identity until the
+// world's live list confirms it.
+struct SourceDirtyModel {
+    void* model;
+    std::uint16_t handle;
+};
+
+// World generation. Several render worlds can be alive and flush in turn, so a
+// level change is the first flush of a world that has not flushed recently,
+// not merely a different world than last time. Engine pointers stored across
+// frames record the generation and are ignored once it has moved on. This is
+// a second line of defence: the live list of the pointer's own world decides.
+constexpr double kSourceWorldForgetSeconds = 2.0;
+constexpr double kSourceWorldLiveSeconds = 0.25;
+std::atomic<std::uint64_t> g_sourceWorldGeneration{1};
+
+struct SourceWorldSeen {
+    void* world = nullptr;
+    std::uint64_t lastFlush = 0;
+};
+SRWLOCK g_sourceWorldsLock = SRWLOCK_INIT;
+std::array<SourceWorldSeen, 8> g_sourceWorlds{};
+
+// Flush thread. Returns true when this flush starts a new generation.
+bool NoteSourceWorldFlush(void* world) {
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    const std::uint64_t now = ReadPerformanceCounter();
+    const auto forget = static_cast<std::uint64_t>(
+        static_cast<double>(frequency.QuadPart) * kSourceWorldForgetSeconds);
+    AcquireSRWLockExclusive(&g_sourceWorldsLock);
+    SourceWorldSeen* slot = nullptr;
+    SourceWorldSeen* oldest = &g_sourceWorlds[0];
+    for (SourceWorldSeen& seen : g_sourceWorlds) {
+        if (seen.world == world) {
+            slot = &seen;
+            break;
+        }
+        if (seen.lastFlush < oldest->lastFlush) {
+            oldest = &seen;
+        }
+    }
+    const bool changed = slot == nullptr || now - slot->lastFlush > forget;
+    if (slot == nullptr) {
+        slot = oldest;
+        slot->world = world;
+    }
+    slot->lastFlush = now;
+    ReleaseSRWLockExclusive(&g_sourceWorldsLock);
+    if (changed) {
+        g_sourceWorldGeneration.fetch_add(1, std::memory_order_acq_rel);
+    }
+    return changed;
+}
+
+bool SourceWorldFlushedWithin(const void* world, double seconds) {
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    const std::uint64_t now = ReadPerformanceCounter();
+    const auto limit = static_cast<std::uint64_t>(
+        static_cast<double>(frequency.QuadPart) * seconds);
+    bool recent = false;
+    AcquireSRWLockShared(&g_sourceWorldsLock);
+    for (const SourceWorldSeen& seen : g_sourceWorlds) {
+        if (seen.world == world && world != nullptr) {
+            recent = now - seen.lastFlush <= limit;
+            break;
+        }
+    }
+    ReleaseSRWLockShared(&g_sourceWorldsLock);
+    return recent;
+}
 // Entries waiting for a world that is never flushed again (unloaded) are
 // discarded after this many foreign flushes.
 constexpr std::uint32_t kSourceMaximumDirtyDeferrals = 600;
 std::vector<SourceDirtyEntry> g_sourceDirty;
 std::vector<SourceDirtyEntry> g_sourceDirtyPending;
 std::vector<SourceDirtyEntry> g_sourceDirtyDeferred;
-std::vector<void*> g_sourceDirtyScratch;
+std::vector<SourceDirtyModel> g_sourceDirtyScratch;
 bool g_sourceDirtyOverflowed = false;
 
 struct SourceTrack {
@@ -7695,7 +7772,8 @@ void RestoreAndDropSourceTrack(SourceTrack& track, bool registered) {
     ++g_sourceCounters.drops;
 }
 
-void CollectSourceDirtyModels(void* world, std::vector<void*>& output, bool& overflowed) {
+void CollectSourceDirtyModels(void* world, std::vector<SourceDirtyModel>& output,
+                              bool& overflowed) {
     g_sourceDirtyPending.clear();
     AcquireSRWLockExclusive(&g_sourceDirtyLock);
     g_sourceDirtyPending.swap(g_sourceDirty);
@@ -7706,17 +7784,27 @@ void CollectSourceDirtyModels(void* world, std::vector<void*>& output, bool& ove
     // Models of another world wait for that world's flush.
     g_sourceDirtyDeferred.clear();
     output.clear();
+    const std::uint64_t generation = g_sourceWorldGeneration.load(std::memory_order_acquire);
     for (const SourceDirtyEntry& entry : g_sourceDirtyPending) {
         if (entry.world == world) {
-            output.push_back(entry.model);
-        } else if (entry.world != nullptr &&
+            output.push_back({entry.model, entry.handle});
+        } else if (entry.world != nullptr && entry.generation == generation &&
                    entry.deferrals < kSourceMaximumDirtyDeferrals) {
-            g_sourceDirtyDeferred.push_back({entry.model, entry.world,
-                                             entry.deferrals + 1});
+            g_sourceDirtyDeferred.push_back({entry.model, entry.world, entry.deferrals + 1,
+                                             entry.handle, entry.generation});
         }
     }
-    std::sort(output.begin(), output.end());
-    output.erase(std::unique(output.begin(), output.end()), output.end());
+    // One entry per model. Stable, reversed first: the latest handle wins.
+    std::reverse(output.begin(), output.end());
+    std::stable_sort(output.begin(), output.end(),
+                     [](const SourceDirtyModel& left, const SourceDirtyModel& right) {
+                         return std::less<void*>{}(left.model, right.model);
+                     });
+    output.erase(std::unique(output.begin(), output.end(),
+                             [](const SourceDirtyModel& left, const SourceDirtyModel& right) {
+                                 return left.model == right.model;
+                             }),
+                 output.end());
     g_sourceCounters.foreignWorldDirty += g_sourceDirtyDeferred.size();
     if (!g_sourceDirtyDeferred.empty()) {
         AcquireSRWLockExclusive(&g_sourceDirtyLock);
@@ -7792,25 +7880,31 @@ bool SourceModelCommittedRecently(const void* model) {
     return recent;
 }
 
+// handle was read while the model was alive; the model itself is not touched
+// until the world's live list confirms that it still is.
 SourceTrack* RegisterSourceDirtyModel(const SourceWorldView& view, void* model,
-                                      bool worldActive, bool handsActive) {
+                                      std::uint16_t handle, bool worldActive,
+                                      bool handsActive) {
     SourceTrack* existing = FindSourceTrack(model);
     if (existing != nullptr) {
-        existing->dirty = true;
-        return existing;
+        if (existing->world == view.world &&
+            SourceModelRegistered(view, model, existing->handle)) {
+            existing->dirty = true;
+            return existing;
+        }
+        // Deleted, or its address now belongs to something else.
+        *existing = {};
+        ++g_sourceCounters.deadTracks;
+    }
+    if (!SourceModelRegistered(view, model, handle)) {
+        ++g_sourceCounters.ineligible;
+        return nullptr;
     }
     if (!SourceModelCommittedRecently(model)) {
         ++g_sourceCounters.firstCommits;
         return nullptr;
     }
     if (!IsReadableMemory(model, kRenderModelSize)) {
-        return nullptr;
-    }
-    std::uint16_t handle = 0;
-    memcpy(&handle, static_cast<unsigned char*>(model) + kRenderModelHandleOffset,
-           sizeof(handle));
-    if (!SourceModelRegistered(view, model, handle)) {
-        ++g_sourceCounters.ineligible;
         return nullptr;
     }
     const void* owner = nullptr;
@@ -7856,13 +7950,16 @@ SourceTrack* RegisterSourceDirtyModel(const SourceWorldView& view, void* model,
 }
 
 void RegisterSourceDirtyModels(const SourceWorldView& view,
-                               const std::vector<void*>& dirty,
+                               const std::vector<SourceDirtyModel>& dirty,
                                bool worldActive, bool handsActive) {
-    for (void* model : dirty) {
-        if (SourceModelIsFirstPerson(model)) {
+    for (const SourceDirtyModel& entry : dirty) {
+        void* const model = entry.model;
+        if (SourceModelRegistered(view, model, entry.handle) &&
+            SourceModelIsFirstPerson(model)) {
             ++g_sourceCounters.handsDirty;
         }
-        if (RegisterSourceDirtyModel(view, model, worldActive, handsActive) == nullptr) {
+        if (RegisterSourceDirtyModel(view, model, entry.handle, worldActive, handsActive) ==
+            nullptr) {
             continue;
         }
         // The flush commits the linked model with its owner's flags without
@@ -7875,8 +7972,21 @@ void RegisterSourceDirtyModels(const SourceWorldView& view,
             continue;
         }
         ++g_sourceCounters.linkedCandidates;
-        const bool known = FindSourceTrack(linked) != nullptr;
-        if (RegisterSourceDirtyModel(view, linked, worldActive, handsActive) != nullptr &&
+        const SourceTrack* const linkedTrack = FindSourceTrack(linked);
+        const bool known = linkedTrack != nullptr;
+        // An untracked linked model's handle has to come from the model. Its
+        // owner is alive and links it, and the live list still has the last word.
+        std::uint16_t linkedHandle = 0;
+        if (known) {
+            linkedHandle = linkedTrack->handle;
+        } else if (IsReadableMemory(linked, kRenderModelSize)) {
+            memcpy(&linkedHandle, static_cast<unsigned char*>(linked) + kRenderModelHandleOffset,
+                   sizeof(linkedHandle));
+        } else {
+            continue;
+        }
+        if (RegisterSourceDirtyModel(view, linked, linkedHandle, worldActive, handsActive) !=
+                nullptr &&
             !known) {
             ++g_sourceCounters.linkedTracksCreated;
         }
@@ -8205,8 +8315,11 @@ void RegisterScreenParticleModels(const SourceWorldView& view) {
         SourceTrack* existing = FindSourceTrack(model);
         if (existing != nullptr) {
             if (!existing->screenParticle) {
-                // Previously tracked as something else: hand it over.
-                RestoreAndDropSourceTrack(*existing, true);
+                // Previously tracked as something else: hand it over. Only a
+                // model this world still lists may be written to.
+                RestoreAndDropSourceTrack(
+                    *existing, existing->world == view.world &&
+                                   SourceModelRegistered(view, model, existing->handle));
             } else {
                 continue;
             }
@@ -8330,6 +8443,9 @@ struct ScreenParticlePlacement {
     std::array<float, 12> base{};
     std::array<float, 12> written{};
     std::uint64_t placedCounter = 0;  // QPC time of the placement
+    void* world = nullptr;
+    std::uint16_t handle = 0;
+    std::uint64_t generation = 0;
 };
 SRWLOCK g_screenPlacementLock = SRWLOCK_INIT;
 std::array<ScreenParticlePlacement, 8> g_screenPlacements{};
@@ -8422,6 +8538,9 @@ void CorrectEmitterPoseNow(unsigned char* model, void* placementContext) {
     slot->base = base;
     slot->written = written;
     slot->placedCounter = ReadPerformanceCounter();
+    memcpy(&slot->world, model + kRenderModelWorldOffset, sizeof(slot->world));
+    memcpy(&slot->handle, model + kRenderModelHandleOffset, sizeof(slot->handle));
+    slot->generation = g_sourceWorldGeneration.load(std::memory_order_acquire);
     ReleaseSRWLockExclusive(&g_screenPlacementLock);
 }
 
@@ -8460,6 +8579,26 @@ bool WriteCorrectedEmitterPose(unsigned char* model, const std::array<float, 12>
 // calls this after publishing the new predicted camera: each screen particle
 // placed since is moved again from the camera it was placed with onto the
 // camera now being rendered, unless the engine has placed it again meanwhile.
+// True when the placed model is still listed by its own world. The world is
+// only read if it flushed a moment ago (worlds are flushed on the thread that
+// runs the camera hook), and the model itself is not touched.
+bool ScreenPlacementModelLive(const ScreenParticlePlacement& placement) {
+    if (placement.generation != g_sourceWorldGeneration.load(std::memory_order_acquire) ||
+        !SourceWorldFlushedWithin(placement.world, kSourceWorldLiveSeconds)) {
+        return false;
+    }
+    SourceWorldView view{};
+    return ResolveSourceWorldView(placement.world, view) &&
+           SourceModelRegistered(view, placement.model, placement.handle);
+}
+
+void NoteDroppedScreenPlacement(const char* reason) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 8) {
+        Log("Screen particles: dropped a placement without touching its model (%s).", reason);
+    }
+}
+
 void RefreshScreenParticlesForCamera(const Transform& predicted) {
     if (g_screenParticleMode.load(std::memory_order_relaxed) != 3 || !SourceHandsActive()) {
         return;
@@ -8475,9 +8614,17 @@ void RefreshScreenParticlesForCamera(const Transform& predicted) {
             continue;
         }
         auto* model = static_cast<unsigned char*>(placement.model);
-        if (now - placement.placedCounter > maxAge ||
-            !IsReadableMemory(model + kRenderModelOriginOffset, 12 * sizeof(float))) {
+        if (now - placement.placedCounter > maxAge) {
             placement = ScreenParticlePlacement{};  // no longer placed: possibly freed
+            continue;
+        }
+        if (!ScreenPlacementModelLive(placement)) {
+            NoteDroppedScreenPlacement("its world no longer lists it");
+            placement = ScreenParticlePlacement{};
+            continue;
+        }
+        if (!IsReadableMemory(model + kRenderModelOriginOffset, 12 * sizeof(float))) {
+            placement = ScreenParticlePlacement{};
             continue;
         }
         std::array<float, 12> current{};
@@ -8534,7 +8681,7 @@ bool InstallScreenParticleHook() {
 }
 
 void ProcessSourceLevelTracks(void* world, const PresentationContext& context,
-                              bool hasContext, const std::vector<void*>& dirty) {
+                              bool hasContext, const std::vector<SourceDirtyModel>& dirty) {
     SourceWorldView view{};
     if (!ResolveSourceWorldView(world, view)) {
         // Without the model array nothing can be validated; forget this
@@ -8788,7 +8935,11 @@ extern "C" void __fastcall HookRenderModelMarkDirty(void* model, std::uintptr_t 
         AcquireSRWLockExclusive(&g_sourceDirtyLock);
     }
     if (g_sourceDirty.size() < kSourceDirtyCapacity) {
-        g_sourceDirty.push_back({model, world, 0});
+        std::uint16_t handle = 0;
+        memcpy(&handle, static_cast<unsigned char*>(model) + kRenderModelHandleOffset,
+               sizeof(handle));
+        g_sourceDirty.push_back({model, world, 0, handle,
+                                 g_sourceWorldGeneration.load(std::memory_order_acquire)});
     } else if (!g_sourceDirtyOverflowed) {
         g_sourceDirtyOverflowed = true;
         g_sourceDiagnostics.dirtyOverflows.fetch_add(1, std::memory_order_relaxed);
@@ -8855,6 +9006,34 @@ void TryAutoContinueLoadScreen() {
         "without a key press.");
 }
 
+void ForgetPauseMenu();
+
+// A world started flushing that had not flushed recently: a level change. The
+// tracks of worlds that stopped flushing are forgotten without touching their
+// models; a world that is still alive keeps its tracks (its live list checks
+// them every flush, and forgetting them would leave the matrices they wrote).
+void HandleSourceWorldChange(void* world) {
+    std::uint64_t dropped = 0;
+    for (std::uint32_t index : g_sourceActive) {
+        SourceTrack& track = g_sourceTracks[index];
+        if (track.model != nullptr && track.world != world &&
+            !SourceWorldFlushedWithin(track.world, kSourceWorldLiveSeconds)) {
+            track = {};
+            ++dropped;
+            ++g_sourceCounters.deadTracks;
+        }
+    }
+    CompactSourceTrackList();
+    ClearScreenParticleState("render world change");
+    ForgetPauseMenu();
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 64) {
+        Log("Render world change: generation %llu, forgot %llu tracks of worlds that stopped "
+            "flushing.", static_cast<unsigned long long>(g_sourceWorldGeneration.load()),
+            static_cast<unsigned long long>(dropped));
+    }
+}
+
 extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argument) {
     if (g_sourceFlushInProgress.exchange(true, std::memory_order_acq_rel)) {
         // Nested or concurrent flush: the track table is single-threaded.
@@ -8887,6 +9066,9 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
         g_sourceLastFlushSimulationTime = context.simulationTime;
     }
 
+    if (NoteSourceWorldFlush(world)) {
+        HandleSourceWorldChange(world);
+    }
     bool overflowed = false;
     g_sourceDirtyScratch.clear();
     CollectSourceDirtyModels(world, g_sourceDirtyScratch, overflowed);
@@ -11740,6 +11922,10 @@ extern "C" std::uint64_t __fastcall HookPauseShow(void* state, void* second, voi
     return g_originalPauseShow(state, second, third, fourth);
 }
 
+void ForgetPauseMenu() {
+    g_pauseState.store(nullptr, std::memory_order_relaxed);
+}
+
 bool PauseMenuIsOpen() {
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
@@ -11893,6 +12079,15 @@ void UpdateForcedBloodEffect() {
     }
     auto* blood = static_cast<unsigned char*>(g_cameraBlood.load(std::memory_order_relaxed));
     if (blood == nullptr || !IsReadableMemory(blood, kCameraBloodHeavyIdOffset + 4)) {
+        return;
+    }
+    // Shutdown clears the pointer; an object that went away without it, or
+    // whose address was reused, no longer has the camera-blood vtable.
+    std::uintptr_t bloodVtable = 0;
+    memcpy(&bloodVtable, blood, sizeof(bloodVtable));
+    if (bloodVtable != g_executableBase + kSteamCameraBloodVtableRva) {
+        void* expected = blood;
+        g_cameraBlood.compare_exchange_strong(expected, nullptr, std::memory_order_relaxed);
         return;
     }
     const std::uint64_t now = ReadPerformanceCounter();

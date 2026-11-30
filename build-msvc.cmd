@@ -101,6 +101,25 @@ if errorlevel 1 (
   exit /b 1
 )
 
+if not exist "build\stale-pointer-test" mkdir "build\stale-pointer-test"
+cl.exe /nologo /std:c++17 /O2 /EHsc /W4 /DUNICODE /D_UNICODE ^
+  /Fo:"build\stale-pointer-test.obj" ^
+  "stale-pointer-test.cpp" ^
+  /link /OUT:"build\stale-pointer-test\stale-pointer-test.exe" bcrypt.lib user32.lib gdi32.lib
+
+if errorlevel 1 (
+  echo.
+  echo Stale-pointer test build failed.
+  exit /b 1
+)
+
+"build\stale-pointer-test\stale-pointer-test.exe"
+if errorlevel 1 (
+  echo.
+  echo Stale-pointer tests failed.
+  exit /b 1
+)
+
 if not exist "build\layout-profile-test" mkdir "build\layout-profile-test"
 cl.exe /nologo /std:c++17 /O2 /EHsc /W4 /DUNICODE /D_UNICODE ^
   /Fo:"build\layout-profile-test.obj" ^
