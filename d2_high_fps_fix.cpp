@@ -1093,9 +1093,9 @@ void LoadConfiguration() {
     g_enableAdaptiveInterpolation = GetPrivateProfileIntW(
         L"Interpolation", L"AdaptivePerformanceGate", 1, path) != 0;
     g_sourceLevelTransforms = GetPrivateProfileIntW(
-        L"Interpolation", L"SourceLevelTransforms", 0, path) != 0;
+        L"Interpolation", L"SourceLevelTransforms", 1, path) != 0;
     g_sourceLevelWrites = g_sourceLevelTransforms &&
-        GetPrivateProfileIntW(L"Interpolation", L"SourceLevelWrites", 0, path) != 0;
+        GetPrivateProfileIntW(L"Interpolation", L"SourceLevelWrites", 1, path) != 0;
     g_sourceLevelHands = g_sourceLevelWrites &&
         GetPrivateProfileIntW(L"Interpolation", L"SourceLevelHands", 1, path) != 0;
     g_screenParticleMode.store(g_sourceLevelHands
