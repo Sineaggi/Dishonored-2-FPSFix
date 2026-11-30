@@ -20,6 +20,7 @@
 #include <limits>
 #include <vector>
 
+#include "frame_cap.h"
 #include "joint_pose_interpolation.h"
 
 #pragma comment(lib, "bcrypt.lib")
@@ -423,6 +424,7 @@ bool g_f11WasDown = false;
 HANDLE g_telemetryMapping = nullptr;
 bool g_unlockAbove120 = false;
 int g_maxFps = 0;
+bool g_verboseLog = false;
 bool g_stabilizeMouseSensitivity = false;
 bool g_stabilizeFirstPersonHands = false;
 bool g_realTimeTurnPrediction = false;
@@ -1060,6 +1062,50 @@ void Log(const char* format, ...) {
     }
 }
 
+// Repeating measurements and counters; only with VerboseLog=1.
+template <typename... Arguments>
+void LogVerbose(const char* format, Arguments... arguments) {
+    if (g_verboseLog) {
+        Log(format, arguments...);
+    }
+}
+
+// Keeps one previous log instead of letting it grow without limit.
+void RollLogIfLarge() {
+    constexpr LONGLONG kMaximumLogBytes = 8 * 1024 * 1024;
+    wchar_t path[MAX_PATH]{};
+    BuildSiblingPath(path, MAX_PATH, L"d2-high-fps-fix.log");
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &data)) {
+        return;
+    }
+    const LONGLONG size = (static_cast<LONGLONG>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+    if (size > kMaximumLogBytes) {
+        wchar_t old[MAX_PATH]{};
+        BuildSiblingPath(old, MAX_PATH, L"d2-high-fps-fix.old.log");
+        MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING);
+    }
+}
+
+// Luma's frame generation as its ReShade.ini asks for it (it may still fail to start).
+bool LumaFrameGenerationConfigured() {
+    wchar_t path[MAX_PATH]{};
+    BuildSiblingPath(path, MAX_PATH, L"Luma-Dishonored 2.addon");
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    BuildSiblingPath(path, MAX_PATH, L"ReShade.ini");
+    return GetPrivateProfileIntW(L"Luma", L"FrameGenBridge", 0, path) != 0 &&
+           GetPrivateProfileIntW(L"Luma", L"FrameGenDLSSG", 0, path) != 0;
+}
+
+int PrimaryDisplayRefreshRate() {
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    return EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode)
+               ? static_cast<int>(mode.dmDisplayFrequency) : 0;
+}
+
 void LoadConfiguration() {
     wchar_t path[MAX_PATH]{};
     BuildSiblingPath(path, MAX_PATH, L"d2-high-fps-fix.ini");
@@ -1067,7 +1113,16 @@ void LoadConfiguration() {
         L"Fix", L"UnlockAbove120", 0, path) != 0;
     g_maxFps = static_cast<int>(GetPrivateProfileIntW(
         L"Fix", L"MaxFPS", 0, path));
-    if (g_maxFps < 0) {
+    g_verboseLog = GetPrivateProfileIntW(
+        L"Diagnostics", L"VerboseLog", 0, path) != 0;
+    if (g_maxFps == -1) {
+        const int refresh = PrimaryDisplayRefreshRate();
+        const bool frameGeneration = LumaFrameGenerationConfigured();
+        g_maxFps = ResolveAutoFrameCap(refresh, frameGeneration,
+                                       kMinimumMaxFps, kMaximumMaxFps);
+        Log("MaxFPS=-1: %d Hz screen, frame generation %s, cap %d (0 = none).",
+            refresh, frameGeneration ? "configured" : "off", g_maxFps);
+    } else if (g_maxFps < 0) {
         g_maxFps = 0;
     } else if (g_maxFps > 0) {
         g_maxFps = std::max(kMinimumMaxFps, std::min(kMaximumMaxFps, g_maxFps));
@@ -1091,7 +1146,7 @@ void LoadConfiguration() {
     g_interpolateCinematicSkeletons = GetPrivateProfileIntW(
         L"Interpolation", L"CinematicSkeletons", 0, path) != 0;
     g_enableAdaptiveInterpolation = GetPrivateProfileIntW(
-        L"Interpolation", L"AdaptivePerformanceGate", 1, path) != 0;
+        L"Interpolation", L"AdaptivePerformanceGate", 0, path) != 0;
     g_sourceLevelTransforms = GetPrivateProfileIntW(
         L"Interpolation", L"SourceLevelTransforms", 1, path) != 0;
     g_sourceLevelWrites = g_sourceLevelTransforms &&
@@ -3736,7 +3791,7 @@ void MaybeLogWorldTransformDiagnostics(const PresentationContext& context) {
         offset += static_cast<std::size_t>(written);
     }
 
-    Log("World diagnostics frame=%llu: candidates=%llu, exactStatic=%llu, "
+    LogVerbose("World diagnostics frame=%llu: candidates=%llu, exactStatic=%llu, "
         "exactSkinned=%llu, "
         "eligible=%llu, supported=%llu, uniformScaled=%llu, "
         "reflected[supported=%llu moving=%llu adjusted=%llu], moving=%llu, "
@@ -3804,7 +3859,7 @@ void MaybeLogWorldTransformDiagnostics(const PresentationContext& context) {
             g_nonRigidTrackCapacityMissCount.load(std::memory_order_relaxed)),
         observed);
 
-    Log("World cinematic frame=%llu: eligible=%llu adjusted=%llu "
+    LogVerbose("World cinematic frame=%llu: eligible=%llu adjusted=%llu "
         "slowMotionCharacters=%llu.",
         static_cast<unsigned long long>(context.serial),
         static_cast<unsigned long long>(
@@ -3819,7 +3874,7 @@ void MaybeLogWorldTransformDiagnostics(const PresentationContext& context) {
 
     const FirstPersonTransformDiagnostics& firstPerson =
         g_firstPersonTransformDiagnostics;
-    Log("First-person transform frame=%llu: candidates=%llu tracks=%llu "
+    LogVerbose("First-person transform frame=%llu: candidates=%llu tracks=%llu "
         "moving=%llu adjusted=%llu rejected[discontinuity=%llu sameTime=%llu "
         "jump=%llu] capacityMiss=%llu.",
         static_cast<unsigned long long>(context.serial),
@@ -4841,7 +4896,7 @@ void MaybeLogSkeletalDiagnostics(const PresentationContext& context) {
         return;
     }
 
-    Log("Skeletal diagnostics frame=%llu: calls=%llu exactSkinned=%llu "
+    LogVerbose("Skeletal diagnostics frame=%llu: calls=%llu exactSkinned=%llu "
         "eligible[world=%llu firstPerson=%llu] pending=%llu "
         "timeSamples=%llu changed=%llu "
         "palettes[rigid=%llu nonRigid=%llu] tracks=%llu pairs=%llu "
@@ -4937,7 +4992,7 @@ void MaybeLogSkeletalDiagnostics(const PresentationContext& context) {
         static_cast<unsigned long long>(
             g_skeletalTrackCapacityMissCount.load(std::memory_order_relaxed)));
 
-    Log("Skeletal scope frame=%llu: pairs[world=%llu firstPerson=%llu] "
+    LogVerbose("Skeletal scope frame=%llu: pairs[world=%llu firstPerson=%llu] "
         "prepared[world=%llu firstPerson=%llu] "
         "adjusted[world=%llu firstPerson=%llu] "
         "forced[world=%llu firstPerson=%llu] "
@@ -4987,7 +5042,7 @@ void MaybeLogSkeletalDiagnostics(const PresentationContext& context) {
             g_skeletalDiagnostics.firstPersonUploadGapMore.load(
                 std::memory_order_relaxed)));
 
-    Log("Skeletal cinematic frame=%llu: eligible=%llu pairs=%llu "
+    LogVerbose("Skeletal cinematic frame=%llu: eligible=%llu pairs=%llu "
         "prepared=%llu adjusted=%llu forced=%llu frames=%llu "
         "slowMotionCharacters=%llu.",
         static_cast<unsigned long long>(context.serial),
@@ -5019,7 +5074,7 @@ void MaybeLogSkeletalDiagnostics(const PresentationContext& context) {
         CollectSkeletalTrackReports(reports, pendingCount);
     for (std::size_t index = 0; index < reportCount; ++index) {
         const SkeletalTrackReport& report = reports[index];
-        Log("Skeletal track frame=%llu scope=%s id=%llu model=%p ownerKey=%p "
+        LogVerbose("Skeletal track frame=%llu scope=%s id=%llu model=%p ownerKey=%p "
             "asset=%p "
             "palette=%p joints=%u padded=%u delta[samples=%llu changes=%llu] "
             "interpolated[delta=%llu total=%llu] "
@@ -5051,7 +5106,7 @@ void MaybeLogSkeletalDiagnostics(const PresentationContext& context) {
             report.nonRigidDeterminant);
     }
     if (pendingCount > reportCount) {
-        Log("Skeletal track frame=%llu: reported %llu of %llu changed tracks; "
+        LogVerbose("Skeletal track frame=%llu: reported %llu of %llu changed tracks; "
             "remaining tracks carry forward.",
             static_cast<unsigned long long>(context.serial),
             static_cast<unsigned long long>(reportCount),
@@ -8613,7 +8668,7 @@ void NoteScreenPlacementOutcome(ScreenPlacementState state) {
         return;
     }
     lastLog = now;
-    Log("Screen particles: placements live=%llu; dropped untouched: generation=%llu "
+    LogVerbose("Screen particles: placements live=%llu; dropped untouched: generation=%llu "
         "world-not-flushed=%llu no-world-view=%llu not-listed=%llu (totals).",
         static_cast<unsigned long long>(counts[0]), static_cast<unsigned long long>(counts[1]),
         static_cast<unsigned long long>(counts[2]), static_cast<unsigned long long>(counts[3]),
@@ -8865,7 +8920,7 @@ void MaybeLogSourceLevelDiagnostics(std::uint64_t serial) {
     const unsigned long long flushes =
         delta(current.plain.flushCalls, last.plain.flushCalls);
     const double perFlush = flushes != 0 ? 1.0 / static_cast<double>(flushes) : 0.0;
-    Log("Source-level %.2fs: frames=%llu flushes=%llu (%.2f/frame, with tick=%llu) "
+    LogVerbose("Source-level %.2fs: frames=%llu flushes=%llu (%.2f/frame, with tick=%llu) "
         "markDirty=%llu transform=%llu offFlushThread=%llu uniqueDirty/flush=%.1f "
         "foreignWorld=%llu overflows=%llu lockContended=%llu poseLockContended=%llu; renderer first call after-flush=%llu "
         "before-flush=%llu during-flush=%llu; threads flush=%lu renderer=%lu; per flush "
@@ -12718,6 +12773,7 @@ DWORD WINAPI InstallThread(void*) {
     if (g_executableBase == 0) {
         return 0;
     }
+    RollLogIfLarge();
     LoadConfiguration();
     // Before the layout check: the game creates its swap chain during startup.
     if (g_presentMode == 2 || g_presentMode == 3) {

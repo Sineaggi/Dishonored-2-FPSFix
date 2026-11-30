@@ -120,6 +120,25 @@ if errorlevel 1 (
   exit /b 1
 )
 
+if not exist "build\frame-cap-test" mkdir "build\frame-cap-test"
+cl.exe /nologo /std:c++17 /O2 /EHsc /W4 /DUNICODE /D_UNICODE ^
+  /Fo:"build\frame-cap-test.obj" ^
+  "frame-cap-test.cpp" ^
+  /link /OUT:"build\frame-cap-test\frame-cap-test.exe" bcrypt.lib user32.lib gdi32.lib
+
+if errorlevel 1 (
+  echo.
+  echo Frame-cap test build failed.
+  exit /b 1
+)
+
+"build\frame-cap-test\frame-cap-test.exe"
+if errorlevel 1 (
+  echo.
+  echo Frame-cap tests failed.
+  exit /b 1
+)
+
 if not exist "build\layout-profile-test" mkdir "build\layout-profile-test"
 cl.exe /nologo /std:c++17 /O2 /EHsc /W4 /DUNICODE /D_UNICODE ^
   /Fo:"build\layout-profile-test.obj" ^
