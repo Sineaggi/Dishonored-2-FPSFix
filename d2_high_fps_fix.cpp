@@ -494,6 +494,10 @@ struct Transform;
 void NoteCameraOrigins(const Transform& raw, const Transform& output);
 void NoteCameraCutCopyView(const void* source, const Transform& raw);
 void InstallCameraCutLogHooks();
+void InstallModelLifetimeHooks();
+bool PurgeFreedModels();
+bool ModelFreedSincePurge(const void* model);
+extern bool g_modelLifetimeHooks;
 extern bool g_cameraCutLog;
 void RefreshScreenParticlesForCamera(const Transform& predicted);
 void ToggleForcedBloodEffect();
@@ -1162,6 +1166,8 @@ void LoadConfiguration() {
     g_renderWorldExportEnabled = GetPrivateProfileIntW(
         L"Interpolation", L"RenderWorldExport", 1, path) != 0;
     g_cameraCutLog = GetPrivateProfileIntW(L"Diagnostics", L"CameraCutLog", 0, path) != 0;
+    g_modelLifetimeHooks = GetPrivateProfileIntW(
+        L"Interpolation", L"ModelLifetimeHooks", 1, path) != 0;
     g_renderWorldExportLog = g_renderWorldExportEnabled && GetPrivateProfileIntW(
         L"Interpolation", L"RenderWorldExportLog", 0, path) != 0;
     g_sourceLevelHands = g_sourceLevelWrites &&
@@ -8708,6 +8714,10 @@ void RefreshScreenParticlesForCamera(const Transform& predicted) {
             placement = ScreenParticlePlacement{};  // no longer placed: possibly freed
             continue;
         }
+        if (ModelFreedSincePurge(placement.model)) {
+            placement = ScreenParticlePlacement{};  // freed since the last flush
+            continue;
+        }
         const ScreenPlacementState state = ScreenPlacementModelLive(placement);
         NoteScreenPlacementOutcome(state);
         if (state != ScreenPlacementState::Live) {
@@ -9224,6 +9234,16 @@ void ClearRenderWorldExport() {
     g_rwMoved.clear();
 }
 
+// Flush thread: freed models' slots are marked so the next snapshot reports
+// them removed even when the same address is back in the same slot.
+void ForgetRenderWorldExportModels(const std::vector<void*>& freedSorted) {
+    for (void*& seen : g_rwSlotPointer) {
+        if (seen != nullptr && std::binary_search(freedSorted.begin(), freedSorted.end(), seen)) {
+            seen = reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+        }
+    }
+}
+
 // Fills an entry from a model the live list holds right now.
 bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
     std::uintptr_t vtable = 0;
@@ -9520,6 +9540,7 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
     const std::uint64_t engineStart = ReadPerformanceCounter();
     g_originalRenderWorldFlush(world, argument);
     const std::uint64_t engineEnd = ReadPerformanceCounter();
+    const bool worldFreed = PurgeFreedModels();
     if (hasContext) {
         g_sourceLastFlushSerial.store(context.serial, std::memory_order_release);
     }
@@ -9532,7 +9553,7 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
         g_sourceLastFlushSimulationTime = context.simulationTime;
     }
 
-    const bool worldRestarted = NoteSourceWorldFlush(world);
+    const bool worldRestarted = NoteSourceWorldFlush(world) || worldFreed;
     if (worldRestarted) {
         HandleSourceWorldChange(world);
     }
@@ -12539,6 +12560,196 @@ void InstallCameraCutLogHooks() {
     Log("CameraCutLog: logging camera-cut signals (view, flag, teleport, mode, guess).");
 }
 
+// ---------------------------------------------------------------------------
+// Model lifetime (ModelLifetimeHooks). The base render-model destructor
+// 0x233FF0 (every model class ends in it) records each freed model, and
+// FreeWorld 0x239790 / the world destructor 0x238380 mark a whole world gone.
+// The flush hook then forgets every freed model before anything is read again,
+// so a freed address that comes back as a new model (often at the same handle,
+// since AddModel takes the lowest free slot) is never mistaken for the old one.
+// A same-map load keeps the world object and refills it, which the world
+// pointer alone cannot see. See lifetime-findings.md. Steam only.
+// ---------------------------------------------------------------------------
+
+bool g_modelLifetimeHooks = true;
+bool g_modelLifetimeInstalled = false;
+
+constexpr std::uintptr_t kSteamModelBaseDestructorRva = 0x233FF0;
+constexpr unsigned char kSteamModelBaseDestructorBytes[] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30,
+    0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF,
+};
+constexpr std::uintptr_t kSteamFreeWorldRva = 0x239790;
+constexpr unsigned char kSteamFreeWorldBytes[] = {
+    0x40, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x40,
+    0x48, 0xC7, 0x44, 0x24, 0x30, 0xFE, 0xFF, 0xFF, 0xFF,
+};
+constexpr std::uintptr_t kSteamWorldDestructorRva = 0x238380;
+constexpr unsigned char kSteamWorldDestructorBytes[] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40,
+    0x48, 0xC7, 0x44, 0x24, 0x30, 0xFE, 0xFF, 0xFF, 0xFF,
+};
+
+using ThisCallFn = void*(__fastcall*)(void*);
+ThisCallFn g_originalModelBaseDestructor = nullptr;
+ThisCallFn g_originalFreeWorld = nullptr;
+ThisCallFn g_originalWorldDestructor = nullptr;
+
+SRWLOCK g_freedModelsLock = SRWLOCK_INIT;
+std::vector<void*> g_freedModels;        // since the last purge, any thread
+std::vector<void*> g_freedModelsScratch;  // flush thread
+std::atomic<std::uint64_t> g_worldFreeSerial{0};
+std::uint64_t g_worldFreeSerialSeen = 0;  // flush thread
+std::atomic<std::uint64_t> g_freedModelCount{0};
+
+extern "C" void* __fastcall HookModelBaseDestructor(void* model) {
+    // Only models a world registered matter: those can sit in our tables.
+    void* world = nullptr;
+    memcpy(&world, static_cast<unsigned char*>(model) + kRenderModelWorldOffset, sizeof(world));
+    if (world != nullptr) {
+        AcquireSRWLockExclusive(&g_freedModelsLock);
+        g_freedModels.push_back(model);
+        ReleaseSRWLockExclusive(&g_freedModelsLock);
+        g_freedModelCount.fetch_add(1, std::memory_order_relaxed);
+    }
+    return g_originalModelBaseDestructor(model);
+}
+
+void NoteWorldFreed(void* world, const char* what) {
+    // Entries recorded under the old generation are ignored from now on
+    // (dirty list, screen placements); tracks are dropped at the next flush.
+    g_sourceWorldGeneration.fetch_add(1, std::memory_order_acq_rel);
+    g_worldFreeSerial.fetch_add(1, std::memory_order_acq_rel);
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 64) {
+        Log("Render world %p: %s; every model of it is forgotten (generation %llu).", world,
+            what, static_cast<unsigned long long>(g_sourceWorldGeneration.load()));
+    }
+    if (g_cameraCutLog) {
+        LogCameraCut("CameraCut world: serial %llu, %s on world %p.", CutSerial(), what, world);
+    }
+}
+
+extern "C" void* __fastcall HookFreeWorld(void* world) {
+    NoteWorldFreed(world, "FreeWorld");
+    return g_originalFreeWorld(world);
+}
+
+extern "C" void* __fastcall HookWorldDestructor(void* world) {
+    NoteWorldFreed(world, "destructor");
+    return g_originalWorldDestructor(world);
+}
+
+// True when model was freed since the last purge. Any thread.
+bool ModelFreedSincePurge(const void* model) {
+    if (!g_modelLifetimeInstalled) {
+        return false;
+    }
+    AcquireSRWLockShared(&g_freedModelsLock);
+    const bool freed = std::find(g_freedModels.begin(), g_freedModels.end(), model) !=
+                       g_freedModels.end();
+    ReleaseSRWLockShared(&g_freedModelsLock);
+    return freed;
+}
+
+void ForgetRenderWorldExportModels(const std::vector<void*>& freedSorted);
+
+// Flush thread, right after the engine flush (which deletes the models it
+// retired) and before anything stored is read again. Returns true when a whole
+// render world was freed since the last call.
+bool PurgeFreedModels() {
+    if (!g_modelLifetimeInstalled) {
+        return false;
+    }
+    const std::uint64_t worldFrees = g_worldFreeSerial.load(std::memory_order_acquire);
+    const bool worldFreed = worldFrees != g_worldFreeSerialSeen;
+    if (worldFreed) {
+        g_worldFreeSerialSeen = worldFrees;
+        std::uint64_t dropped = 0;
+        for (std::uint32_t index : g_sourceActive) {
+            SourceTrack& track = g_sourceTracks[index];
+            if (track.model != nullptr) {
+                track = {};
+                ++dropped;
+                ++g_sourceCounters.deadTracks;
+            }
+        }
+        CompactSourceTrackList();
+        ClearScreenParticleState("render world freed");
+        Log("Render world freed: forgot %llu tracks.", static_cast<unsigned long long>(dropped));
+    }
+    g_freedModelsScratch.clear();
+    AcquireSRWLockExclusive(&g_freedModelsLock);
+    g_freedModelsScratch.swap(g_freedModels);
+    ReleaseSRWLockExclusive(&g_freedModelsLock);
+    if (g_freedModelsScratch.empty()) {
+        return worldFreed;
+    }
+    std::sort(g_freedModelsScratch.begin(), g_freedModelsScratch.end());
+    g_freedModelsScratch.erase(
+        std::unique(g_freedModelsScratch.begin(), g_freedModelsScratch.end()),
+        g_freedModelsScratch.end());
+    const auto freed = [](const void* model) {
+        return std::binary_search(g_freedModelsScratch.begin(), g_freedModelsScratch.end(),
+                                  const_cast<void*>(model));
+    };
+    bool compact = false;
+    for (std::uint32_t index : g_sourceActive) {
+        SourceTrack& track = g_sourceTracks[index];
+        if (track.model != nullptr && freed(track.model)) {
+            track = {};  // freed: never written back or read
+            ++g_sourceCounters.deadTracks;
+            compact = true;
+        }
+    }
+    if (compact) {
+        CompactSourceTrackList();
+    }
+    AcquireSRWLockExclusive(&g_sourceDirtyLock);
+    g_sourceDirty.erase(std::remove_if(g_sourceDirty.begin(), g_sourceDirty.end(),
+                                       [&](const SourceDirtyEntry& entry) {
+                                           return freed(entry.model);
+                                       }),
+                        g_sourceDirty.end());
+    ReleaseSRWLockExclusive(&g_sourceDirtyLock);
+    AcquireSRWLockExclusive(&g_screenPlacementLock);
+    for (ScreenParticlePlacement& placement : g_screenPlacements) {
+        if (placement.model != nullptr && freed(placement.model)) {
+            placement = ScreenParticlePlacement{};
+        }
+    }
+    ReleaseSRWLockExclusive(&g_screenPlacementLock);
+    ForgetRenderWorldExportModels(g_freedModelsScratch);
+    return worldFreed;
+}
+
+void InstallModelLifetimeHooks() {
+    if (!g_modelLifetimeHooks || g_layout != &kSteamLayout || !g_sourceLevelInstalled) {
+        return;
+    }
+    void* original = nullptr;
+    if (!InstallInlineHook(kSteamModelBaseDestructorRva, kSteamModelBaseDestructorBytes,
+                           sizeof(kSteamModelBaseDestructorBytes),
+                           reinterpret_cast<const void*>(&HookModelBaseDestructor), &original,
+                           "render-model destructor")) {
+        return;
+    }
+    g_originalModelBaseDestructor = reinterpret_cast<ThisCallFn>(original);
+    if (InstallInlineHook(kSteamFreeWorldRva, kSteamFreeWorldBytes, sizeof(kSteamFreeWorldBytes),
+                          reinterpret_cast<const void*>(&HookFreeWorld), &original,
+                          "render-world FreeWorld")) {
+        g_originalFreeWorld = reinterpret_cast<ThisCallFn>(original);
+    }
+    if (InstallInlineHook(kSteamWorldDestructorRva, kSteamWorldDestructorBytes,
+                          sizeof(kSteamWorldDestructorBytes),
+                          reinterpret_cast<const void*>(&HookWorldDestructor), &original,
+                          "render-world destructor")) {
+        g_originalWorldDestructor = reinterpret_cast<ThisCallFn>(original);
+    }
+    g_modelLifetimeInstalled = true;
+}
+
+
 // Pause menu. Its DevGUI button is gone from the retail ActionScript, but the
 // exe's "DevGUI" callback (0x78F140) still closes the pause state and runs
 // devgui 1. The pause state's show method (vtable slot 0x1C61678 -> 0x78F170)
@@ -13374,6 +13585,7 @@ DWORD WINAPI InstallThread(void*) {
             InstallScreenParticleHook();
         }
         InstallCameraCutLogHooks();
+        InstallModelLifetimeHooks();
         // In source mode both the world and first-person layers run after the
         // flush; the per-draw hook is kept only for the A/B comparison.
         const bool perDrawNeeded =
