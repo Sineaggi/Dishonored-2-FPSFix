@@ -513,6 +513,11 @@ bool g_sourceLevelInstalled = false;
 // AutoContinueLoadScreen without SourceLevelTransforms: only the render-world
 // flush slot is hooked, and the hook does nothing but the load-screen check.
 bool g_flushHookOnly = false;
+// D2RW_GetSnapshot export for other mods (RenderWorldExport).
+bool g_renderWorldExportEnabled = true;
+// RenderWorldExportLog: builds the snapshot without a reader and logs its
+// counts once per second (for testing the export).
+bool g_renderWorldExportLog = false;
 std::atomic<bool> g_sourceLevelRuntimeEnabled{true};
 std::atomic<std::uint64_t> g_abSourceFlushTicks{0};
 std::atomic<std::uint64_t> g_abSourceFlushOriginalTicks{0};
@@ -1151,6 +1156,10 @@ void LoadConfiguration() {
         L"Interpolation", L"SourceLevelTransforms", 1, path) != 0;
     g_sourceLevelWrites = g_sourceLevelTransforms &&
         GetPrivateProfileIntW(L"Interpolation", L"SourceLevelWrites", 1, path) != 0;
+    g_renderWorldExportEnabled = GetPrivateProfileIntW(
+        L"Interpolation", L"RenderWorldExport", 1, path) != 0;
+    g_renderWorldExportLog = g_renderWorldExportEnabled && GetPrivateProfileIntW(
+        L"Interpolation", L"RenderWorldExportLog", 0, path) != 0;
     g_sourceLevelHands = g_sourceLevelWrites &&
         GetPrivateProfileIntW(L"Interpolation", L"SourceLevelHands", 1, path) != 0;
     g_screenParticleMode.store(g_sourceLevelHands
@@ -9111,6 +9120,380 @@ void HandleSourceWorldChange(void* world) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Render-world export (D2RW_GetSnapshot), for other mods such as Luma's RT
+// scene. Built at the end of each flush of the game's own render world, after
+// the source-level writes, so each model's +0x20 is the matrix drawn this
+// frame. Nothing is built until the first D2RW_GetSnapshot call.
+//
+// Contract: read on the game thread between the end of one flush and the start
+// of the next. sequence is odd while the snapshot is being written.
+// models is indexed by render-world handle for [0, handleCount); entries
+// removed this frame follow at [handleCount, modelCount). Entries without the
+// alive or removed flag are empty slots.
+// ---------------------------------------------------------------------------
+
+constexpr std::uint32_t kRenderWorldExportVersion = 1;
+// Render-world handles are u16.
+constexpr std::uint32_t kRenderWorldExportMaxHandles = 0x10000;
+
+enum : std::uint8_t {
+    kRwAlive = 0x01,
+    kRwRemoved = 0x02,
+    kRwMoved = 0x04,
+    kRwDrawn = 0x08,  // Not known yet; always 0.
+    kRwFirstPerson = 0x10,
+    kRwSkinned = 0x20,
+    kRwAssemblyPart = 0x40,
+};
+
+struct D2RWModel {
+    void* model;
+    std::uint16_t handle;
+    std::uint8_t lod;
+    std::uint8_t flags;
+    std::uint32_t pad;
+    std::uint64_t assetId;
+    float world[16];
+    float prevWorld[16];
+};
+static_assert(sizeof(D2RWModel) == 152, "D2RWModel layout");
+
+struct D2RWSnapshot {
+    std::uint32_t version;
+    std::uint32_t frameIndex;
+    std::uint32_t worldGeneration;
+    std::uint32_t flags;  // bit0: level changed this frame
+    std::uint32_t modelCount;
+    std::uint32_t addedCount;
+    std::uint32_t removedCount;
+    std::uint32_t movedCount;
+    const D2RWModel* models;
+    const std::uint32_t* added;
+    const std::uint32_t* removed;
+    const std::uint32_t* moved;
+    std::uint32_t handleCount;
+    volatile std::uint32_t sequence;
+    void* world;
+};
+
+std::atomic<bool> g_renderWorldExportRequested{false};
+D2RWSnapshot g_rwSnapshot{};
+std::vector<D2RWModel> g_rwModels;
+std::vector<std::uint32_t> g_rwAdded;
+std::vector<std::uint32_t> g_rwRemoved;
+std::vector<std::uint32_t> g_rwMoved;
+// Per handle: the pointer last seen in the slot (eligible or not), so slots
+// that did not change are never read again.
+std::vector<void*> g_rwSlotPointer;
+void* g_rwWorld = nullptr;
+struct RenderWorldExportStats {
+    std::uint64_t builds = 0;
+    std::uint64_t added = 0;
+    std::uint64_t removed = 0;
+    std::uint64_t moved = 0;
+    std::uint64_t ticks = 0;
+    std::uint64_t lastLog = 0;
+    std::uint64_t lodChanges = 0;
+};
+RenderWorldExportStats g_rwStats;
+std::uint64_t g_rwSerial = 0;
+bool g_rwHasSerial = false;
+
+void* ReadGameRenderWorld() {
+    auto* game = *reinterpret_cast<unsigned char**>(g_executableBase + g_layout->gamePointerRva);
+    if (game == nullptr || *reinterpret_cast<std::uintptr_t*>(game) !=
+                               g_executableBase + g_layout->gameVtable.rva) {
+        return nullptr;
+    }
+    void* world = nullptr;
+    memcpy(&world, game + 0x1E8940, sizeof(world));
+    return world;
+}
+
+void ClearRenderWorldExport() {
+    g_rwModels.clear();
+    g_rwSlotPointer.clear();
+    g_rwAdded.clear();
+    g_rwRemoved.clear();
+    g_rwMoved.clear();
+}
+
+// Fills an entry from a model the live list holds right now.
+bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
+    std::uintptr_t vtable = 0;
+    memcpy(&vtable, model, sizeof(vtable));
+    const bool skinned = vtable == g_executableBase + g_layout->skinnedModelVtable.rva;
+    if (!skinned && vtable != g_executableBase + g_layout->renderModelStaticVtable.rva) {
+        return false;
+    }
+    const auto* bytes = static_cast<const unsigned char*>(model);
+    entry = {};
+    entry.model = model;
+    entry.handle = handle;
+    entry.lod = bytes[0x1C10];
+    const void* asset = nullptr;
+    memcpy(&asset, bytes + kRenderModelOwnerOffset, sizeof(asset));
+    entry.assetId = reinterpret_cast<std::uintptr_t>(asset);
+    memcpy(entry.world, bytes + kRenderModelMatrixOffset, sizeof(entry.world));
+    memcpy(entry.prevWorld, entry.world, sizeof(entry.prevWorld));
+    entry.flags = kRwAlive;
+    if (skinned) {
+        entry.flags |= kRwSkinned;
+    }
+    if (bytes[kRenderModelAssemblyPartOffset] == 1) {
+        entry.flags |= kRwAssemblyPart;
+    }
+    if (SourceModelIsFirstPerson(model)) {
+        entry.flags |= kRwFirstPerson;
+    }
+    return true;
+}
+
+void NoteRenderWorldMoved(const SourceWorldView& view, void* model, std::uint16_t handle) {
+    if (handle >= g_rwSlotPointer.size() || g_rwSlotPointer[handle] != model ||
+        !SourceModelRegistered(view, model, handle)) {
+        return;
+    }
+    D2RWModel& entry = g_rwModels[handle];
+    if ((entry.flags & kRwAlive) == 0 || (entry.flags & kRwMoved) != 0) {
+        return;
+    }
+    const auto* bytes = static_cast<const unsigned char*>(model);
+    float world[16];
+    memcpy(world, bytes + kRenderModelMatrixOffset, sizeof(world));
+    if (entry.lod != bytes[0x1C10]) {
+        ++g_rwStats.lodChanges;
+    }
+    entry.lod = bytes[0x1C10];
+    if (memcmp(world, entry.world, sizeof(world)) == 0) {
+        return;
+    }
+    memcpy(entry.prevWorld, entry.world, sizeof(entry.prevWorld));
+    memcpy(entry.world, world, sizeof(entry.world));
+    entry.flags |= kRwMoved;
+    if (SourceModelIsFirstPerson(model)) {
+        entry.flags |= kRwFirstPerson;
+    } else {
+        entry.flags &= static_cast<std::uint8_t>(~kRwFirstPerson);
+    }
+    g_rwMoved.push_back(handle);
+}
+
+// Flush thread, after the engine flush and the source-level writes.
+void BuildRenderWorldExport(void* world, bool worldRestarted, const PresentationContext& context,
+                            bool hasContext, const std::vector<SourceDirtyModel>& dirty) {
+    if (!g_renderWorldExportEnabled ||
+        !(g_renderWorldExportLog ||
+          g_renderWorldExportRequested.load(std::memory_order_acquire)) ||
+        world == nullptr || world != ReadGameRenderWorld()) {
+        return;
+    }
+    SourceWorldView view{};
+    if (!ResolveSourceWorldView(world, view)) {
+        return;
+    }
+    const std::uint64_t buildStart = ReadPerformanceCounter();
+    const std::size_t addedBefore = g_rwAdded.size();
+    const std::size_t movedBefore = g_rwMoved.size();
+    const std::uint32_t handleCount = std::min(view.modelCount, kRenderWorldExportMaxHandles);
+
+    g_rwSnapshot.sequence = g_rwSnapshot.sequence + 1;  // odd: writing
+    MemoryBarrier();
+
+    const bool levelChanged = worldRestarted || world != g_rwWorld;
+    // Two views can flush the same world in one frame: their events are
+    // merged into one frame's snapshot.
+    const bool newFrame = !hasContext || !g_rwHasSerial || context.serial != g_rwSerial ||
+                          levelChanged;
+    if (newFrame) {
+        // Last frame's removed entries go, and moved entries settle.
+        g_rwModels.resize(std::min<std::size_t>(g_rwModels.size(), g_rwSlotPointer.size()));
+        for (std::uint32_t index : g_rwMoved) {
+            if (index < g_rwModels.size()) {
+                D2RWModel& entry = g_rwModels[index];
+                entry.flags &= static_cast<std::uint8_t>(~kRwMoved);
+                memcpy(entry.prevWorld, entry.world, sizeof(entry.prevWorld));
+            }
+        }
+        g_rwAdded.clear();
+        g_rwRemoved.clear();
+        g_rwMoved.clear();
+        g_rwSnapshot.flags = 0;
+        ++g_rwSnapshot.frameIndex;
+    }
+    if (hasContext) {
+        g_rwSerial = context.serial;
+        g_rwHasSerial = true;
+    }
+
+    std::vector<D2RWModel> removedTail;
+    if (levelChanged) {
+        // Every model of the old world is reported removed, without reading it.
+        for (const D2RWModel& entry : g_rwModels) {
+            if ((entry.flags & kRwAlive) != 0) {
+                removedTail.push_back(entry);
+                removedTail.back().flags =
+                    static_cast<std::uint8_t>((entry.flags & ~(kRwAlive | kRwMoved)) | kRwRemoved);
+            }
+        }
+        ClearRenderWorldExport();
+        g_rwWorld = world;
+        ++g_rwSnapshot.worldGeneration;
+        g_rwSnapshot.flags |= 1U;
+    } else {
+        // Keep removed entries reported earlier in this frame (second view).
+        for (std::size_t index = g_rwSlotPointer.size(); index < g_rwModels.size(); ++index) {
+            removedTail.push_back(g_rwModels[index]);
+        }
+        g_rwRemoved.clear();
+        g_rwModels.resize(g_rwSlotPointer.size());
+        // Handles past a shrunken list count are gone.
+        for (std::size_t handle = handleCount; handle < g_rwModels.size(); ++handle) {
+            const D2RWModel& entry = g_rwModels[handle];
+            if ((entry.flags & kRwAlive) != 0) {
+                removedTail.push_back(entry);
+                removedTail.back().flags = static_cast<std::uint8_t>(
+                    (entry.flags & ~(kRwAlive | kRwMoved)) | kRwRemoved);
+            }
+        }
+        if (handleCount < g_rwSlotPointer.size()) {
+            g_rwMoved.erase(std::remove_if(g_rwMoved.begin(), g_rwMoved.end(),
+                                           [handleCount](std::uint32_t index) {
+                                               return index >= handleCount;
+                                           }),
+                            g_rwMoved.end());
+            g_rwAdded.erase(std::remove_if(g_rwAdded.begin(), g_rwAdded.end(),
+                                           [handleCount](std::uint32_t index) {
+                                               return index >= handleCount;
+                                           }),
+                            g_rwAdded.end());
+            g_rwSlotPointer.resize(handleCount);
+        }
+    }
+    g_rwModels.resize(handleCount);
+    g_rwSlotPointer.resize(handleCount, nullptr);
+
+    // Additions and removals: compare each slot with the pointer seen last time.
+    for (std::uint32_t handle = 0; handle < handleCount; ++handle) {
+        void* const model = view.models[handle];
+        void*& seen = g_rwSlotPointer[handle];
+        if (model == seen) {
+            continue;
+        }
+        D2RWModel& entry = g_rwModels[handle];
+        if ((entry.flags & kRwAlive) != 0) {
+            removedTail.push_back(entry);
+            removedTail.back().flags = static_cast<std::uint8_t>(
+                (entry.flags & ~(kRwAlive | kRwMoved)) | kRwRemoved);
+        }
+        entry = {};
+        seen = model;
+        if (model != nullptr &&
+            FillRenderWorldEntry(entry, model, static_cast<std::uint16_t>(handle))) {
+            g_rwAdded.push_back(handle);
+        }
+    }
+    // Moves: models dirtied this tick, their linked models, and every model
+    // the source-level layer rewrites each frame.
+    for (const SourceDirtyModel& entry : dirty) {
+        NoteRenderWorldMoved(view, entry.model, entry.handle);
+        if (entry.handle < g_rwSlotPointer.size() &&
+            g_rwSlotPointer[entry.handle] == entry.model &&
+            SourceModelRegistered(view, entry.model, entry.handle)) {
+            void* linked = nullptr;
+            memcpy(&linked, static_cast<unsigned char*>(entry.model) +
+                                kRenderModelLinkedModelOffset, sizeof(linked));
+            if (linked != nullptr && linked != entry.model &&
+                IsReadableMemory(linked, kRenderModelSize)) {
+                std::uint16_t linkedHandle = 0;
+                memcpy(&linkedHandle, static_cast<unsigned char*>(linked) +
+                                          kRenderModelHandleOffset, sizeof(linkedHandle));
+                NoteRenderWorldMoved(view, linked, linkedHandle);
+            }
+        }
+    }
+    for (std::uint32_t index : g_sourceActive) {
+        const SourceTrack& track = g_sourceTracks[index];
+        if (track.model != nullptr && track.world == world) {
+            NoteRenderWorldMoved(view, track.model, track.handle);
+        }
+    }
+
+    for (const D2RWModel& entry : removedTail) {
+        g_rwRemoved.push_back(static_cast<std::uint32_t>(g_rwModels.size()));
+        g_rwModels.push_back(entry);
+    }
+
+    g_rwSnapshot.version = kRenderWorldExportVersion;
+    g_rwSnapshot.world = world;
+    g_rwSnapshot.handleCount = handleCount;
+    g_rwSnapshot.modelCount = static_cast<std::uint32_t>(g_rwModels.size());
+    g_rwSnapshot.models = g_rwModels.data();
+    g_rwSnapshot.addedCount = static_cast<std::uint32_t>(g_rwAdded.size());
+    g_rwSnapshot.added = g_rwAdded.data();
+    g_rwSnapshot.removedCount = static_cast<std::uint32_t>(g_rwRemoved.size());
+    g_rwSnapshot.removed = g_rwRemoved.data();
+    g_rwSnapshot.movedCount = static_cast<std::uint32_t>(g_rwMoved.size());
+    g_rwSnapshot.moved = g_rwMoved.data();
+    MemoryBarrier();
+    g_rwSnapshot.sequence = g_rwSnapshot.sequence + 1;  // even: stable
+
+    const std::uint64_t buildEnd = ReadPerformanceCounter();
+    ++g_rwStats.builds;
+    g_rwStats.ticks += buildEnd - buildStart;
+    g_rwStats.added += g_rwAdded.size() >= addedBefore ? g_rwAdded.size() - addedBefore
+                                                        : g_rwAdded.size();
+    g_rwStats.moved += g_rwMoved.size() >= movedBefore ? g_rwMoved.size() - movedBefore
+                                                        : g_rwMoved.size();
+    g_rwStats.removed += removedTail.size();
+    if (g_renderWorldExportLog) {
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        if (g_rwStats.lastLog == 0) {
+            g_rwStats.lastLog = buildEnd;
+        } else if (buildEnd - g_rwStats.lastLog >=
+                   static_cast<std::uint64_t>(frequency.QuadPart)) {
+            std::uint64_t alive = 0;
+            std::uint64_t skinned = 0;
+            std::uint64_t firstPerson = 0;
+            for (std::uint32_t handle = 0; handle < g_rwSnapshot.handleCount; ++handle) {
+                const std::uint8_t flags = g_rwModels[handle].flags;
+                alive += (flags & kRwAlive) != 0;
+                skinned += (flags & kRwSkinned) != 0;
+                firstPerson += (flags & kRwFirstPerson) != 0;
+            }
+            Log("RenderWorldExport: frame %u generation %u handles %u alive %llu "
+                "(skinned %llu, first-person %llu); last second: builds %llu added %llu "
+                "removed %llu moved %llu lodChanges %llu, build %.3f ms avg.",
+                g_rwSnapshot.frameIndex, g_rwSnapshot.worldGeneration, g_rwSnapshot.handleCount,
+                static_cast<unsigned long long>(alive), static_cast<unsigned long long>(skinned),
+                static_cast<unsigned long long>(firstPerson),
+                static_cast<unsigned long long>(g_rwStats.builds),
+                static_cast<unsigned long long>(g_rwStats.added),
+                static_cast<unsigned long long>(g_rwStats.removed),
+                static_cast<unsigned long long>(g_rwStats.moved),
+                static_cast<unsigned long long>(g_rwStats.lodChanges),
+                g_rwStats.builds != 0
+                    ? static_cast<double>(g_rwStats.ticks) * 1000.0 /
+                          static_cast<double>(frequency.QuadPart) /
+                          static_cast<double>(g_rwStats.builds)
+                    : 0.0);
+            g_rwStats = {};
+            g_rwStats.lastLog = buildEnd;
+        }
+    }
+}
+
+const D2RWSnapshot* GetRenderWorldSnapshot(std::uint32_t wantVersion) {
+    if (wantVersion != kRenderWorldExportVersion || !g_renderWorldExportEnabled ||
+        !g_sourceLevelInstalled) {
+        return nullptr;
+    }
+    g_renderWorldExportRequested.store(true, std::memory_order_release);
+    return g_rwSnapshot.version == kRenderWorldExportVersion ? &g_rwSnapshot : nullptr;
+}
+
 extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argument) {
     if (g_sourceFlushInProgress.exchange(true, std::memory_order_acq_rel)) {
         // Nested or concurrent flush: the track table is single-threaded.
@@ -9143,7 +9526,8 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
         g_sourceLastFlushSimulationTime = context.simulationTime;
     }
 
-    if (NoteSourceWorldFlush(world)) {
+    const bool worldRestarted = NoteSourceWorldFlush(world);
+    if (worldRestarted) {
         HandleSourceWorldChange(world);
     }
     bool overflowed = false;
@@ -9153,6 +9537,7 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
     if (g_sourceLevelWrites) {
         ProcessSourceLevelTracks(world, context, hasContext, g_sourceDirtyScratch);
     }
+    BuildRenderWorldExport(world, worldRestarted, context, hasContext, g_sourceDirtyScratch);
     g_sourceDirtyScratch.clear();
 
     const std::uint64_t end = ReadPerformanceCounter();
@@ -12823,6 +13208,12 @@ DWORD WINAPI InstallThread(void*) {
 }
 
 }  // namespace
+
+// Render-world snapshot for other mods; see BuildRenderWorldExport. Returns
+// null on a version mismatch, when disabled, or before the first snapshot.
+extern "C" __declspec(dllexport) const void* D2RW_GetSnapshot(std::uint32_t wantVersion) {
+    return GetRenderWorldSnapshot(wantVersion);
+}
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_DETACH) {
