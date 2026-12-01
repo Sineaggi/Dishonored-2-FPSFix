@@ -9294,8 +9294,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         return;
     }
     const std::uint64_t buildStart = ReadPerformanceCounter();
-    const std::size_t addedBefore = g_rwAdded.size();
-    const std::size_t movedBefore = g_rwMoved.size();
+    std::size_t addedBefore = g_rwAdded.size();
+    std::size_t movedBefore = g_rwMoved.size();
     const std::uint32_t handleCount = std::min(view.modelCount, kRenderWorldExportMaxHandles);
 
     g_rwSnapshot.sequence = g_rwSnapshot.sequence + 1;  // odd: writing
@@ -9321,6 +9321,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         g_rwMoved.clear();
         g_rwSnapshot.flags = 0;
         ++g_rwSnapshot.frameIndex;
+        // The log counts only what this flush adds to the lists.
+        addedBefore = 0;
+        movedBefore = 0;
     }
     if (hasContext) {
         g_rwSerial = context.serial;
@@ -9442,10 +9445,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     const std::uint64_t buildEnd = ReadPerformanceCounter();
     ++g_rwStats.builds;
     g_rwStats.ticks += buildEnd - buildStart;
-    g_rwStats.added += g_rwAdded.size() >= addedBefore ? g_rwAdded.size() - addedBefore
-                                                        : g_rwAdded.size();
-    g_rwStats.moved += g_rwMoved.size() >= movedBefore ? g_rwMoved.size() - movedBefore
-                                                        : g_rwMoved.size();
+    g_rwStats.added += g_rwAdded.size() >= addedBefore ? g_rwAdded.size() - addedBefore : 0;
+    g_rwStats.moved += g_rwMoved.size() >= movedBefore ? g_rwMoved.size() - movedBefore : 0;
     g_rwStats.removed += removedTail.size();
     if (g_renderWorldExportLog) {
         LARGE_INTEGER frequency{};
