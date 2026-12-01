@@ -492,6 +492,9 @@ void UpdateForcedBloodEffect();
 void SyncFpsFixCvars();
 struct Transform;
 void NoteCameraOrigins(const Transform& raw, const Transform& output);
+void NoteCameraCutCopyView(const void* source, const Transform& raw);
+void InstallCameraCutLogHooks();
+extern bool g_cameraCutLog;
 void RefreshScreenParticlesForCamera(const Transform& predicted);
 void ToggleForcedBloodEffect();
 void ToggleDevGui();
@@ -1158,6 +1161,7 @@ void LoadConfiguration() {
         GetPrivateProfileIntW(L"Interpolation", L"SourceLevelWrites", 1, path) != 0;
     g_renderWorldExportEnabled = GetPrivateProfileIntW(
         L"Interpolation", L"RenderWorldExport", 1, path) != 0;
+    g_cameraCutLog = GetPrivateProfileIntW(L"Diagnostics", L"CameraCutLog", 0, path) != 0;
     g_renderWorldExportLog = g_renderWorldExportEnabled && GetPrivateProfileIntW(
         L"Interpolation", L"RenderWorldExportLog", 0, path) != 0;
     g_sourceLevelHands = g_sourceLevelWrites &&
@@ -7390,6 +7394,7 @@ void UpdateAutoAbSchedule(const PresentationContext& context) {
 extern "C" void* __fastcall HookCopyView(void* destination, const void* source) {
     void* result = g_originalCopyView(destination, source);
     const Transform rawCamera = ReadTransform(destination);
+    NoteCameraCutCopyView(source, rawCamera);
     UpdateClockTimeScaleMonitor();
     ApplyPrediction(destination, source);
     PublishRenderCorrection(rawCamera, ReadTransform(destination));
@@ -12349,6 +12354,191 @@ bool InstallInlineHook(std::uintptr_t rva, const unsigned char* expected, std::s
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// CameraCutLog: log-only detection of camera cuts, to validate engine signals
+// before frame generation and DLSS SR resets depend on them (Steam only).
+// See camera-cut-findings.md. Signals:
+//   view    the active view (HookCopyView source) changed: camera source switch
+//   flag    m_justTeleported (per-view render object +0xBCFC) set at the entry
+//           of the per-view update 0x374E40 (it is cleared inside)
+//   teleport idEntity::Teleport_r 0x87D200 on the player (managed slot 0)
+//   mode    arkCpntPlayerCamera::SetTargetMode 0x7F43B9 (blend in r8d bits)
+//   guess   what the 60 degree / 10 m per-frame test would say
+// Every line carries the presentation serial so signals can be lined up.
+// ---------------------------------------------------------------------------
+
+bool g_cameraCutLog = false;
+
+constexpr std::uintptr_t kSteamTeleportRva = 0x87D200;
+constexpr unsigned char kSteamTeleportBytes[] = {
+    0x48, 0x8B, 0xC4, 0x44, 0x88, 0x48, 0x20, 0x48, 0x89, 0x50, 0x10, 0x55, 0x56, 0x57,
+};
+constexpr std::uintptr_t kSteamViewUpdateRva = 0x374E40;
+constexpr unsigned char kSteamViewUpdateBytes[] = {
+    0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x40, 0x18, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56,
+};
+// 9 bytes into SetTargetMode, after `cmp edx,12h; je` (mode 18 returns early).
+constexpr std::uintptr_t kSteamSetTargetModeRva = 0x7F43B9;
+constexpr unsigned char kSteamSetTargetModeBytes[] = {
+    0x48, 0x89, 0x6C, 0x24, 0x20, 0x44, 0x89, 0x44, 0x24, 0x18, 0x56, 0x48, 0x83, 0xEC, 0x20,
+};
+constexpr std::size_t kViewJustTeleportedOffset = 0xBCFC;
+constexpr std::size_t kGameManagedObjectsOffset = 0x3130B0;
+constexpr std::uintptr_t kSteamPlayerVtableRva = 0x1C5E428;
+constexpr std::size_t kEntityOriginOffset = 0x300;
+constexpr std::size_t kPlayerCameraCurrentModeOffset = 0x25200;
+constexpr std::size_t kPlayerCameraTargetModeOffset = 0x25204;
+constexpr double kCutGuessDotLimit = 0.5;          // 60 degrees
+// 10 m, assuming a game unit is an inch (unverified); travel is logged in units.
+constexpr double kCutGuessTravelLimit = 10.0 / 0.0254;
+constexpr int kCameraCutLogLimit = 4000;
+
+using TeleportFn = void(__fastcall*)(void*, const float*, const float*, bool, int);
+using ViewUpdateFn = void(__fastcall*)(void*, void*, void*, void*);
+using SetTargetModeFn = void(__fastcall*)(void*, int, std::uint32_t);
+TeleportFn g_originalTeleport = nullptr;
+ViewUpdateFn g_originalViewUpdate = nullptr;
+SetTargetModeFn g_originalSetTargetMode = nullptr;
+std::atomic<int> g_cameraCutLines{0};
+
+template <typename... Arguments>
+void LogCameraCut(const char* format, Arguments... arguments) {
+    if (g_cameraCutLines.fetch_add(1, std::memory_order_relaxed) >= kCameraCutLogLimit) {
+        return;
+    }
+    Log(format, arguments...);
+}
+
+unsigned long long CutSerial() {
+    return static_cast<unsigned long long>(g_presentationSerial.load(std::memory_order_acquire));
+}
+
+void* ReadPlayerEntity() {
+    auto* game = *reinterpret_cast<unsigned char**>(g_executableBase + g_layout->gamePointerRva);
+    if (game == nullptr || *reinterpret_cast<std::uintptr_t*>(game) !=
+                               g_executableBase + g_layout->gameVtable.rva) {
+        return nullptr;
+    }
+    void* player = nullptr;
+    memcpy(&player, game + kGameManagedObjectsOffset, sizeof(player));
+    return player;
+}
+
+// Main thread, from HookCopyView: raw = the tick camera before prediction.
+const void* g_cutLastSource = nullptr;
+Transform g_cutLastCamera{};
+bool g_cutHasCamera = false;
+
+void NoteCameraCutCopyView(const void* source, const Transform& raw) {
+    if (!g_cameraCutLog) {
+        return;
+    }
+    if (g_cutHasCamera) {
+        if (source != g_cutLastSource) {
+            LogCameraCut("CameraCut view: serial %llu, active view %p -> %p.", CutSerial(),
+                         g_cutLastSource, source);
+        }
+        const double dx = raw.origin.x - g_cutLastCamera.origin.x;
+        const double dy = raw.origin.y - g_cutLastCamera.origin.y;
+        const double dz = raw.origin.z - g_cutLastCamera.origin.z;
+        const double travel = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const double dot = static_cast<double>(raw.axis[0]) * g_cutLastCamera.axis[0] +
+                           static_cast<double>(raw.axis[1]) * g_cutLastCamera.axis[1] +
+                           static_cast<double>(raw.axis[2]) * g_cutLastCamera.axis[2];
+        if (dot < kCutGuessDotLimit || travel > kCutGuessTravelLimit) {
+            LogCameraCut("CameraCut guess: serial %llu, turn %.1f deg, travel %.1f units.",
+                         CutSerial(),
+                         std::acos(std::max(-1.0, std::min(1.0, dot))) * 180.0 / kPi, travel);
+        }
+    }
+    g_cutLastSource = source;
+    g_cutLastCamera = raw;
+    g_cutHasCamera = true;
+}
+
+extern "C" void __fastcall HookTeleport(void* entity, const float* position, const float* axis,
+                                        bool flag, int depth) {
+    if (depth == 0 && entity != nullptr && position != nullptr && entity == ReadPlayerEntity()) {
+        float target[3]{};
+        float before[3]{};
+        memcpy(target, position, sizeof(target));
+        memcpy(before, static_cast<const unsigned char*>(entity) + kEntityOriginOffset,
+               sizeof(before));
+        std::uintptr_t vtable = 0;
+        memcpy(&vtable, entity, sizeof(vtable));
+        const double dx = target[0] - before[0];
+        const double dy = target[1] - before[1];
+        const double dz = target[2] - before[2];
+        const std::uintptr_t caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+        LogCameraCut("CameraCut teleport: serial %llu, player%s moved %.1f units, flag %d, "
+                     "caller RVA 0x%llX, thread %lu.",
+                     CutSerial(),
+                     vtable == g_executableBase + kSteamPlayerVtableRva ? "" : " (other vtable)",
+                     std::sqrt(dx * dx + dy * dy + dz * dz), flag ? 1 : 0,
+                     static_cast<unsigned long long>(caller >= g_executableBase
+                                                         ? caller - g_executableBase
+                                                         : 0),
+                     static_cast<unsigned long>(GetCurrentThreadId()));
+    }
+    g_originalTeleport(entity, position, axis, flag, depth);
+}
+
+extern "C" void __fastcall HookViewUpdate(void* view, void* argument2, void* argument3,
+                                          void* argument4) {
+    if (view != nullptr &&
+        static_cast<const unsigned char*>(view)[kViewJustTeleportedOffset] != 0) {
+        LogCameraCut("CameraCut flag: serial %llu, m_justTeleported set on view %p.",
+                     CutSerial(), view);
+    }
+    g_originalViewUpdate(view, argument2, argument3, argument4);
+}
+
+extern "C" void __fastcall HookSetTargetMode(void* camera, int mode, std::uint32_t blendBits) {
+    float blend = 0.0f;
+    memcpy(&blend, &blendBits, sizeof(blend));
+    if (camera != nullptr) {
+        std::int32_t current = 0;
+        std::int32_t target = 0;
+        memcpy(&current, static_cast<const unsigned char*>(camera) +
+                             kPlayerCameraCurrentModeOffset, sizeof(current));
+        memcpy(&target, static_cast<const unsigned char*>(camera) +
+                            kPlayerCameraTargetModeOffset, sizeof(target));
+        const std::uintptr_t caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+        LogCameraCut("CameraCut mode: serial %llu, camera %p mode %d -> %d (target was %d), "
+                     "blend %.3f, caller RVA 0x%llX.",
+                     CutSerial(), camera, current, mode, target, blend,
+                     static_cast<unsigned long long>(caller >= g_executableBase
+                                                         ? caller - g_executableBase
+                                                         : 0));
+    }
+    g_originalSetTargetMode(camera, mode, blendBits);
+}
+
+void InstallCameraCutLogHooks() {
+    if (!g_cameraCutLog || g_layout != &kSteamLayout) {
+        return;
+    }
+    void* original = nullptr;
+    if (InstallInlineHook(kSteamTeleportRva, kSteamTeleportBytes, sizeof(kSteamTeleportBytes),
+                          reinterpret_cast<const void*>(&HookTeleport), &original,
+                          "camera-cut teleport")) {
+        g_originalTeleport = reinterpret_cast<TeleportFn>(original);
+    }
+    if (InstallInlineHook(kSteamViewUpdateRva, kSteamViewUpdateBytes,
+                          sizeof(kSteamViewUpdateBytes),
+                          reinterpret_cast<const void*>(&HookViewUpdate), &original,
+                          "camera-cut view update")) {
+        g_originalViewUpdate = reinterpret_cast<ViewUpdateFn>(original);
+    }
+    if (InstallInlineHook(kSteamSetTargetModeRva, kSteamSetTargetModeBytes,
+                          sizeof(kSteamSetTargetModeBytes),
+                          reinterpret_cast<const void*>(&HookSetTargetMode), &original,
+                          "camera-cut camera mode")) {
+        g_originalSetTargetMode = reinterpret_cast<SetTargetModeFn>(original);
+    }
+    Log("CameraCutLog: logging camera-cut signals (view, flag, teleport, mode, guess).");
+}
+
 // Pause menu. Its DevGUI button is gone from the retail ActionScript, but the
 // exe's "DevGUI" callback (0x78F140) still closes the pause state and runs
 // devgui 1. The pause state's show method (vtable slot 0x1C61678 -> 0x78F170)
@@ -13183,6 +13373,7 @@ DWORD WINAPI InstallThread(void*) {
         if (g_sourceLevelInstalled) {
             InstallScreenParticleHook();
         }
+        InstallCameraCutLogHooks();
         // In source mode both the world and first-person layers run after the
         // flush; the per-draw hook is kept only for the A/B comparison.
         const bool perDrawNeeded =
