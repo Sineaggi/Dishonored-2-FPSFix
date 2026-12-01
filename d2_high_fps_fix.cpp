@@ -344,8 +344,6 @@ constexpr std::size_t kSourceDirtyCapacity = 32768;
 // Ticks a tracked model may go without a commit before its committed matrix is
 // restored and the track is dropped.
 constexpr std::uint32_t kSourceIdleTicksBeforeDrop = 3;
-// Presentation frames a track may go unseen by its world's flush.
-constexpr std::uint64_t kSourceStaleFrames = 600;
 
 constexpr std::size_t kShadowCasterBuildHookLength = 15;
 constexpr unsigned char
@@ -494,10 +492,9 @@ struct Transform;
 void NoteCameraOrigins(const Transform& raw, const Transform& output);
 void NoteCameraCutCopyView(const void* source, const Transform& raw);
 void InstallCameraCutLogHooks();
-void InstallModelLifetimeHooks();
+bool InstallModelLifetimeHooks();
 bool PurgeFreedModels();
 bool ModelFreedSincePurge(const void* model);
-extern bool g_modelLifetimeHooks;
 extern bool g_cameraCutLog;
 void RefreshScreenParticlesForCamera(const Transform& predicted);
 void ToggleForcedBloodEffect();
@@ -1166,8 +1163,6 @@ void LoadConfiguration() {
     g_renderWorldExportEnabled = GetPrivateProfileIntW(
         L"Interpolation", L"RenderWorldExport", 1, path) != 0;
     g_cameraCutLog = GetPrivateProfileIntW(L"Diagnostics", L"CameraCutLog", 0, path) != 0;
-    g_modelLifetimeHooks = GetPrivateProfileIntW(
-        L"Interpolation", L"ModelLifetimeHooks", 1, path) != 0;
     g_renderWorldExportLog = g_renderWorldExportEnabled && GetPrivateProfileIntW(
         L"Interpolation", L"RenderWorldExportLog", 0, path) != 0;
     g_sourceLevelHands = g_sourceLevelWrites &&
@@ -2039,7 +2034,7 @@ bool IsExecutableMemory(const void* address) {
 }
 
 bool IsPlayerDepthHackObject(const void* object) {
-    if (!IsReadableMemory(object, kRenderModelDepthHackOffset + sizeof(float))) {
+    if (object == nullptr) {
         return false;
     }
     float depthHack = 0.0f;
@@ -2714,7 +2709,7 @@ bool IsEligibleWorldRenderModel(const void* renderModel, const void*& owner,
                                  bool& cinematic) {
     cinematic = false;
     g_worldDiagnostics.candidates.fetch_add(1, std::memory_order_relaxed);
-    if (!IsReadableMemoryCached(renderModel, kRenderModelSize)) {
+    if (renderModel == nullptr) {
         return false;
     }
     memcpy(&vtable, renderModel, sizeof(vtable));
@@ -2755,7 +2750,7 @@ bool IsEligibleWorldRenderModel(const void* renderModel, const void*& owner,
         if ((!(g_interpolateWorldTransforms &&
                 g_interpolateWorldSkeletons) &&
              !g_interpolateCinematicTransforms) ||
-            !IsReadableMemoryCached(renderModel, kSkinnedModelSize)) {
+            renderModel == nullptr) {
             return false;
         }
         const auto* skinnedBytes =
@@ -2771,7 +2766,7 @@ bool IsEligibleWorldRenderModel(const void* renderModel, const void*& owner,
         const std::uint32_t paddedJointCount =
             packedPaddedJointCount & 0x00FFFFFFU;
         if (modelAsset == nullptr ||
-            !IsReadableMemoryCached(modelAsset, sizeof(void*)) || jointCount == 0 ||
+            modelAsset == nullptr || jointCount == 0 ||
             jointCount > kMaximumJointCount ||
             paddedJointCount != ((jointCount + 7U) & ~7U) ||
             paddedJointCount > kMaximumJointCount) {
@@ -3479,7 +3474,7 @@ bool BuildShadowMatrix(const float* source, Matrix4& corrected) {
     // ever loads the full matrix.  The proxy builder examines entries before
     // those engine-side tests, so do not assume every non-null pointer is
     // currently readable merely because it occupies the matrix slot.
-    if (!IsReadableMemory(source, sizeof(Matrix4))) {
+    if (source == nullptr) {
         g_shadowMatrixUnreadable.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -3526,7 +3521,7 @@ bool BuildShadowCasterProxyList(std::uint64_t* sourceList,
     const auto* sourceEntries = reinterpret_cast<const unsigned char*>(
         sourceList[0]);
     const std::size_t byteCount = count * kShadowCasterEntryStride;
-    if (!IsReadableMemory(sourceEntries, byteCount)) {
+    if (sourceEntries == nullptr) {
         return false;
     }
 
@@ -4309,7 +4304,7 @@ bool PrepareSkeletalPose(
     std::array<d2_pose::JointMatrix, kMaximumJointCount>& output,
     SkeletalPreparedUpload& prepared) {
     g_skeletalDiagnostics.calls.fetch_add(1, std::memory_order_relaxed);
-    if (!IsReadableMemoryCached(renderModel, kSkinnedModelSize)) {
+    if (renderModel == nullptr) {
         g_skeletalDiagnostics.layoutRejected.fetch_add(1,
                                                        std::memory_order_relaxed);
         return false;
@@ -4364,19 +4359,19 @@ bool PrepareSkeletalPose(
         static_cast<std::size_t>(paddedJointCount) *
         sizeof(d2_pose::JointMatrix);
     if (modelAsset == nullptr ||
-        !IsReadableMemoryCached(modelAsset, sizeof(void*)) || palette == nullptr ||
+        modelAsset == nullptr || palette == nullptr ||
         jointCount == 0 ||
         jointCount > kMaximumJointCount ||
         paddedJointCount != expectedPaddedJointCount ||
         paddedJointCount > kMaximumJointCount ||
-        !IsReadableMemoryCached(palette, paletteBytes)) {
+        palette == nullptr) {
         g_skeletalDiagnostics.layoutRejected.fetch_add(1,
                                                        std::memory_order_relaxed);
         return false;
     }
 
     const bool ownerReadable =
-        owner != nullptr && IsReadableMemoryCached(owner, sizeof(void*));
+        owner != nullptr;
     const void* trackOwner = owner;
     bool cinematic = false;
     if (!ownerReadable) {
@@ -5243,14 +5238,14 @@ void HookRenderModelGpuCopyBody(
         !SourceLevelWritesSelected();
     if ((!firstPersonHandsEnabled && !transformInterpolationEnabled) ||
         g_renderModelGpuCopyTrampoline == nullptr ||
-        !IsReadableMemoryCached(drawSurface, 16)) {
+        drawSurface == nullptr) {
         CallOriginalRenderModelGpuCopy(state, renderContext, parameter, drawSurface);
         return;
     }
 
     void* renderModel = nullptr;
     memcpy(&renderModel, static_cast<unsigned char*>(drawSurface) + 8, sizeof(renderModel));
-    if (!IsReadableMemoryCached(renderModel, kRenderModelSize)) {
+    if (renderModel == nullptr) {
         CallOriginalRenderModelGpuCopy(state, renderContext, parameter, drawSurface);
         return;
     }
@@ -5298,7 +5293,7 @@ void HookRenderModelGpuCopyBody(
 
     const std::size_t renderModelCloneSize =
         exactSkinned ? kSkinnedModelSize : kRenderModelSize;
-    if (!IsReadableMemoryCached(renderModel, renderModelCloneSize)) {
+    if (renderModel == nullptr) {
         CallOriginalRenderModelGpuCopy(state, renderContext, parameter,
                                      drawSurface);
         return;
@@ -5983,7 +5978,7 @@ GameLogicStackSnapshot ReadGameLogicStack() {
     memcpy(&ids, manager + kGameLogicStackDataOffset, sizeof(ids));
     count &= 0xFFFFFF;
     if (owner != game || count > kGameLogicStackLimit ||
-        (count != 0 && !IsReadableMemory(ids, count * sizeof(std::int32_t)))) {
+        (count != 0 && ids == nullptr)) {
         return snapshot;
     }
 
@@ -5999,7 +5994,7 @@ GameLogicStackSnapshot ReadGameLogicStack() {
         memcpy(&state, manager + kGameLogicStatesOffset +
                            kGameLogicStateCinematic * sizeof(void*), sizeof(state));
         std::uintptr_t vtable = 0;
-        if (IsReadableMemory(state, sizeof(vtable))) {
+        if (state != nullptr) {
             memcpy(&vtable, state, sizeof(vtable));
         }
         if (vtable != g_executableBase + g_layout->cinematicGameLogicStateVtable.rva) {
@@ -7592,74 +7587,72 @@ struct SourceDirtyModel {
     std::uint16_t handle;
 };
 
-// World generation. Several render worlds can be alive and flush in turn, so a
-// level change is the first flush of a world that has not flushed recently,
-// not merely a different world than last time. Engine pointers stored across
-// frames record the generation and are ignored once it has moved on. This is
-// a second line of defence: the live list of the pointer's own world decides.
-constexpr double kSourceWorldForgetSeconds = 2.0;
-constexpr double kSourceWorldLiveSeconds = 0.25;
+// World generation. Several render worlds can be alive and flush in turn. A
+// world is known from its first flush until the engine frees it (FreeWorld or
+// the world destructor, hooked below), so a level change is the first flush of
+// a world that is not known. No timers: the engine says when a world is gone.
+// Engine pointers stored across frames record the generation and are ignored
+// once it has moved on.
 std::atomic<std::uint64_t> g_sourceWorldGeneration{1};
 
-struct SourceWorldSeen {
-    void* world = nullptr;
-    std::uint64_t lastFlush = 0;
-};
 SRWLOCK g_sourceWorldsLock = SRWLOCK_INIT;
-std::array<SourceWorldSeen, 8> g_sourceWorlds{};
+std::array<void*, 8> g_sourceWorlds{};
 
 // Flush thread. Returns true when this flush starts a new generation.
 bool NoteSourceWorldFlush(void* world) {
-    LARGE_INTEGER frequency{};
-    QueryPerformanceFrequency(&frequency);
-    const std::uint64_t now = ReadPerformanceCounter();
-    const auto forget = static_cast<std::uint64_t>(
-        static_cast<double>(frequency.QuadPart) * kSourceWorldForgetSeconds);
+    bool changed = false;
+    bool full = false;
     AcquireSRWLockExclusive(&g_sourceWorldsLock);
-    SourceWorldSeen* slot = nullptr;
-    SourceWorldSeen* oldest = &g_sourceWorlds[0];
-    for (SourceWorldSeen& seen : g_sourceWorlds) {
-        if (seen.world == world) {
-            slot = &seen;
-            break;
-        }
-        if (seen.lastFlush < oldest->lastFlush) {
-            oldest = &seen;
+    if (std::find(g_sourceWorlds.begin(), g_sourceWorlds.end(), world) ==
+        g_sourceWorlds.end()) {
+        changed = true;
+        const auto empty = std::find(g_sourceWorlds.begin(), g_sourceWorlds.end(), nullptr);
+        if (empty != g_sourceWorlds.end()) {
+            *empty = world;
+        } else {
+            full = true;
         }
     }
-    const bool changed = slot == nullptr || now - slot->lastFlush > forget;
-    if (slot == nullptr) {
-        slot = oldest;
-        slot->world = world;
-    }
-    slot->lastFlush = now;
     ReleaseSRWLockExclusive(&g_sourceWorldsLock);
     if (changed) {
         g_sourceWorldGeneration.fetch_add(1, std::memory_order_acq_rel);
     }
+    if (full) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 16) {
+            Log("ERROR: render world %p flushed while 8 other worlds are known and none was "
+                "freed through FreeWorld or the world destructor; a world free path is not "
+                "hooked.", world);
+        }
+    }
     return changed;
 }
 
-bool SourceWorldFlushedWithin(const void* world, double seconds) {
-    LARGE_INTEGER frequency{};
-    QueryPerformanceFrequency(&frequency);
-    const std::uint64_t now = ReadPerformanceCounter();
-    const auto limit = static_cast<std::uint64_t>(
-        static_cast<double>(frequency.QuadPart) * seconds);
-    bool recent = false;
-    AcquireSRWLockShared(&g_sourceWorldsLock);
-    for (const SourceWorldSeen& seen : g_sourceWorlds) {
-        if (seen.world == world && world != nullptr) {
-            recent = now - seen.lastFlush <= limit;
-            break;
+// Any thread. The engine freed this world: it is no longer known.
+void ForgetSourceWorld(const void* world) {
+    AcquireSRWLockExclusive(&g_sourceWorldsLock);
+    for (void*& known : g_sourceWorlds) {
+        if (known == world) {
+            known = nullptr;
         }
     }
-    ReleaseSRWLockShared(&g_sourceWorldsLock);
-    return recent;
+    ReleaseSRWLockExclusive(&g_sourceWorldsLock);
 }
-// Entries waiting for a world that is never flushed again (unloaded) are
-// discarded after this many foreign flushes.
-constexpr std::uint32_t kSourceMaximumDirtyDeferrals = 600;
+
+// True when the world has flushed and has not been freed since.
+bool SourceWorldKnown(const void* world) {
+    if (world == nullptr) {
+        return false;
+    }
+    AcquireSRWLockShared(&g_sourceWorldsLock);
+    const bool known = std::find(g_sourceWorlds.begin(), g_sourceWorlds.end(), world) !=
+                       g_sourceWorlds.end();
+    ReleaseSRWLockShared(&g_sourceWorldsLock);
+    return known;
+}
+
+// Entries of another world wait for that world's flush, one per model. When
+// the engine frees that world the generation moves on and they are dropped.
 std::vector<SourceDirtyEntry> g_sourceDirty;
 std::vector<SourceDirtyEntry> g_sourceDirtyPending;
 std::vector<SourceDirtyEntry> g_sourceDirtyDeferred;
@@ -7863,12 +7856,23 @@ void CollectSourceDirtyModels(void* world, std::vector<SourceDirtyModel>& output
     for (const SourceDirtyEntry& entry : g_sourceDirtyPending) {
         if (entry.world == world) {
             output.push_back({entry.model, entry.handle});
-        } else if (entry.world != nullptr && entry.generation == generation &&
-                   entry.deferrals < kSourceMaximumDirtyDeferrals) {
+        } else if (entry.world != nullptr && entry.generation == generation) {
             g_sourceDirtyDeferred.push_back({entry.model, entry.world, entry.deferrals + 1,
                                              entry.handle, entry.generation});
         }
     }
+    // One deferred entry per model, the latest handle.
+    std::reverse(g_sourceDirtyDeferred.begin(), g_sourceDirtyDeferred.end());
+    std::stable_sort(g_sourceDirtyDeferred.begin(), g_sourceDirtyDeferred.end(),
+                     [](const SourceDirtyEntry& left, const SourceDirtyEntry& right) {
+                         return std::less<void*>{}(left.model, right.model);
+                     });
+    g_sourceDirtyDeferred.erase(
+        std::unique(g_sourceDirtyDeferred.begin(), g_sourceDirtyDeferred.end(),
+                    [](const SourceDirtyEntry& left, const SourceDirtyEntry& right) {
+                        return left.model == right.model;
+                    }),
+        g_sourceDirtyDeferred.end());
     // One entry per model. Stable, reversed first: the latest handle wins.
     std::reverse(output.begin(), output.end());
     std::stable_sort(output.begin(), output.end(),
@@ -7896,8 +7900,7 @@ bool ResolveSourceWorldView(void* world, SourceWorldView& view) {
     view.world = world;
     view.models = nullptr;
     void* const* models = nullptr;
-    if (!IsReadableMemory(static_cast<unsigned char*>(world) + kRenderWorldModelArrayOffset,
-                          sizeof(models))) {
+    if (world == nullptr) {
         return false;
     }
     memcpy(&models, static_cast<unsigned char*>(world) + kRenderWorldModelArrayOffset,
@@ -7907,7 +7910,7 @@ bool ResolveSourceWorldView(void* world, SourceWorldView& view) {
            sizeof(packedCount));
     const std::uint32_t count =
         std::min<std::uint32_t>(packedCount & 0x00FFFFFFU, 0x10000U);
-    if (count == 0 || !IsReadableMemory(models, sizeof(void*) * count)) {
+    if (count == 0 || models == nullptr) {
         return false;
     }
     view.models = models;
@@ -7979,7 +7982,7 @@ SourceTrack* RegisterSourceDirtyModel(const SourceWorldView& view, void* model,
         ++g_sourceCounters.firstCommits;
         return nullptr;
     }
-    if (!IsReadableMemory(model, kRenderModelSize)) {
+    if (model == nullptr) {
         return nullptr;
     }
     const void* owner = nullptr;
@@ -8054,7 +8057,7 @@ void RegisterSourceDirtyModels(const SourceWorldView& view,
         std::uint16_t linkedHandle = 0;
         if (known) {
             linkedHandle = linkedTrack->handle;
-        } else if (IsReadableMemory(linked, kRenderModelSize)) {
+        } else if (linked != nullptr) {
             memcpy(&linkedHandle, static_cast<unsigned char*>(linked) + kRenderModelHandleOffset,
                    sizeof(linkedHandle));
         } else {
@@ -8399,7 +8402,7 @@ void RegisterScreenParticleModels(const SourceWorldView& view) {
                 continue;
             }
         }
-        if (!IsReadableMemory(model, kRenderModelSize)) {
+        if (model == nullptr) {
             continue;
         }
         std::uint16_t handle = 0;
@@ -8655,15 +8658,15 @@ bool WriteCorrectedEmitterPose(unsigned char* model, const std::array<float, 12>
 // placed since is moved again from the camera it was placed with onto the
 // camera now being rendered, unless the engine has placed it again meanwhile.
 // True when the placed model is still listed by its own world. The world is
-// only read if it flushed a moment ago (worlds are flushed on the thread that
-// runs the camera hook), and the model itself is not touched.
+// only read while it is known (flushed, and not freed by the engine since), and
+// the model itself is not touched.
 enum class ScreenPlacementState { Live, OtherGeneration, WorldNotFlushed, NoWorldView, NotListed };
 
 ScreenPlacementState ScreenPlacementModelLive(const ScreenParticlePlacement& placement) {
     if (placement.generation != g_sourceWorldGeneration.load(std::memory_order_acquire)) {
         return ScreenPlacementState::OtherGeneration;
     }
-    if (!SourceWorldFlushedWithin(placement.world, kSourceWorldLiveSeconds)) {
+    if (!SourceWorldKnown(placement.world)) {
         return ScreenPlacementState::WorldNotFlushed;
     }
     SourceWorldView view{};
@@ -8721,10 +8724,6 @@ void RefreshScreenParticlesForCamera(const Transform& predicted) {
         const ScreenPlacementState state = ScreenPlacementModelLive(placement);
         NoteScreenPlacementOutcome(state);
         if (state != ScreenPlacementState::Live) {
-            placement = ScreenParticlePlacement{};
-            continue;
-        }
-        if (!IsReadableMemory(model + kRenderModelOriginOffset, 12 * sizeof(float))) {
             placement = ScreenParticlePlacement{};
             continue;
         }
@@ -8816,12 +8815,7 @@ void ProcessSourceLevelTracks(void* world, const PresentationContext& context,
             continue;
         }
         if (track.world != world) {
-            if (hasContext && track.lastFlushSerial != 0 &&
-                track.lastFlushSerial + kSourceStaleFrames < context.serial) {
-                track = {};
-                ++g_sourceCounters.staleTracks;
-            }
-            continue;
+            continue;  // its own world's flush checks it; a freed world drops it
         }
         std::uintptr_t vtable = 0;
         if (!SourceModelRegistered(view, track.model, track.handle) ||
@@ -9109,16 +9103,15 @@ void TryAutoContinueLoadScreen() {
 
 void ForgetPauseMenu();
 
-// A world started flushing that had not flushed recently: a level change. The
-// tracks of worlds that stopped flushing are forgotten without touching their
-// models; a world that is still alive keeps its tracks (its live list checks
+// A world flushed that is not known: a level change. The tracks of worlds the
+// engine freed are forgotten without touching their models; a world that is still alive keeps its tracks (its live list checks
 // them every flush, and forgetting them would leave the matrices they wrote).
 void HandleSourceWorldChange(void* world) {
     std::uint64_t dropped = 0;
     for (std::uint32_t index : g_sourceActive) {
         SourceTrack& track = g_sourceTracks[index];
         if (track.model != nullptr && track.world != world &&
-            !SourceWorldFlushedWithin(track.world, kSourceWorldLiveSeconds)) {
+            !SourceWorldKnown(track.world)) {
             track = {};
             ++dropped;
             ++g_sourceCounters.deadTracks;
@@ -9129,8 +9122,7 @@ void HandleSourceWorldChange(void* world) {
     ForgetPauseMenu();
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) < 64) {
-        Log("Render world change: generation %llu, forgot %llu tracks of worlds that stopped "
-            "flushing.", static_cast<unsigned long long>(g_sourceWorldGeneration.load()),
+        Log("Render world change: generation %llu, forgot %llu tracks of freed worlds.", static_cast<unsigned long long>(g_sourceWorldGeneration.load()),
             static_cast<unsigned long long>(dropped));
     }
 }
@@ -9433,7 +9425,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             memcpy(&linked, static_cast<unsigned char*>(entry.model) +
                                 kRenderModelLinkedModelOffset, sizeof(linked));
             if (linked != nullptr && linked != entry.model &&
-                IsReadableMemory(linked, kRenderModelSize)) {
+                linked != nullptr) {
                 std::uint16_t linkedHandle = 0;
                 memcpy(&linkedHandle, static_cast<unsigned char*>(linked) +
                                           kRenderModelHandleOffset, sizeof(linkedHandle));
@@ -9607,6 +9599,13 @@ bool InstallSourceLevelHooks() {
     }
     const GameBuildLayout& layout = *g_layout;
     if (!layout.sourceLevelSupported) {
+        return false;
+    }
+    // Stored engine pointers are only safe with the engine's own lifetime
+    // signals; there is no timer fallback.
+    if (!InstallModelLifetimeHooks()) {
+        Log("Model lifetime hooks are unavailable; source-level transforms were not "
+            "installed.");
         return false;
     }
     const std::uintptr_t flushTarget = g_executableBase + layout.renderWorldFlushRva;
@@ -12568,11 +12567,13 @@ void InstallCameraCutLogHooks() {
 // so a freed address that comes back as a new model (often at the same handle,
 // since AddModel takes the lowest free slot) is never mistaken for the old one.
 // A same-map load keeps the world object and refills it, which the world
-// pointer alone cannot see. See lifetime-findings.md. Steam only.
+// pointer alone cannot see. See lifetime-findings.md. Steam only, and required
+// by source-level transforms. A model freed on a thread other than the flush
+// thread is logged as an error: purging only after the flush would be too late
+// for it.
 // ---------------------------------------------------------------------------
 
-bool g_modelLifetimeHooks = true;
-bool g_modelLifetimeInstalled = false;
+std::atomic<bool> g_modelLifetimeInstalled{false};
 
 constexpr std::uintptr_t kSteamModelBaseDestructorRva = 0x233FF0;
 constexpr unsigned char kSteamModelBaseDestructorBytes[] = {
@@ -12602,15 +12603,47 @@ std::atomic<std::uint64_t> g_worldFreeSerial{0};
 std::uint64_t g_worldFreeSerialSeen = 0;  // flush thread
 std::atomic<std::uint64_t> g_freedModelCount{0};
 
+// Threads seen freeing registered models, for the log.
+SRWLOCK g_freeThreadsLock = SRWLOCK_INIT;
+std::array<DWORD, 16> g_freeThreads{};
+
+void NoteModelFreeThread(void* model, void* world) {
+    const DWORD thread = GetCurrentThreadId();
+    const DWORD flushThread = g_sourceFlushThreadId.load(std::memory_order_relaxed);
+    bool first = false;
+    AcquireSRWLockExclusive(&g_freeThreadsLock);
+    if (std::find(g_freeThreads.begin(), g_freeThreads.end(), thread) == g_freeThreads.end()) {
+        const auto empty = std::find(g_freeThreads.begin(), g_freeThreads.end(), DWORD{0});
+        if (empty != g_freeThreads.end()) {
+            *empty = thread;
+            first = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_freeThreadsLock);
+    if (!first) {
+        return;
+    }
+    if (flushThread != 0 && thread != flushThread) {
+        Log("ERROR: render model %p of world %p freed on thread %lu, not the flush thread "
+            "%lu; frees on this thread are not covered by the flush-time purge.",
+            model, world, static_cast<unsigned long>(thread),
+            static_cast<unsigned long>(flushThread));
+    } else {
+        Log("Render models are freed on thread %lu (flush thread %lu).",
+            static_cast<unsigned long>(thread), static_cast<unsigned long>(flushThread));
+    }
+}
+
 extern "C" void* __fastcall HookModelBaseDestructor(void* model) {
     // Only models a world registered matter: those can sit in our tables.
     void* world = nullptr;
     memcpy(&world, static_cast<unsigned char*>(model) + kRenderModelWorldOffset, sizeof(world));
-    if (world != nullptr) {
+    if (world != nullptr && g_modelLifetimeInstalled.load(std::memory_order_acquire)) {
         AcquireSRWLockExclusive(&g_freedModelsLock);
         g_freedModels.push_back(model);
         ReleaseSRWLockExclusive(&g_freedModelsLock);
         g_freedModelCount.fetch_add(1, std::memory_order_relaxed);
+        NoteModelFreeThread(model, world);
     }
     return g_originalModelBaseDestructor(model);
 }
@@ -12618,6 +12651,7 @@ extern "C" void* __fastcall HookModelBaseDestructor(void* model) {
 void NoteWorldFreed(void* world, const char* what) {
     // Entries recorded under the old generation are ignored from now on
     // (dirty list, screen placements); tracks are dropped at the next flush.
+    ForgetSourceWorld(world);
     g_sourceWorldGeneration.fetch_add(1, std::memory_order_acq_rel);
     g_worldFreeSerial.fetch_add(1, std::memory_order_acq_rel);
     static std::atomic<int> logged{0};
@@ -12642,7 +12676,7 @@ extern "C" void* __fastcall HookWorldDestructor(void* world) {
 
 // True when model was freed since the last purge. Any thread.
 bool ModelFreedSincePurge(const void* model) {
-    if (!g_modelLifetimeInstalled) {
+    if (!g_modelLifetimeInstalled.load(std::memory_order_acquire)) {
         return false;
     }
     AcquireSRWLockShared(&g_freedModelsLock);
@@ -12658,7 +12692,7 @@ void ForgetRenderWorldExportModels(const std::vector<void*>& freedSorted);
 // retired) and before anything stored is read again. Returns true when a whole
 // render world was freed since the last call.
 bool PurgeFreedModels() {
-    if (!g_modelLifetimeInstalled) {
+    if (!g_modelLifetimeInstalled.load(std::memory_order_acquire)) {
         return false;
     }
     const std::uint64_t worldFrees = g_worldFreeSerial.load(std::memory_order_acquire);
@@ -12723,30 +12757,46 @@ bool PurgeFreedModels() {
     return worldFreed;
 }
 
-void InstallModelLifetimeHooks() {
-    if (!g_modelLifetimeHooks || g_layout != &kSteamLayout || !g_sourceLevelInstalled) {
-        return;
+// All three hooks or none: a missing one would leave a free path uncovered.
+// Called by InstallSourceLevelHooks before its own hooks go live.
+bool InstallModelLifetimeHooks() {
+    if (g_modelLifetimeInstalled.load(std::memory_order_acquire)) {
+        return true;
     }
-    void* original = nullptr;
+    if (g_layout != &kSteamLayout) {
+        Log("Model lifetime hooks are only mapped for the Steam build.");
+        return false;
+    }
+    void* destructor = nullptr;
+    void* freeWorld = nullptr;
+    void* worldDestructor = nullptr;
     if (!InstallInlineHook(kSteamModelBaseDestructorRva, kSteamModelBaseDestructorBytes,
                            sizeof(kSteamModelBaseDestructorBytes),
-                           reinterpret_cast<const void*>(&HookModelBaseDestructor), &original,
-                           "render-model destructor")) {
-        return;
+                           reinterpret_cast<const void*>(&HookModelBaseDestructor), &destructor,
+                           "render-model destructor") ||
+        !InstallInlineHook(kSteamFreeWorldRva, kSteamFreeWorldBytes, sizeof(kSteamFreeWorldBytes),
+                           reinterpret_cast<const void*>(&HookFreeWorld), &freeWorld,
+                           "render-world FreeWorld") ||
+        !InstallInlineHook(kSteamWorldDestructorRva, kSteamWorldDestructorBytes,
+                           sizeof(kSteamWorldDestructorBytes),
+                           reinterpret_cast<const void*>(&HookWorldDestructor), &worldDestructor,
+                           "render-world destructor")) {
+        // A hook that did go in calls through its trampoline; with the flag off
+        // it only forwards.
+        if (destructor != nullptr) {
+            g_originalModelBaseDestructor = reinterpret_cast<ThisCallFn>(destructor);
+        }
+        if (freeWorld != nullptr) {
+            g_originalFreeWorld = reinterpret_cast<ThisCallFn>(freeWorld);
+        }
+        return false;
     }
-    g_originalModelBaseDestructor = reinterpret_cast<ThisCallFn>(original);
-    if (InstallInlineHook(kSteamFreeWorldRva, kSteamFreeWorldBytes, sizeof(kSteamFreeWorldBytes),
-                          reinterpret_cast<const void*>(&HookFreeWorld), &original,
-                          "render-world FreeWorld")) {
-        g_originalFreeWorld = reinterpret_cast<ThisCallFn>(original);
-    }
-    if (InstallInlineHook(kSteamWorldDestructorRva, kSteamWorldDestructorBytes,
-                          sizeof(kSteamWorldDestructorBytes),
-                          reinterpret_cast<const void*>(&HookWorldDestructor), &original,
-                          "render-world destructor")) {
-        g_originalWorldDestructor = reinterpret_cast<ThisCallFn>(original);
-    }
-    g_modelLifetimeInstalled = true;
+    g_originalModelBaseDestructor = reinterpret_cast<ThisCallFn>(destructor);
+    g_originalFreeWorld = reinterpret_cast<ThisCallFn>(freeWorld);
+    g_originalWorldDestructor = reinterpret_cast<ThisCallFn>(worldDestructor);
+    g_modelLifetimeInstalled.store(true, std::memory_order_release);
+    Log("Model lifetime hooks installed (model destructor, FreeWorld, world destructor).");
+    return true;
 }
 
 
@@ -13585,7 +13635,6 @@ DWORD WINAPI InstallThread(void*) {
             InstallScreenParticleHook();
         }
         InstallCameraCutLogHooks();
-        InstallModelLifetimeHooks();
         // In source mode both the world and first-person layers run after the
         // flush; the per-draw hook is kept only for the A/B comparison.
         const bool perDrawNeeded =
