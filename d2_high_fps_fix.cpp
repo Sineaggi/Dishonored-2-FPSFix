@@ -9978,7 +9978,7 @@ struct D2RWDrawOwner {
     std::uint32_t flushSerial;    // newest flush serial when the draw was recorded
     std::uint32_t viewSerial;     // kind 1: main-view serial its matrices were built for, else 0
     std::uint32_t entry;          // kind 2: draw entry index (model+0x228 table)
-    std::uint32_t firstInstance;  // kind 2: StartInstanceLocation of the batch
+    std::uint32_t firstInstance;  // kind 2: first instance index (instance stream offset / stride), 0xFFFFFFFF unknown
     std::uint32_t instanceCount;  // kind 2
 };
 static_assert(sizeof(D2RWDrawOwner) == 48, "D2RWDrawOwner layout");
@@ -10083,15 +10083,37 @@ bool InstallModelSurfaceDrawHook() {
 // per item at 0x2A23B1 (mov rcx,rdi; call [rax+0A0h]; next 0x2A23BA). At that
 // point: item = *[rbp+30h] (the item cursor, advanced only after the draw),
 // entry = u16 [item+0], instance count = u32 [rbp+3Ch], static-world model =
-// [rbp+150h] (rcx home). r14/r15 are reused in the loop and not read.
+// [rbp+150h] (also r15). IASetVertexBuffers' arrays are live in r12
+// (buffers), r14 (strides) and rsi (offsets), stream count [rbp+38h]; they
+// are heap temporaries freed after the draw.
 // The site is replaced by a jmp to a stub that sets the owner, makes the same
 // call with rsp and rax/rdx/r8/r9 unchanged, clears the owner and jumps back.
 constexpr std::uintptr_t kSteamStaticDrawSiteRva = 0x2A23B1;
 constexpr unsigned char kSteamStaticDrawSiteBytes[9] = {
     0x48, 0x8B, 0xCF, 0xFF, 0x90, 0xA0, 0x00, 0x00, 0x00};
 std::atomic<std::uint64_t> g_staticOwnerSets{0};
+std::atomic<std::uint64_t> g_staticOwnerNoInstanceSlot{0};
 
-void SetStaticDrawOwnerUnguarded(const unsigned char* frame) {
+// The per-instance stream is the slot bound to the model's own instance
+// arkBuffer (embedded at model+0x140 or +0x1D0, ID3D11Buffer* at +0);
+// firstInstance = its byte offset / stride. 0xFFFFFFFF when not found.
+std::uint32_t StaticFirstInstance(const unsigned char* model, void* const* buffers,
+                                  const std::uint32_t* strides, const std::uint32_t* offsets,
+                                  std::uint32_t streams) {
+    const void* instanceBuffers[2] = {ReadAt<const void*>(model, 0x140),
+                                      ReadAt<const void*>(model, 0x1D0)};
+    for (std::uint32_t slot = 0; slot < streams && slot < 16; ++slot) {
+        if (buffers[slot] != nullptr &&
+            (buffers[slot] == instanceBuffers[0] || buffers[slot] == instanceBuffers[1]) &&
+            strides[slot] != 0) {
+            return offsets[slot] / strides[slot];
+        }
+    }
+    return 0xFFFFFFFFu;
+}
+
+void SetStaticDrawOwnerUnguarded(const unsigned char* frame, void* const* buffers,
+                                 const std::uint32_t* strides, const std::uint32_t* offsets) {
     const auto* cursor = ReadAt<const unsigned char* const*>(frame, 0x30);
     const unsigned char* item = cursor != nullptr ? *cursor : nullptr;
     D2RWDrawOwner& owner = t_drawOwner;
@@ -10103,16 +10125,25 @@ void SetStaticDrawOwnerUnguarded(const unsigned char* frame) {
     owner.flushSerial = g_drawSerial.load(std::memory_order_relaxed);
     owner.viewSerial = 0;
     owner.entry = item != nullptr ? ReadAt<std::uint16_t>(item, 0) : 0;
-    owner.firstInstance = 0;  // filled from the instance stream offset (pending)
     owner.instanceCount = ReadAt<std::uint32_t>(frame, 0x3C);
+    const auto* model = static_cast<const unsigned char*>(owner.model);
+    owner.firstInstance =
+        model != nullptr && buffers != nullptr && strides != nullptr && offsets != nullptr
+            ? StaticFirstInstance(model, buffers, strides, offsets,
+                                  ReadAt<std::uint32_t>(frame, 0x38))
+            : 0xFFFFFFFFu;
+    if (owner.firstInstance == 0xFFFFFFFFu) {
+        g_staticOwnerNoInstanceSlot.fetch_add(1, std::memory_order_relaxed);
+    }
     t_drawOwnerSet = true;
 }
 
 extern "C" void __fastcall SetStaticDrawOwner(const unsigned char* frame,
-                                              const unsigned char* siteRsp) {
-    (void)siteRsp;
+                                              void* const* buffers,
+                                              const std::uint32_t* strides,
+                                              const std::uint32_t* offsets) {
     __try {
-        SetStaticDrawOwnerUnguarded(frame);
+        SetStaticDrawOwnerUnguarded(frame, buffers, strides, offsets);
         g_staticOwnerSets.fetch_add(1, std::memory_order_relaxed);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         t_drawOwnerSet = false;
@@ -10147,7 +10178,9 @@ bool InstallStaticDrawOwnerHook() {
         0x41, 0x51,                          // push r9
         0x48, 0x83, 0xEC, 0x20,              // sub rsp,20h
         0x48, 0x89, 0xE9,                    // mov rcx,rbp
-        0x48, 0x8D, 0x54, 0x24, 0x40,        // lea rdx,[rsp+40h] (rsp at the site)
+        0x4C, 0x89, 0xE2,                    // mov rdx,r12 (vertex buffers array)
+        0x4D, 0x89, 0xF0,                    // mov r8,r14  (strides array)
+        0x49, 0x89, 0xF1,                    // mov r9,rsi  (offsets array)
         0xFF, 0x15, 0, 0, 0, 0,              // call [rip+setOwner]      (patched)
         0x48, 0x83, 0xC4, 0x20,              // add rsp,20h
         0x41, 0x59,                          // pop r9
@@ -10164,10 +10197,10 @@ bool InstallStaticDrawOwnerHook() {
     };
     std::size_t length = sizeof(code);
     memcpy(stub, code, length);
-    const std::size_t setCall = 18;     // offset of the first FF 15
-    const std::size_t clearCall = 47;   // offset of the second FF 15
-    const std::size_t jumpTarget = 63;  // the 8-byte address after FF 25 00000000
-    static_assert(sizeof(code) == 71, "stub layout");
+    const std::size_t setCall = 22;     // offset of the first FF 15
+    const std::size_t clearCall = 51;   // offset of the second FF 15
+    const std::size_t jumpTarget = 67;  // the 8-byte address after FF 25 00000000
+    static_assert(sizeof(code) == 75, "stub layout");
     const std::uintptr_t back = reinterpret_cast<std::uintptr_t>(site) + sizeof(kSteamStaticDrawSiteBytes);
     memcpy(stub + jumpTarget, &back, sizeof(back));
     // Function pointers stored after the code; rip-relative from each call.
@@ -11638,9 +11671,11 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_drawnStampedMain.load()),
                     static_cast<unsigned long long>(g_drawnRewritten.load()));
                 Log("RenderWorldExport draw owners (since start): model surface draws "
-                    "tagged %llu, static-world batches tagged %llu.",
+                    "tagged %llu, static-world batches tagged %llu (no instance stream "
+                    "found %llu).",
                     static_cast<unsigned long long>(g_drawOwnerSets.load()),
-                    static_cast<unsigned long long>(g_staticOwnerSets.load()));
+                    static_cast<unsigned long long>(g_staticOwnerSets.load()),
+                    static_cast<unsigned long long>(g_staticOwnerNoInstanceSlot.load()));
                 Log("RenderWorldExport draw matrices (since start): 0x319BB0 builds %llu, "
                     "main view %llu (last other view %p, main %p), same model again in "
                     "a frame %llu, calls from other sites %llu.",
