@@ -10105,6 +10105,10 @@ void ReleaseBuffer(void* buffer) {
     }
 }
 
+std::vector<std::uint32_t> g_rwSkinCommitStamp;    // per handle: frameIndex of last commit seen
+std::vector<const void*> g_rwSkinWalkModel;        // per handle: model last walked
+std::vector<std::uint64_t> g_rwSkinClothHash;      // per handle
+
 void ClearRenderWorldExport() {
     g_rwModels.clear();
     g_rwSlotPointer.clear();
@@ -10463,9 +10467,6 @@ void AppendSkinnedSurfaces(D2RWModel& entry) {
 // pointer inside [model+0x1F50+16*lod] from game code with no MarkDirty
 // (re-corpus notes/skinned-walk-writers.md). So the full walk runs only for
 // models committed this flush or whose cloth pointers changed.
-std::vector<std::uint32_t> g_rwSkinCommitStamp;    // per handle: frameIndex of last commit seen
-std::vector<const void*> g_rwSkinWalkModel;        // per handle: model last walked
-std::vector<std::uint64_t> g_rwSkinClothHash;      // per handle
 std::uint64_t g_rwSkinWalks = 0;
 std::uint64_t g_rwSkinWalkSkips = 0;
 std::uint64_t g_rwSkinSkipChecks = 0;      // RenderWorldExportLog: skipped models re-walked
