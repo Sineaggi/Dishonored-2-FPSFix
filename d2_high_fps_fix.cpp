@@ -9560,7 +9560,9 @@ RwSurfaceSignature ReadSurfaceSignature(const unsigned char* model, bool skinned
     }
     if (skinned) {
         // The engine also fills entries after the count is set (0x25E4D0
-        // writes +0x30, +0x40, +0x58), so hash what the export reads.
+        // writes +0x30, +0x40, +0x58), so hash what the export reads. +0x40/
+        // +0x48 (joint views) and cloth's +0x30 flip every frame, so only
+        // whether +0x30 is set counts.
         signature.lod = ReadAt<std::int32_t>(model, 0x1FB8);
         std::uint64_t hash = 1469598103934665603ull;
         const auto mix = [&hash](std::uint64_t value) {
@@ -9570,8 +9572,7 @@ RwSurfaceSignature ReadSurfaceSignature(const unsigned char* model, bool skinned
         for (std::uint32_t index = 0; data != nullptr && index < signature.count && index < 256; ++index) {
             const unsigned char* surface = data + static_cast<std::size_t>(index) * 0x80;
             mix(reinterpret_cast<std::uintptr_t>(ReadAt<const void*>(surface, 0x00)));
-            mix(reinterpret_cast<std::uintptr_t>(ReadAt<const void*>(surface, 0x30)));
-            mix(reinterpret_cast<std::uintptr_t>(ReadAt<const void*>(surface, 0x40)));
+            mix(ReadAt<const void*>(surface, 0x30) != nullptr ? 1u : 0u);
             mix(ReadAt<std::uint32_t>(surface, 0x58));
             mix(ReadAt<std::uint32_t>(surface, 0x5C));
             mix(ReadAt<std::uint32_t>(surface, 0x60));
