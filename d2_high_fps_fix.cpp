@@ -10125,6 +10125,9 @@ void ClearRenderWorldExport() {
     g_rwGeometryChanged.clear();
     g_rwModelTimes.clear();
     g_rwModelDraw.clear();
+    g_rwSkinCommitStamp.clear();
+    g_rwSkinWalkModel.clear();
+    g_rwSkinClothHash.clear();
     g_rwSkinPalettes.clear();
     g_rwPaletteSlots.clear();
 }
@@ -10454,6 +10457,70 @@ void AppendSkinnedSurfaces(D2RWModel& entry) {
 
 // Skinned state that changes per frame: which joint buffer is current, LOD
 // and the visible meshes (arkSkinnedRenderModel).
+// Skinned surface lists change only when the model is committed (flush ->
+// 0x2395A0 -> vtbl+0xC8 0x25D920 -> 0x25ED30 rebuilds +0x1C40/+0x1F40/+0x1E40
+// from LOD, masks and remap), except cloth: 0x25E650 swaps a triangles
+// pointer inside [model+0x1F50+16*lod] from game code with no MarkDirty
+// (re-corpus notes/skinned-walk-writers.md). So the full walk runs only for
+// models committed this flush or whose cloth pointers changed.
+std::vector<std::uint32_t> g_rwSkinCommitStamp;    // per handle: frameIndex of last commit seen
+std::vector<const void*> g_rwSkinWalkModel;        // per handle: model last walked
+std::vector<std::uint64_t> g_rwSkinClothHash;      // per handle
+std::uint64_t g_rwSkinWalks = 0;
+std::uint64_t g_rwSkinWalkSkips = 0;
+
+std::uint64_t ClothPointerHashUnguarded(const unsigned char* model) {
+    const std::int32_t lod = ReadAt<std::int32_t>(model, 0x1FB8);
+    if (lod < 0 || lod >= 6) {
+        return 0;
+    }
+    const auto* cloth = ReadAt<const void* const*>(model, 0x1F50 + 16 * static_cast<std::size_t>(lod));
+    std::uint32_t count = ReadAt<std::uint32_t>(model, 0x1F58 + 16 * static_cast<std::size_t>(lod)) &
+                          0xFFFFFF;
+    std::uint64_t hash = 1469598103934665603ull ^ static_cast<std::uint64_t>(lod);
+    hash = (hash ^ reinterpret_cast<std::uintptr_t>(cloth)) * 1099511628211ull;
+    if (cloth == nullptr) {
+        return hash;
+    }
+    count = std::min<std::uint32_t>(count, 64);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        hash = (hash ^ reinterpret_cast<std::uintptr_t>(cloth[index])) * 1099511628211ull;
+    }
+    return hash;
+}
+
+std::uint64_t ClothPointerHash(const unsigned char* model) {
+    __try {
+        return ClothPointerHashUnguarded(model);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return ~0ull;  // forces a walk, which has its own guard
+    }
+}
+
+void StampSkinCommit(std::uint32_t handle) {
+    if (handle >= g_rwSkinCommitStamp.size()) {
+        g_rwSkinCommitStamp.resize(static_cast<std::size_t>(handle) + 1, 0);
+    }
+    g_rwSkinCommitStamp[handle] = g_rwSnapshot.frameIndex;
+}
+
+// Flush thread: does this skinned model need its visible meshes walked?
+bool SkinnedSurfacesMayHaveChanged(std::uint32_t handle, const void* model) {
+    if (handle >= g_rwSkinWalkModel.size()) {
+        g_rwSkinWalkModel.resize(static_cast<std::size_t>(handle) + 1, nullptr);
+        g_rwSkinClothHash.resize(static_cast<std::size_t>(handle) + 1, 0);
+    }
+    const std::uint64_t clothHash = ClothPointerHash(static_cast<const unsigned char*>(model));
+    const bool committed = handle < g_rwSkinCommitStamp.size() &&
+                           g_rwSkinCommitStamp[handle] == g_rwSnapshot.frameIndex;
+    const bool walk = committed || g_rwSkinWalkModel[handle] != model ||
+                      g_rwSkinClothHash[handle] != clothHash;
+    g_rwSkinWalkModel[handle] = model;
+    g_rwSkinClothHash[handle] = clothHash;
+    ++(walk ? g_rwSkinWalks : g_rwSkinWalkSkips);
+    return walk;
+}
+
 void ReadSkinnedState(D2RWModel& entry, const unsigned char* model) {
     entry.jointBuffer[0] = ReadAt<void*>(model, 0x2008);
     entry.jointBuffer[1] = ReadAt<void*>(model, 0x2008 + 0x38);
@@ -10858,6 +10925,19 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                        }),
         g_rwSkinnedHandles.end());
     D2_ZONE_BEGIN(zSkinWalk, "export: skinned walk");
+    // Models committed in this flush (dirty list and their attached models).
+    for (const SourceDirtyModel& dirtyModel : dirty) {
+        StampSkinCommit(dirtyModel.handle);
+        const void* linked = nullptr;
+        memcpy(&linked, static_cast<unsigned char*>(dirtyModel.model) +
+                            kRenderModelLinkedModelOffset, sizeof(linked));
+        if (linked != nullptr && linked != dirtyModel.model) {
+            std::uint16_t linkedHandle = 0;
+            memcpy(&linkedHandle, static_cast<const unsigned char*>(linked) +
+                                      kRenderModelHandleOffset, sizeof(linkedHandle));
+            StampSkinCommit(linkedHandle);
+        }
+    }
     for (std::uint32_t handle : g_rwSkinnedHandles) {
         D2RWModel& entry = g_rwModels[handle];
         if (SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
@@ -10865,9 +10945,13 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             NoteModelTime(handle, bytes);
             ReadSkinnedState(entry, bytes);
             if ((entry.flags & kRwGeometryChanged) == 0 &&
-                RefreshModelSurfaces(entry, bytes, handle)) {
-                entry.flags |= kRwGeometryChanged;
-                g_rwGeometryChanged.push_back(handle);
+                SkinnedSurfacesMayHaveChanged(handle, entry.model)) {
+                if (RefreshModelSurfaces(entry, bytes, handle)) {
+                    entry.flags |= kRwGeometryChanged;
+                    g_rwGeometryChanged.push_back(handle);
+                } else if (g_skinnedReadFaulted) {
+                    g_rwSkinWalkModel[handle] = nullptr;  // walk again next build
+                }
             }
         }
     }
@@ -11006,9 +11090,12 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                         static_cast<double>(g_rwStats.builds),
                     t[4] * toMs, t[5] * toMs);
                 Log("RenderWorldExport palettes: last second %llu evaluated off screen "
-                    "(parallel), %llu left to the upload hook.",
+                    "(parallel), %llu left to the upload hook; skinned walks %llu, "
+                    "skipped (not committed, cloth unchanged) %llu.",
                     static_cast<unsigned long long>(g_rwPaletteEvaluated),
-                    static_cast<unsigned long long>(g_rwPaletteHooked));
+                    static_cast<unsigned long long>(g_rwPaletteHooked),
+                    static_cast<unsigned long long>(g_rwSkinWalks),
+                    static_cast<unsigned long long>(g_rwSkinWalkSkips));
             }
             std::array<std::uint64_t, 8> classes{};
             for (std::uint32_t handle = 0; handle < g_rwSnapshot.handleCount; ++handle) {
@@ -11234,6 +11321,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             g_rwStats = {};
             g_rwPaletteEvaluated = 0;
             g_rwPaletteHooked = 0;
+            g_rwSkinWalks = 0;
+            g_rwSkinWalkSkips = 0;
             g_rwStats.lastLog = buildEnd;
         }
     }
