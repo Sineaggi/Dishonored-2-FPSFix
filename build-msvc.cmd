@@ -23,20 +23,10 @@ if errorlevel 1 (
 
 if not exist "build" mkdir "build"
 
-rem Optional profiling build: set TRACY_DIR to a Tracy source tree (e.g. 0.15.0)
-rem to add Tracy zones for the flush hook and export phases. Test builds only.
-set "TRACY_FLAGS="
-set "TRACY_SRC="
-if defined TRACY_DIR (
-  set "TRACY_FLAGS=/DD2FIX_TRACY /DTRACY_ENABLE /DTRACY_ON_DEMAND /I"%TRACY_DIR%\public""
-  set "TRACY_SRC="%TRACY_DIR%\public\TracyClient.cpp""
-  echo Tracy profiling build from %TRACY_DIR%
-)
-
-cl.exe /nologo /std:c++17 /O2 /EHsc /W4 /LD /DUNICODE /D_UNICODE %TRACY_FLAGS% ^
+cl.exe /nologo /std:c++17 /O2 /EHsc /W4 /LD /DUNICODE /D_UNICODE ^
   /Fo:"build\\" ^
-  "d2_high_fps_fix.cpp" %TRACY_SRC% ^
-  /link /OUT:"build\Dishonored2HighFPSFix.asi" bcrypt.lib user32.lib gdi32.lib ws2_32.lib dbghelp.lib advapi32.lib
+  "d2_high_fps_fix.cpp" ^
+  /link /OUT:"build\Dishonored2HighFPSFix.asi" bcrypt.lib user32.lib gdi32.lib
 
 if errorlevel 1 (
   echo.

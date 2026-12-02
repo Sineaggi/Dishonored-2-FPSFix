@@ -25,18 +25,26 @@
 
 #include "frame_cap.h"
 
-// Optional Tracy zones (build-msvc.cmd with TRACY_DIR set; never in releases).
-// D2_ZONE_BEGIN/END bracket straight-line phases; D2_FRAME marks one flush.
-#ifdef D2FIX_TRACY
-#include <tracy/TracyC.h>
-#define D2_ZONE_BEGIN(ctx, name) TracyCZoneN(ctx, name, 1)
-#define D2_ZONE_END(ctx) TracyCZoneEnd(ctx)
-#define D2_FRAME(name) TracyCFrameMarkNamed(name)
-#else
-#define D2_ZONE_BEGIN(ctx, name) ((void)0)
-#define D2_ZONE_END(ctx) ((void)0)
+// Tracy zones through the shared D2Tracy.asi client (re-corpus); no-ops when
+// it is not loaded. D2_ZONE_BEGIN/END bracket straight-line phases. Frame
+// marks come from D2Tracy itself (per Present).
+#include "d2tracy_client.h"
+inline ::d2t::Ctx D2ZoneBegin(const char* name, const char* file, uint32_t line) {
+    ::d2t::Api& api = ::d2t::api();
+    if (!api.ok) {
+        return {};
+    }
+    return api.zone_begin_alloc(api.alloc_srcloc_name(line, file, strlen(file), name, strlen(name),
+                                                      name, strlen(name), 0), 1);
+}
+inline void D2ZoneEnd(::d2t::Ctx ctx) {
+    if (::d2t::api().ok) {
+        ::d2t::api().zone_end(ctx);
+    }
+}
+#define D2_ZONE_BEGIN(ctx, name) const ::d2t::Ctx ctx = D2ZoneBegin(name, __FILE__, __LINE__)
+#define D2_ZONE_END(ctx) D2ZoneEnd(ctx)
 #define D2_FRAME(name) ((void)0)
-#endif
 #include "joint_pose_interpolation.h"
 
 // Exported to other mods; see D2RW_MaterialTextures.
