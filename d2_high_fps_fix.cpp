@@ -9678,6 +9678,16 @@ void LogViewParms() {
         copy.deltaTime[1], copy.deltaTime[2], copy.deltaTime[3], copy.deltaTime[4],
         copy.envCount, before);
     g_viewSetupsPerFlushMax = 0;
+    static bool namesLogged = false;
+    if (!namesLogged && ParmName(972) != nullptr) {
+        namesLogged = true;
+        std::string line;
+        for (std::uint32_t index = 960; index < 992; ++index) {
+            const char* name = ParmName(index);
+            line += std::to_string(index) + "=" + (name != nullptr ? name : "?") + " ";
+        }
+        Log("RenderWorldExport parameter names 960-991: %s", line.c_str());
+    }
     static std::uint32_t loggedCount = 0;
     static std::uint16_t loggedFirst = 0;
     if (copy.envCount == 0 || (copy.envCount == loggedCount && copy.envIndex[0] == loggedFirst)) {
@@ -9749,6 +9759,22 @@ void* ReadGameRenderWorld() {
     return world;
 }
 
+// Per-model shader time, read where the build already touches the model
+// (same cache line as the surface list at +0x1C00); a separate pass over every
+// model cost ~1 ms on large maps.
+std::vector<D2RWModelTime> g_rwModelTimes;
+void NoteModelTime(std::uint32_t handle, const unsigned char* bytes) {
+    if (handle >= g_rwModelTimes.size()) {
+        g_rwModelTimes.resize(static_cast<std::size_t>(handle) + 1);
+    }
+    D2RWModelTime& time = g_rwModelTimes[handle];
+    time.timeOffset = ReadAt<float>(bytes, 0x1C2C);
+    time.timeScale = static_cast<std::uint8_t>((bytes[0x1C31] >> 4) & 7);
+}
+void RefreshModelTimes(std::uint32_t /*handleCount*/) {
+    g_rwModelTimes.resize(g_rwModels.size());
+}
+
 // Every buffer in g_rwSurfaces/g_rwStreams holds one reference, taken when
 // its slice is appended and dropped when the slice is (compaction, clear), so
 // any pointer in the current snapshot stays alive at least until the next
@@ -9782,6 +9808,7 @@ void ClearRenderWorldExport() {
     g_rwSurfaceListSeen.clear();
     g_rwSkinnedHandles.clear();
     g_rwGeometryChanged.clear();
+    g_rwModelTimes.clear();
 }
 
 // Flush thread: freed models' slots are marked so the next snapshot reports
@@ -10225,6 +10252,7 @@ bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
             g_rwSurfaceListSeen.resize(static_cast<std::size_t>(handle) + 1);
         }
         g_rwSurfaceListSeen[handle] = {};
+        NoteModelTime(handle, bytes);
         RefreshModelSurfaces(entry, bytes, handle);
         if (skinned) {
             ReadSkinnedState(entry, bytes);
@@ -10268,23 +10296,6 @@ void NoteRenderWorldMoved(const SourceWorldView& view, void* model, std::uint16_
         entry.flags &= static_cast<std::uint8_t>(~kRwFirstPerson);
     }
     g_rwMoved.push_back(handle);
-}
-
-std::vector<D2RWModelTime> g_rwModelTimes;
-void RefreshModelTimes(std::uint32_t handleCount) {
-    g_rwModelTimes.resize(g_rwModels.size());
-    for (std::size_t index = 0; index < g_rwModels.size(); ++index) {
-        D2RWModelTime& time = g_rwModelTimes[index];
-        const D2RWModel& entry = g_rwModels[index];
-        if (index >= handleCount || (entry.flags & kRwAlive) == 0 || entry.model == nullptr ||
-            g_layout != &kSteamLayout) {
-            time = {};
-            continue;
-        }
-        const auto* bytes = static_cast<const unsigned char*>(entry.model);
-        time.timeOffset = ReadAt<float>(bytes, 0x1C2C);
-        time.timeScale = static_cast<std::uint8_t>((bytes[0x1C31] >> 4) & 7);
-    }
 }
 
 // Re-read slices leave old ones behind; once the arrays are mostly garbage,
@@ -10515,6 +10526,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         D2RWModel& entry = g_rwModels[handle];
         if (SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
             const auto* bytes = static_cast<const unsigned char*>(entry.model);
+            NoteModelTime(handle, bytes);
             ReadSkinnedState(entry, bytes);
             if ((entry.flags & kRwGeometryChanged) == 0 &&
                 RefreshModelSurfaces(entry, bytes, handle)) {
@@ -10531,6 +10543,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             !SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
             continue;
         }
+        NoteModelTime(handle, static_cast<const unsigned char*>(entry.model));
         if (RefreshModelSurfaces(entry, static_cast<const unsigned char*>(entry.model), handle)) {
             entry.flags |= kRwGeometryChanged;
             g_rwGeometryChanged.push_back(handle);
@@ -15297,6 +15310,29 @@ extern "C" __declspec(dllexport) const void* D2RW_GetSnapshot(std::uint32_t want
 
 extern "C" __declspec(dllexport) const void* D2RW_GetStaticWorld(std::uint32_t wantVersion) {
     return GetStaticWorld(wantVersion);
+}
+
+// A material's parameter value (16 bytes, e.g. vegetanim/leafamplitude 972)
+// from its block at +0x70 (values +0, u16 indices +0x10, count +0x18).
+// Returns false when the material does not set it (the shader then uses the
+// parameter's default, decl+0x50).
+extern "C" __declspec(dllexport) bool D2RW_MaterialParm(const void* materialPointer,
+                                                        std::uint32_t index, float* out4) {
+    const auto* material = static_cast<const unsigned char*>(materialPointer);
+    if (material == nullptr || out4 == nullptr || g_layout != &kSteamLayout) {
+        return false;
+    }
+    const unsigned char* block = material + 0x70;
+    const auto* values = ReadAt<const unsigned char*>(block, 0x0);
+    const auto* indices = ReadAt<const std::uint16_t*>(block, 0x10);
+    const std::uint32_t count = ReadAt<std::uint32_t>(block, 0x18) & 0xFFFFFF;
+    for (std::uint32_t k = 0; values != nullptr && indices != nullptr && k < count; ++k) {
+        if (indices[k] == index) {
+            memcpy(out4, values + static_cast<std::size_t>(k) * 16, 16);
+            return true;
+        }
+    }
+    return false;
 }
 
 // The main view's time and environment parameters (D2RWViewParms, version 1),
