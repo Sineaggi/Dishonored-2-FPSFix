@@ -10079,6 +10079,135 @@ bool InstallModelSurfaceDrawHook() {
     return true;
 }
 
+// Static-world batches: 0x2A1BE0's item loop records one DrawIndexedInstanced
+// per item at 0x2A23B1 (mov rcx,rdi; call [rax+0A0h]; next 0x2A23BA). At that
+// point: item = *[rbp+30h] (the item cursor, advanced only after the draw),
+// entry = u16 [item+0], instance count = u32 [rbp+3Ch], static-world model =
+// [rbp+150h] (rcx home). r14/r15 are reused in the loop and not read.
+// The site is replaced by a jmp to a stub that sets the owner, makes the same
+// call with rsp and rax/rdx/r8/r9 unchanged, clears the owner and jumps back.
+constexpr std::uintptr_t kSteamStaticDrawSiteRva = 0x2A23B1;
+constexpr unsigned char kSteamStaticDrawSiteBytes[9] = {
+    0x48, 0x8B, 0xCF, 0xFF, 0x90, 0xA0, 0x00, 0x00, 0x00};
+std::atomic<std::uint64_t> g_staticOwnerSets{0};
+
+void SetStaticDrawOwnerUnguarded(const unsigned char* frame) {
+    const auto* cursor = ReadAt<const unsigned char* const*>(frame, 0x30);
+    const unsigned char* item = cursor != nullptr ? *cursor : nullptr;
+    D2RWDrawOwner& owner = t_drawOwner;
+    owner.version = 1;
+    owner.kind = 2;
+    owner.model = ReadAt<const void*>(frame, 0x150);
+    owner.drawSurface = item;
+    owner.handle = 0;
+    owner.flushSerial = g_drawSerial.load(std::memory_order_relaxed);
+    owner.viewSerial = 0;
+    owner.entry = item != nullptr ? ReadAt<std::uint16_t>(item, 0) : 0;
+    owner.firstInstance = 0;  // filled from the instance stream offset (pending)
+    owner.instanceCount = ReadAt<std::uint32_t>(frame, 0x3C);
+    t_drawOwnerSet = true;
+}
+
+extern "C" void __fastcall SetStaticDrawOwner(const unsigned char* frame,
+                                              const unsigned char* siteRsp) {
+    (void)siteRsp;
+    __try {
+        SetStaticDrawOwnerUnguarded(frame);
+        g_staticOwnerSets.fetch_add(1, std::memory_order_relaxed);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        t_drawOwnerSet = false;
+    }
+}
+
+extern "C" void __fastcall ClearStaticDrawOwner() {
+    t_drawOwnerSet = false;
+}
+
+bool InstallStaticDrawOwnerHook() {
+    if (g_layout != &kSteamLayout) {
+        return false;
+    }
+    auto* site = reinterpret_cast<unsigned char*>(g_executableBase + kSteamStaticDrawSiteRva);
+    if (memcmp(site, kSteamStaticDrawSiteBytes, sizeof(kSteamStaticDrawSiteBytes)) != 0) {
+        Log("Static draw-owner hook not installed: 0x2A23B1 does not match this build.");
+        return false;
+    }
+    auto* stub = static_cast<unsigned char*>(
+        AllocateRelayNear(reinterpret_cast<std::uintptr_t>(site)));
+    if (stub == nullptr) {
+        Log("Static draw-owner hook not installed: no memory near the site.");
+        return false;
+    }
+    // At the site rsp is 16-aligned (just before a call). Four pushes and a
+    // 0x20 shadow keep it aligned for our calls.
+    const unsigned char code[] = {
+        0x50,                                // push rax
+        0x52,                                // push rdx
+        0x41, 0x50,                          // push r8
+        0x41, 0x51,                          // push r9
+        0x48, 0x83, 0xEC, 0x20,              // sub rsp,20h
+        0x48, 0x89, 0xE9,                    // mov rcx,rbp
+        0x48, 0x8D, 0x54, 0x24, 0x40,        // lea rdx,[rsp+40h] (rsp at the site)
+        0xFF, 0x15, 0, 0, 0, 0,              // call [rip+setOwner]      (patched)
+        0x48, 0x83, 0xC4, 0x20,              // add rsp,20h
+        0x41, 0x59,                          // pop r9
+        0x41, 0x58,                          // pop r8
+        0x5A,                                // pop rdx
+        0x58,                                // pop rax
+        0x48, 0x8B, 0xCF,                    // mov rcx,rdi
+        0xFF, 0x90, 0xA0, 0x00, 0x00, 0x00,  // call [rax+0A0h]  (DrawIndexedInstanced)
+        0x48, 0x83, 0xEC, 0x20,              // sub rsp,20h
+        0xFF, 0x15, 0, 0, 0, 0,              // call [rip+clearOwner]    (patched)
+        0x48, 0x83, 0xC4, 0x20,              // add rsp,20h
+        0xFF, 0x25, 0, 0, 0, 0,              // jmp [rip+0]
+        0, 0, 0, 0, 0, 0, 0, 0,              // -> site + 9
+    };
+    std::size_t length = sizeof(code);
+    memcpy(stub, code, length);
+    const std::size_t setCall = 18;     // offset of the first FF 15
+    const std::size_t clearCall = 47;   // offset of the second FF 15
+    const std::size_t jumpTarget = 63;  // the 8-byte address after FF 25 00000000
+    static_assert(sizeof(code) == 71, "stub layout");
+    const std::uintptr_t back = reinterpret_cast<std::uintptr_t>(site) + sizeof(kSteamStaticDrawSiteBytes);
+    memcpy(stub + jumpTarget, &back, sizeof(back));
+    // Function pointers stored after the code; rip-relative from each call.
+    const std::size_t setSlot = 80;
+    const std::size_t clearSlot = 88;
+    const std::uintptr_t setAddress = reinterpret_cast<std::uintptr_t>(&SetStaticDrawOwner);
+    const std::uintptr_t clearAddress = reinterpret_cast<std::uintptr_t>(&ClearStaticDrawOwner);
+    memcpy(stub + setSlot, &setAddress, sizeof(setAddress));
+    memcpy(stub + clearSlot, &clearAddress, sizeof(clearAddress));
+    const std::int32_t setDisp = static_cast<std::int32_t>(setSlot - (setCall + 6));
+    const std::int32_t clearDisp = static_cast<std::int32_t>(clearSlot - (clearCall + 6));
+    memcpy(stub + setCall + 2, &setDisp, sizeof(setDisp));
+    memcpy(stub + clearCall + 2, &clearDisp, sizeof(clearDisp));
+    FlushInstructionCache(GetCurrentProcess(), stub, 0x100);
+
+    unsigned char patch[sizeof(kSteamStaticDrawSiteBytes)];
+    memset(patch, 0x90, sizeof(patch));
+    patch[0] = 0xE9;  // jmp rel32 stub
+    const std::int64_t rel = reinterpret_cast<std::intptr_t>(stub) -
+                             (reinterpret_cast<std::intptr_t>(site) + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return false;
+    }
+    const std::int32_t rel32 = static_cast<std::int32_t>(rel);
+    memcpy(patch + 1, &rel32, sizeof(rel32));
+    DWORD oldProtection = 0;
+    if (!VirtualProtect(site, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProtection)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return false;
+    }
+    memcpy(site, patch, sizeof(patch));
+    FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
+    DWORD ignored = 0;
+    VirtualProtect(site, sizeof(patch), oldProtection, &ignored);
+    (void)length;
+    Log("Installed the static draw-owner hook at RVA 0x2A23B1.");
+    return true;
+}
+
 const char* ParmName(std::uint32_t index) {
     const auto* declTable = ReadAt<const unsigned char*>(
         reinterpret_cast<const unsigned char*>(g_executableBase), 0x32F3538);
@@ -11509,8 +11638,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_drawnStampedMain.load()),
                     static_cast<unsigned long long>(g_drawnRewritten.load()));
                 Log("RenderWorldExport draw owners (since start): model surface draws "
-                    "tagged %llu.",
-                    static_cast<unsigned long long>(g_drawOwnerSets.load()));
+                    "tagged %llu, static-world batches tagged %llu.",
+                    static_cast<unsigned long long>(g_drawOwnerSets.load()),
+                    static_cast<unsigned long long>(g_staticOwnerSets.load()));
                 Log("RenderWorldExport draw matrices (since start): 0x319BB0 builds %llu, "
                     "main view %llu (last other view %p, main %p), same model again in "
                     "a frame %llu, calls from other sites %llu.",
@@ -16217,6 +16347,7 @@ DWORD WINAPI InstallThread(void*) {
             InstallViewParmSetupHook();
             InstallModelMatricesHook();
             InstallModelSurfaceDrawHook();
+            InstallStaticDrawOwnerHook();
         }
         if (g_overlay) {
             InstallDevGuiTextLogHook();
