@@ -9359,10 +9359,16 @@ struct D2RWSurface {
     std::uint32_t declId;     // into the snapshot's vertex declarations, 0xFFFFFFFF unknown
     std::uint32_t firstStream;
     std::uint32_t streamCount;
-    std::uint32_t jointOffset;  // skinned: first joint of this surface (mtxOffset)
+    // Skinned: the surface's joint (mtxOffset). Decls with SKININDICES and a
+    // material with +0x4A bit 0/1 (useSkinning/useSkinning8, bits 16/17 of
+    // materialFlags) blend per vertex from here; other decls (9/10/11) are
+    // rigid: the whole surface follows joint[jointOffset]. kD2RWJointNone =
+    // cloth, already posed in model space: use the vertices as they are.
+    std::uint32_t jointOffset;
     std::uint32_t materialFlags;  // material bytes +0x48..+0x4B; bit 28 (+0x4B bit 4) = alpha test, ref 0.5
 };
 static_assert(sizeof(D2RWSurface) == 64, "D2RWSurface layout");
+constexpr std::uint32_t kD2RWJointNone = 0xFFFFFFFFu;
 
 struct D2RWStream {
     void* buffer;  // ID3D11Buffer*
@@ -9710,6 +9716,8 @@ struct SkinnedSurfaceRead {
     const char* materialName;
     std::uint32_t materialFlags;
     const unsigned char* geometry;
+    bool cloth;
+    std::uint32_t cpuDeclId;  // idTriangles+0x70 decl id (diagnostics)
     std::uint32_t jointOffset;
     std::uint32_t firstIndex;
     std::uint32_t numIndices;
@@ -9741,6 +9749,8 @@ void ReadSkinnedGeometry(SkinnedSurfaceRead& out) {
     out.topologyIndex = ReadAt<std::uint32_t>(geometry, 0x98);
     const auto* decl = ReadAt<const unsigned char*>(geometry, 0x90);
     out.declId = decl != nullptr ? ReadAt<std::uint16_t>(decl, 0x12) : 0xFFFFu;
+    const auto* cpuDecl = ReadAt<const unsigned char*>(geometry, 0x70);
+    out.cpuDeclId = cpuDecl != nullptr ? ReadAt<std::uint16_t>(cpuDecl, 0x12) : 0xFFFFu;
     const auto* indexView = ReadAt<const unsigned char*>(geometry, 0x298);
     out.hasIndexView = indexView != nullptr;
     if (indexView != nullptr) {
@@ -9760,7 +9770,7 @@ void ReadSkinnedGeometry(SkinnedSurfaceRead& out) {
 }
 
 void EmitSkinnedSurface(SkinnedRead& read, const unsigned char* material,
-                        const unsigned char* geometry, std::uint32_t jointOffset,
+                        const unsigned char* geometry, bool cloth, std::uint32_t jointOffset,
                         std::uint32_t first, std::uint32_t count) {
     if (read.count >= kSkinnedMaxSurfaces) {
         read.truncated = true;
@@ -9770,7 +9780,8 @@ void EmitSkinnedSurface(SkinnedRead& read, const unsigned char* material,
     memset(&out, 0, sizeof(out));
     out.material = material;
     out.geometry = geometry;
-    out.jointOffset = jointOffset;
+    out.cloth = cloth;
+    out.jointOffset = cloth ? kD2RWJointNone : jointOffset;
     out.firstIndex = first;
     out.numIndices = count;
     ReadSkinnedGeometry(out);
@@ -9804,11 +9815,13 @@ void WalkSkinnedSurfacesUnguarded(const unsigned char* model, SkinnedRead& read)
         }
         const auto* geometry = ReadAt<const unsigned char*>(mesh, 0x90);
         std::uint32_t jointOffset = ReadAt<std::uint32_t>(mesh, 0x5C);
+        bool isCloth = false;
         const std::int32_t running = ReadAt<std::int32_t>(model, 0x1E40 + 4 * static_cast<std::size_t>(i));
         if (cloth != nullptr && running >= 0 && static_cast<std::uint32_t>(running) < clothCount &&
             cloth[running] != nullptr) {
             geometry = cloth[running];
             jointOffset = 0;
+            isCloth = true;
         }
         if (geometry == nullptr) {
             continue;
@@ -9816,7 +9829,7 @@ void WalkSkinnedSurfacesUnguarded(const unsigned char* model, SkinnedRead& read)
         const auto* parts = ReadAt<const unsigned char*>(mesh, 0xA8);
         const std::uint32_t partCount = ReadAt<std::uint32_t>(mesh, 0xB0) & 0xFFFFFF;
         if (parts == nullptr || partCount == 0) {
-            EmitSkinnedSurface(read, material, geometry, jointOffset, 0, 0);
+            EmitSkinnedSurface(read, material, geometry, isCloth, jointOffset, 0, 0);
             continue;
         }
         bool inRun = false;
@@ -9834,12 +9847,12 @@ void WalkSkinnedSurfacesUnguarded(const unsigned char* model, SkinnedRead& read)
                 }
                 runCount += ReadAt<std::uint32_t>(entry, 8);
             } else if (inRun) {
-                EmitSkinnedSurface(read, material, geometry, jointOffset, runStart, runCount);
+                EmitSkinnedSurface(read, material, geometry, isCloth, jointOffset, runStart, runCount);
                 inRun = false;
             }
         }
         if (inRun) {
-            EmitSkinnedSurface(read, material, geometry, jointOffset, runStart, runCount);
+            EmitSkinnedSurface(read, material, geometry, isCloth, jointOffset, runStart, runCount);
         }
     }
 }
@@ -10503,6 +10516,55 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     }
                     Log("RenderWorldExport texture params (name[index] with SRV/materials): %s",
                         summary.c_str());
+                }
+                {
+                    // Skinned surfaces by source and GPU decl; the program's
+                    // useSkinning bits (material +0x4A bits 0/1) and the CPU
+                    // decl (idTriangles+0x70) tell blended from rigid.
+                    std::uint32_t clothByDecl[14]{};
+                    std::uint32_t meshByDecl[14]{};
+                    std::uint32_t meshSkinProgram[14]{};
+                    std::uint32_t cpuDiffers = 0;
+                    bool sampled[14]{};
+                    for (std::uint32_t handle : g_rwSkinnedHandles) {
+                        const D2RWModel& entry = g_rwModels[handle];
+                        if ((entry.flags & kRwAlive) == 0 ||
+                            !ReadSkinnedSurfaces(static_cast<const unsigned char*>(entry.model))) {
+                            continue;
+                        }
+                        for (std::uint32_t index = 0; index < g_skinnedRead.count; ++index) {
+                            const SkinnedSurfaceRead& read = g_skinnedRead.surfaces[index];
+                            const std::uint32_t decl = read.declId < 13 ? read.declId : 13;
+                            if (read.cloth) {
+                                ++clothByDecl[decl];
+                                continue;
+                            }
+                            ++meshByDecl[decl];
+                            const std::uint32_t program = (read.materialFlags >> 16) & 3;
+                            meshSkinProgram[decl] += program != 0;
+                            cpuDiffers += read.cpuDeclId != read.declId;
+                            if (!sampled[decl]) {
+                                sampled[decl] = true;
+                                Log("RenderWorldExport skinned mesh decl %u: cpu decl %u, "
+                                    "useSkinning bits %u, joint offset %u, joints %u, material %s.",
+                                    read.declId, read.cpuDeclId, program, read.jointOffset,
+                                    entry.jointCount,
+                                    read.materialName != nullptr ? read.materialName : "-");
+                            }
+                        }
+                    }
+                    std::string byDecl;
+                    for (std::uint32_t decl = 0; decl < 14; ++decl) {
+                        if (clothByDecl[decl] + meshByDecl[decl] == 0) {
+                            continue;
+                        }
+                        char item[96];
+                        snprintf(item, sizeof(item), "decl %u: mesh %u (skin program %u), cloth %u; ",
+                                 decl, meshByDecl[decl], meshSkinProgram[decl], clothByDecl[decl]);
+                        byDecl += item;
+                    }
+                    Log("RenderWorldExport skinned sources: %s mesh CPU decl differs %u.",
+                        byDecl.c_str(), cpuDiffers);
                 }
                 std::uint32_t skinnedEmpty = 0;
                 for (std::uint32_t handle : g_rwSkinnedHandles) {
