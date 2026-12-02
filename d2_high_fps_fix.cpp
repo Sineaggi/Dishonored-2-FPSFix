@@ -9910,8 +9910,10 @@ void BuildSkinPalette(std::uint32_t handle, void* model) {
     if (!(sameModel && pending <= 0 && slot.state != 1)) {
         ++g_rwPaletteEvaluated;
         SkeletalPreparedUpload prepared{};
+        D2_ZONE_BEGIN(zPrepare, "palette: PrepareSkeletalPose");
         const bool interpolated = SkeletalExportInterpolationEnabled() &&
                                   PrepareSkeletalPose(model, g_rwPaletteScratch, prepared);
+        D2_ZONE_END(zPrepare);
         std::uint8_t state = 2;
         const d2_pose::JointMatrix* source = cpu;
         if (interpolated) {
@@ -9923,6 +9925,7 @@ void BuildSkinPalette(std::uint32_t handle, void* model) {
             state = 3;
             source = nullptr;
         }
+        D2_ZONE_BEGIN(zCopy, "palette: copy+hash");
         if (source != nullptr) {
             slot.rows.assign(source, source + padded);
         }
@@ -9936,6 +9939,7 @@ void BuildSkinPalette(std::uint32_t handle, void* model) {
                 interpolated ? HashJointPalette(source, jointCount) : 0,
                 std::memory_order_relaxed);
         }
+        D2_ZONE_END(zCopy);
     } else {
         ++g_rwPaletteReused;
         if (g_rwPaletteChecksums) {
@@ -10739,6 +10743,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                                   g_rwModels[handle].modelClass != kRwClassSkinned;
                        }),
         g_rwSkinnedHandles.end());
+    D2_ZONE_BEGIN(zSkinWalk, "export: skinned walk");
     for (std::uint32_t handle : g_rwSkinnedHandles) {
         D2RWModel& entry = g_rwModels[handle];
         if (SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
@@ -10752,6 +10757,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             }
         }
     }
+    D2_ZONE_END(zSkinWalk);
     // Palettes the pose upload would send this frame (extension bit 2).
     if (!g_rwPaletteChecksums) {
         g_rwPaletteChecksums.reset(new std::atomic<std::uint64_t>[kRenderWorldExportMaxHandles]());
