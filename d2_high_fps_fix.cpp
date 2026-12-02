@@ -9743,6 +9743,9 @@ struct RenderWorldExportStats {
     std::uint64_t ticks = 0;
     std::uint64_t lastLog = 0;
     std::uint64_t lodChanges = 0;
+    // Build phases: slot diff, moves, skinned, rigid, publish, static world.
+    std::array<std::uint64_t, 6> phaseTicks{};
+    std::uint64_t rigidVisited = 0;
 };
 RenderWorldExportStats g_rwStats;
 std::uint64_t g_rwSerial = 0;
@@ -10268,10 +10271,17 @@ void NoteRenderWorldMoved(const SourceWorldView& view, void* model, std::uint16_
         return;
     }
     D2RWModel& entry = g_rwModels[handle];
-    if ((entry.flags & kRwAlive) == 0 || (entry.flags & kRwMoved) != 0) {
+    if ((entry.flags & kRwAlive) == 0) {
         return;
     }
     const auto* bytes = static_cast<const unsigned char*>(model);
+    if ((entry.flags & kRwMoved) != 0) {
+        // A later flush of the same world in this frame (merged into one
+        // snapshot) may have re-blended it: keep world equal to what the cull
+        // job reads; prevWorld stays the last frame's.
+        memcpy(entry.world, bytes + kRenderModelMatrixOffset, sizeof(entry.world));
+        return;
+    }
     float world[16];
     memcpy(world, bytes + kRenderModelMatrixOffset, sizeof(world));
     if (entry.lod != bytes[0x1C10]) {
@@ -10477,6 +10487,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             }
         }
     }
+    const std::uint64_t phaseSlots = ReadPerformanceCounter();
     // Moves: models dirtied this tick, their linked models, and every model
     // the source-level layer rewrites each frame.
     for (const SourceDirtyModel& entry : dirty) {
@@ -10513,6 +10524,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         NoteRenderWorldMoved(view, g_rwModels[handle].model,
                              static_cast<std::uint16_t>(handle));
     }
+    const std::uint64_t phaseMoves = ReadPerformanceCounter();
     // Skinned: joint buffer index, LOD and visible meshes change every frame.
     g_rwSkinnedHandles.erase(
         std::remove_if(g_rwSkinnedHandles.begin(), g_rwSkinnedHandles.end(),
@@ -10535,6 +10547,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             }
         }
     }
+    const std::uint64_t phaseSkinned = ReadPerformanceCounter();
     // Rigid models: a surface list can be replaced without the model moving.
     for (std::uint32_t handle = 0; handle < handleCount && handle < g_rwModels.size(); ++handle) {
         D2RWModel& entry = g_rwModels[handle];
@@ -10543,12 +10556,14 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             !SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
             continue;
         }
+        ++g_rwStats.rigidVisited;
         NoteModelTime(handle, static_cast<const unsigned char*>(entry.model));
         if (RefreshModelSurfaces(entry, static_cast<const unsigned char*>(entry.model), handle)) {
             entry.flags |= kRwGeometryChanged;
             g_rwGeometryChanged.push_back(handle);
         }
     }
+    const std::uint64_t phaseRigid = ReadPerformanceCounter();
     CompactRenderWorldGeometry(handleCount);
 
     for (const D2RWModel& entry : removedTail) {
@@ -10579,9 +10594,16 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwSnapshot.viewParms = &g_viewParms;
     MemoryBarrier();
     g_rwSnapshot.sequence = g_rwSnapshot.sequence + 1;  // even: stable
+    const std::uint64_t phasePublish = ReadPerformanceCounter();
     BuildStaticWorldExport(world);
 
     const std::uint64_t buildEnd = ReadPerformanceCounter();
+    g_rwStats.phaseTicks[0] += phaseSlots - buildStart;
+    g_rwStats.phaseTicks[1] += phaseMoves - phaseSlots;
+    g_rwStats.phaseTicks[2] += phaseSkinned - phaseMoves;
+    g_rwStats.phaseTicks[3] += phaseRigid - phaseSkinned;
+    g_rwStats.phaseTicks[4] += phasePublish - phaseRigid;
+    g_rwStats.phaseTicks[5] += buildEnd - phasePublish;
     ++g_rwStats.builds;
     g_rwStats.ticks += buildEnd - buildStart;
     g_rwStats.added += g_rwAdded.size() >= addedBefore ? g_rwAdded.size() - addedBefore : 0;
@@ -10619,6 +10641,19 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                           static_cast<double>(frequency.QuadPart) /
                           static_cast<double>(g_rwStats.builds)
                     : 0.0);
+            if (g_rwStats.builds != 0) {
+                const double toMs = 1000.0 / static_cast<double>(frequency.QuadPart) /
+                                    static_cast<double>(g_rwStats.builds);
+                const auto& t = g_rwStats.phaseTicks;
+                Log("RenderWorldExport build phases (ms/build): slots %.3f moves %.3f "
+                    "skinned %.3f (%zu models) rigid %.3f (%.0f models) publish %.3f "
+                    "static %.3f.",
+                    t[0] * toMs, t[1] * toMs, t[2] * toMs, g_rwSkinnedHandles.size(),
+                    t[3] * toMs,
+                    static_cast<double>(g_rwStats.rigidVisited) /
+                        static_cast<double>(g_rwStats.builds),
+                    t[4] * toMs, t[5] * toMs);
+            }
             std::array<std::uint64_t, 8> classes{};
             for (std::uint32_t handle = 0; handle < g_rwSnapshot.handleCount; ++handle) {
                 const D2RWModel& entry = g_rwModels[handle];
