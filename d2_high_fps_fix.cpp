@@ -9457,6 +9457,25 @@ void ForgetRenderWorldExportModels(const std::vector<void*>& freedSorted) {
 void BuildStaticWorldExport(void* world);
 const void* StaticWorldInstanceBuffer();
 
+// The ID3D11Buffer vtable, learned from the static world's instance buffer.
+// Pointers the export publishes as buffers must match it; anything else
+// (an arkBuffer, a view, garbage read mid-rebuild) is published as null.
+std::uint64_t g_rwBuffersRejected = 0;
+bool IsD3D11Buffer(const void* object) {
+    const void* reference = StaticWorldInstanceBuffer();
+    if (object == nullptr || reference == nullptr) {
+        return object != nullptr;  // nothing to compare against yet
+    }
+    return *static_cast<void* const*>(object) == *static_cast<void* const*>(reference);
+}
+void* CheckedBuffer(void* object) {
+    if (object != nullptr && !IsD3D11Buffer(object)) {
+        ++g_rwBuffersRejected;
+        return nullptr;
+    }
+    return object;
+}
+
 template <typename T>
 T ReadAt(const unsigned char* base, std::size_t offset) {
     T value{};
@@ -9498,7 +9517,7 @@ void AppendSurface(D2RWModel& entry, const unsigned char* material, const unsign
     if (indexView != nullptr) {
         const bool wide = geometry[0x9C] == 4;
         const std::uint32_t indexSize = wide ? 4 : 2;
-        out.indexBuffer = ReadViewBuffer(indexView);
+        out.indexBuffer = CheckedBuffer(ReadViewBuffer(indexView));
         out.indexFormat = wide ? 42u : 57u;
         out.startIndex = ReadAt<std::uint32_t>(indexView, 0x10) / indexSize + firstIndex;
         out.indexCount = numIndices != 0 ? numIndices : ReadAt<std::uint32_t>(geometry, 0x34);
@@ -9509,7 +9528,7 @@ void AppendSurface(D2RWModel& entry, const unsigned char* material, const unsign
     out.streamCount = streams;
     for (std::uint32_t stream = 0; stream < streams; ++stream) {
         const unsigned char* view = views + static_cast<std::size_t>(stream) * 0x20;
-        g_rwStreams.push_back({ReadViewBuffer(view), ReadAt<std::uint32_t>(view, 0x10),
+        g_rwStreams.push_back({CheckedBuffer(ReadViewBuffer(view)), ReadAt<std::uint32_t>(view, 0x10),
                                ReadAt<std::uint32_t>(view, 0x18)});
     }
     g_rwSurfaces.push_back(out);
@@ -9597,7 +9616,7 @@ void ReadSkinnedGeometry(SkinnedSurfaceRead& out) {
     out.hasIndexView = indexView != nullptr;
     if (indexView != nullptr) {
         out.wideIndices = geometry[0x9C] == 4;
-        out.indexBuffer = ReadViewBuffer(indexView);
+        out.indexBuffer = CheckedBuffer(ReadViewBuffer(indexView));
         out.indexByteOffset = ReadAt<std::uint32_t>(indexView, 0x10);
         out.wholeIndexCount = ReadAt<std::uint32_t>(geometry, 0x34);
     }
@@ -9606,7 +9625,7 @@ void ReadSkinnedGeometry(SkinnedSurfaceRead& out) {
     out.streamCount = streams < kSkinnedMaxStreams ? streams : kSkinnedMaxStreams;
     for (std::uint32_t stream = 0; stream < out.streamCount; ++stream) {
         const unsigned char* view = views + static_cast<std::size_t>(stream) * 0x20;
-        out.streams[stream] = {ReadViewBuffer(view), ReadAt<std::uint32_t>(view, 0x10),
+        out.streams[stream] = {CheckedBuffer(ReadViewBuffer(view)), ReadAt<std::uint32_t>(view, 0x10),
                                ReadAt<std::uint32_t>(view, 0x18)};
     }
 }
@@ -10292,8 +10311,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                             const char* name = ReadAt<const char*>(decl, 0x8);
                             const std::string key =
                                 reinterpret_cast<std::uintptr_t>(name) > 0x10000 ? std::string(name, strnlen(name, 64)) : "?";
-                            const auto* view = ReadAt<const unsigned char*>(values + 16 * static_cast<std::size_t>(k), 0);
-                            const bool hasSrv = view != nullptr && ReadAt<const void*>(view, 0x30) != nullptr;
+                            const auto* textureView = ReadAt<const unsigned char*>(values + 16 * static_cast<std::size_t>(k), 0);
+                            const bool hasSrv = textureView != nullptr && ReadAt<const void*>(textureView, 0x30) != nullptr;
                             auto found = std::find_if(params.begin(), params.end(),
                                                       [&key](const auto& p) { return p.first == key; });
                             if (found == params.end()) {
@@ -10334,12 +10353,13 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     skinnedEmpty += (entry.flags & kRwAlive) != 0 && entry.surfaceCount == 0;
                 }
                 Log("RenderWorldExport geometry: %zu surfaces, %zu streams, %zu skinned "
-                    "(%u alive with 0 surfaces), re-reads %llu, compactions %llu, skinned read faults %llu; "
+                    "(%u alive with 0 surfaces), re-reads %llu, compactions %llu, skinned read faults %llu, buffers rejected %llu; "
                     "unknown decl %u, not indexed %u, buffers not ID3D11Buffer %u%s.",
                     g_rwSurfaces.size(), g_rwStreams.size(), g_rwSkinnedHandles.size(),
                     skinnedEmpty, static_cast<unsigned long long>(g_rwSurfaceRereads),
                     static_cast<unsigned long long>(g_rwCompactions),
                     static_cast<unsigned long long>(g_rwSkinnedReadFaults),
+                    static_cast<unsigned long long>(g_rwBuffersRejected),
                     unknownDecl, notIndexed, bufferMismatch,
                     bufferVtable == nullptr ? " (no static world to compare)" : "");
                 for (std::uint32_t handle : g_rwSkinnedHandles) {
