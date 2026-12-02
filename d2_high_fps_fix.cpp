@@ -9611,8 +9611,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
 // ---------------------------------------------------------------------------
 
 struct D2RWStaticDraw {
-    std::uint32_t field0;        // +0x0 of the engine's draw entry (instance range? inferred)
-    std::uint32_t field4;        // +0x4
+    std::uint32_t firstInstance;  // +0x0 of the engine's draw entry
+    std::uint32_t endInstance;    // +0x4, exclusive (direct or via instanceBufferIndex: open)
     std::uint32_t surfaceIndex;  // +0x8, into surfaceInfos
     std::uint32_t field10;       // +0x10 (flag bit, meaning unknown)
     const void* material;        // +0x18 idMaterial*
@@ -9655,13 +9655,6 @@ T ReadAt(const unsigned char* base, std::size_t offset) {
     return value;
 }
 
-// An arkBufferView embedded at viewOffset: +0 arkBuffer*, whose +0 is the
-// ID3D11Buffer*.
-void* ResolveViewBuffer(const unsigned char* worldModel, std::size_t viewOffset) {
-    const auto* buffer = ReadAt<const unsigned char*>(worldModel, viewOffset);
-    return buffer != nullptr ? ReadAt<void*>(buffer, 0) : nullptr;
-}
-
 // Flush thread, after the snapshot is built for the game's own world.
 void BuildStaticWorldExport(void* world) {
     if (g_layout != &kSteamLayout ||
@@ -9687,15 +9680,19 @@ void BuildStaticWorldExport(void* world) {
     next.world = world;
     next.worldModel = const_cast<unsigned char*>(worldModel);
     if (worldModel != nullptr) {
-        // The instance buffer's view at +0xF8 should point at its arkBuffer
-        // embedded at +0xC0; if not, the view layout is not what was read.
-        const bool viewsAsRead = ReadAt<const unsigned char*>(worldModel, 0xF8) == worldModel + 0xC0;
+        // The arkBuffers are embedded at +0xC0 (instance), +0x100 (spline),
+        // +0x140 (instance index) and +0x188 (wind); each starts with its
+        // ID3D11Buffer*. The instance view at +0xF8 is a separate 0x28-byte
+        // arkBufferView whose +0 must be the arkBuffer at +0xC0.
+        const auto* instanceView = ReadAt<const unsigned char*>(worldModel, 0xF8);
+        const bool viewsAsRead = instanceView != nullptr &&
+            ReadAt<const unsigned char*>(instanceView, 0) == worldModel + 0xC0;
         next.instanceBuffer = ReadAt<void*>(worldModel, 0xC0);
         next.instanceStride = ReadAt<std::uint32_t>(worldModel, 0xD0);
         next.instanceCount = ReadAt<std::uint32_t>(worldModel, 0xD4);
         next.splineBuffer = ReadAt<void*>(worldModel, 0x100);
-        next.instanceIndexBuffer = ResolveViewBuffer(worldModel, 0x180);
-        next.windBuffer = ResolveViewBuffer(worldModel, 0x1C8);
+        next.instanceIndexBuffer = ReadAt<void*>(worldModel, 0x140);
+        next.windBuffer = ReadAt<void*>(worldModel, 0x188);
         const auto* surfaces = ReadAt<const unsigned char*>(worldModel, 0x218);
         const std::uint32_t surfaceCount = ReadAt<std::uint32_t>(worldModel, 0x220) & 0xFFFFFF;
         const auto* draws = ReadAt<const unsigned char*>(worldModel, 0x228);
@@ -9707,8 +9704,8 @@ void BuildStaticWorldExport(void* world) {
             for (std::uint32_t index = 0; index < drawCount; ++index) {
                 const unsigned char* entry = draws + static_cast<std::size_t>(index) * 0x20;
                 D2RWStaticDraw draw{};
-                draw.field0 = ReadAt<std::uint32_t>(entry, 0x0);
-                draw.field4 = ReadAt<std::uint32_t>(entry, 0x4);
+                draw.firstInstance = ReadAt<std::uint32_t>(entry, 0x0);
+                draw.endInstance = ReadAt<std::uint32_t>(entry, 0x4);
                 draw.surfaceIndex = ReadAt<std::uint32_t>(entry, 0x8);
                 draw.field10 = ReadAt<std::uint32_t>(entry, 0x10);
                 draw.material = ReadAt<const void*>(entry, 0x18);
@@ -9723,16 +9720,16 @@ void BuildStaticWorldExport(void* world) {
         static std::atomic<int> logged{0};
         if (logged.fetch_add(1) < 32) {
             Log("StaticWorldExport: generation %u world model %p, %u instances (stride %u), "
-                "%u draws, %u surfaces; buffers instance %p index %p spline %p wind %p%s.",
+                "%u draws, %u surfaces; ID3D11Buffers instance %p index %p spline %p wind %p%s.",
                 generation, worldModel, next.instanceCount, next.instanceStride, next.drawCount,
                 next.surfaceCount, next.instanceBuffer, next.instanceIndexBuffer,
                 next.splineBuffer, next.windBuffer,
-                viewsAsRead ? "" : "; ERROR: view at +0xF8 is not the arkBuffer at +0xC0");
+                viewsAsRead ? "" : "; ERROR: the view at +0xF8 does not lead to the arkBuffer at +0xC0");
             if (g_renderWorldExportLog) {
                 for (std::size_t index = 0; index < g_staticDraws.size() && index < 4; ++index) {
                     const D2RWStaticDraw& draw = g_staticDraws[index];
                     Log("StaticWorldExport draw %zu: %08X %08X surface %u flag %08X material %p.",
-                        index, draw.field0, draw.field4, draw.surfaceIndex, draw.field10,
+                        index, draw.firstInstance, draw.endInstance, draw.surfaceIndex, draw.field10,
                         draw.material);
                 }
             }
