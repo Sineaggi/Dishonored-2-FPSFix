@@ -9239,7 +9239,7 @@ struct D2RWSurface {
     std::uint32_t firstStream;
     std::uint32_t streamCount;
     std::uint32_t jointOffset;  // skinned: first joint of this surface (mtxOffset)
-    std::uint32_t materialFlags;  // material bytes +0x48..+0x4B
+    std::uint32_t materialFlags;  // material bytes +0x48..+0x4B; bit 28 (+0x4B bit 4) = alpha test, ref 0.5
 };
 static_assert(sizeof(D2RWSurface) == 64, "D2RWSurface layout");
 
@@ -10054,8 +10054,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
 enum : std::uint32_t {
     kStaticDrawEngineFlag = 0x01,  // the engine's draw entry +0x10 bit 0 (meaning unknown)
     kStaticDrawWind = 0x02,        // material +0x48 bit 6: wind-animated (vegetation)
-    kStaticDrawAllStreams = 0x04,  // material +0x4B bit 4 or wind: every stream is bound
+    kStaticDrawAllStreams = 0x04,  // alpha test or wind: every stream is bound (UVs needed)
     kStaticDrawSkipped = 0x08,     // material +0x48 bit 0 clear: the game does not draw it
+    kStaticDrawAlphaTest = 0x10,   // material +0x4B bit 4: the "alphatest" program option, ref 0.5
 };
 
 struct D2RWStaticStream {
@@ -10188,7 +10189,7 @@ void BuildStaticWorldExport(void* world) {
                     draw.flags |= kStaticDrawWind | kStaticDrawAllStreams;
                 }
                 if (material != nullptr && (material[0x4B] & 0x10) != 0) {
-                    draw.flags |= kStaticDrawAllStreams;
+                    draw.flags |= kStaticDrawAllStreams | kStaticDrawAlphaTest;
                 }
                 const unsigned char* surface = draw.surfaceIndex < next.surfaceCount
                     ? surfaces + static_cast<std::size_t>(draw.surfaceIndex) * 0x50
