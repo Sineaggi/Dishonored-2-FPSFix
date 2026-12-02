@@ -492,7 +492,6 @@ struct Transform;
 void NoteCameraOrigins(const Transform& raw, const Transform& output);
 void NoteCameraCutCopyView(const void* source, const Transform& raw);
 void InstallCameraCutLogHooks();
-void InstallInstanceSlotHooks();
 bool InstallModelLifetimeHooks();
 bool PurgeFreedModels();
 bool ModelFreedSincePurge(const void* model);
@@ -9282,8 +9281,6 @@ void ForgetRenderWorldExportModels(const std::vector<void*>& freedSorted) {
     }
 }
 
-void LogInstanceSlotStats();
-
 // Fills an entry from a model the live list holds right now.
 bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
     std::uintptr_t vtable = 0;
@@ -9591,7 +9588,6 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                 static_cast<unsigned long long>(classes[4]),
                 static_cast<unsigned long long>(classes[5]),
                 static_cast<unsigned long long>(classes[6]));
-            LogInstanceSlotStats();
             g_rwStats = {};
             g_rwStats.lastLog = buildEnd;
         }
@@ -9608,193 +9604,6 @@ const D2RWSnapshot* GetRenderWorldSnapshot(std::uint32_t wantVersion) {
     return g_rwSnapshot.version == kRenderWorldExportVersion ? &g_rwSnapshot : nullptr;
 }
 
-
-// ---------------------------------------------------------------------------
-// Instance slot map (D2RW_GetInstanceSlots). The renderer's sort pass copies
-// each drawn model's previous and current 3x4 into a per-frame instance array
-// ([0x3308C68], 0x60 bytes per slot; slot counter [0x3308CE0], reset once per
-// frame at 0x351D8F) in five copy loops. A stub at the head of each loop
-// records which model filled which slot, so a draw that reads its matrices
-// from the instance buffer maps back to a snapshot model exactly. Steam only.
-// See render-world-coverage.md, pass 4.
-//
-// Contract: the table is written in lockstep with the engine's own array, so
-// it is complete whenever the engine uploads that array (0x2FDB60: Map with
-// WRITE_DISCARD of count * 0x60 bytes on the immediate context). Read it at
-// that upload: slots [0, *count) belong to the frame being uploaded.
-// ---------------------------------------------------------------------------
-
-struct D2RWInstanceSlot {
-    void* model;           // render model that filled this slot; null if none
-    std::uint32_t handle;  // its render-world handle, 0xFFFFFFFF if none
-    std::uint32_t reserved;
-};
-static_assert(sizeof(D2RWInstanceSlot) == 16, "D2RWInstanceSlot layout");
-
-struct D2RWInstanceSlots {
-    std::uint32_t version;   // 1
-    std::uint32_t capacity;  // slots at or past this are not recorded
-    const D2RWInstanceSlot* slots;
-    const volatile std::uint32_t* count;  // the engine's own slot counter
-    void* const* instanceArray;           // the engine's pointer to its 0x60-byte records
-};
-
-constexpr std::uint32_t kInstanceSlotsVersion = 1;
-constexpr std::uint32_t kInstanceSlotCapacity = 0x20000;
-constexpr std::uintptr_t kSteamInstanceSlotCounterRva = 0x3308CE0;
-constexpr std::uintptr_t kSteamInstanceArrayRva = 0x3308C68;
-constexpr std::uintptr_t kSteamInstanceCopyLoopRvas[] = {
-    0x335B80, 0x3365C0, 0x337000, 0x337A40, 0x338480,
-};
-// mov rcx,[r9]; mov rax,[rcx+8]; movups xmm5,[rax+80h]
-constexpr unsigned char kSteamInstanceCopyLoopBytes[] = {
-    0x49, 0x8B, 0x09, 0x48, 0x8B, 0x41, 0x08, 0x0F, 0x10, 0xA8, 0x80, 0x00, 0x00, 0x00,
-};
-
-D2RWInstanceSlots g_instanceSlots{};
-D2RWInstanceSlot* g_instanceSlotTable = nullptr;
-
-void AppendBytes(std::vector<unsigned char>& code, std::initializer_list<unsigned char> bytes) {
-    code.insert(code.end(), bytes.begin(), bytes.end());
-}
-void AppendU64(std::vector<unsigned char>& code, std::uint64_t value) {
-    for (int index = 0; index < 8; ++index) {
-        code.push_back(static_cast<unsigned char>(value >> (index * 8)));
-    }
-}
-
-// Stub for one copy loop: records (model, handle) at the current slot, then
-// runs the 14 replaced bytes and jumps back. Touches only rax, rcx, rdx and
-// the flags, all saved; it calls nothing, so the stack needs no alignment.
-std::vector<unsigned char> BuildInstanceSlotStub(std::uintptr_t resume) {
-    const auto counter =
-        static_cast<std::uint64_t>(g_executableBase + kSteamInstanceSlotCounterRva);
-    const auto table = reinterpret_cast<std::uint64_t>(g_instanceSlotTable);
-    std::vector<unsigned char> code;
-    AppendBytes(code, {0x9C, 0x50, 0x51, 0x52});          // pushfq; push rax, rcx, rdx
-    AppendBytes(code, {0x49, 0x8B, 0x01});                // mov rax,[r9]
-    AppendBytes(code, {0x48, 0x8B, 0x40, 0x08});          // mov rax,[rax+8]
-    AppendBytes(code, {0x48, 0xBA});                      // mov rdx,counter
-    AppendU64(code, counter);
-    AppendBytes(code, {0x8B, 0x0A});                      // mov ecx,[rdx]
-    AppendBytes(code, {0x81, 0xF9});                      // cmp ecx,capacity
-    for (int index = 0; index < 4; ++index) {
-        code.push_back(static_cast<unsigned char>(kInstanceSlotCapacity >> (index * 8)));
-    }
-    AppendBytes(code, {0x73, 0x2A});                      // jae done (+42)
-    const std::size_t bodyStart = code.size();
-    AppendBytes(code, {0x48, 0xBA});                      // mov rdx,table
-    AppendU64(code, table);
-    AppendBytes(code, {0x48, 0xC1, 0xE1, 0x04});          // shl rcx,4
-    AppendBytes(code, {0x48, 0x89, 0x04, 0x0A});          // mov [rdx+rcx],rax
-    AppendBytes(code, {0xC7, 0x44, 0x0A, 0x08, 0xFF, 0xFF, 0xFF, 0xFF});  // handle = none
-    AppendBytes(code, {0x48, 0x85, 0xC0});                // test rax,rax
-    AppendBytes(code, {0x74, 0x0B});                      // jz done (+11)
-    AppendBytes(code, {0x0F, 0xB7, 0x80, 0x18, 0x1C, 0x00, 0x00});  // movzx eax,word [rax+1C18h]
-    AppendBytes(code, {0x89, 0x44, 0x0A, 0x08});          // mov [rdx+rcx+8],eax
-    if (code.size() - bodyStart != 0x2A) {
-        return {};
-    }
-    AppendBytes(code, {0x5A, 0x59, 0x58, 0x9D});          // done: pop rdx, rcx, rax; popfq
-    code.insert(code.end(), std::begin(kSteamInstanceCopyLoopBytes),
-                std::end(kSteamInstanceCopyLoopBytes));
-    AppendBytes(code, {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});  // jmp [rip+0]
-    AppendU64(code, resume);
-    return code;
-}
-
-void InstallInstanceSlotHooks() {
-    if (!g_renderWorldExportEnabled || g_layout != &kSteamLayout || !g_sourceLevelInstalled) {
-        return;
-    }
-    for (std::uintptr_t rva : kSteamInstanceCopyLoopRvas) {
-        if (memcmp(reinterpret_cast<const void*>(g_executableBase + rva),
-                   kSteamInstanceCopyLoopBytes, sizeof(kSteamInstanceCopyLoopBytes)) != 0) {
-            Log("Instance slot map: copy loop at RVA 0x%llX does not match; not installed.",
-                static_cast<unsigned long long>(rva));
-            return;  // all five or none
-        }
-    }
-    g_instanceSlotTable = static_cast<D2RWInstanceSlot*>(
-        VirtualAlloc(nullptr, sizeof(D2RWInstanceSlot) * kInstanceSlotCapacity,
-                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    auto* stubs = static_cast<unsigned char*>(
-        VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
-    if (g_instanceSlotTable == nullptr || stubs == nullptr) {
-        return;
-    }
-    for (std::uint32_t index = 0; index < kInstanceSlotCapacity; ++index) {
-        g_instanceSlotTable[index] = {nullptr, 0xFFFFFFFFu, 0};
-    }
-    std::size_t offset = 0;
-    std::array<unsigned char*, std::size(kSteamInstanceCopyLoopRvas)> stubAt{};
-    for (std::size_t loop = 0; loop < std::size(kSteamInstanceCopyLoopRvas); ++loop) {
-        const std::uintptr_t site = g_executableBase + kSteamInstanceCopyLoopRvas[loop];
-        const std::vector<unsigned char> code =
-            BuildInstanceSlotStub(site + sizeof(kSteamInstanceCopyLoopBytes));
-        if (code.empty() || offset + code.size() > 0x1000) {
-            Log("Instance slot map: stub assembly failed; not installed.");
-            return;
-        }
-        stubAt[loop] = stubs + offset;
-        memcpy(stubAt[loop], code.data(), code.size());
-        offset += (code.size() + 15) & ~std::size_t{15};
-    }
-    FlushInstructionCache(GetCurrentProcess(), stubs, offset);
-    for (std::size_t loop = 0; loop < std::size(kSteamInstanceCopyLoopRvas); ++loop) {
-        void* unused = nullptr;  // the stub replays the bytes itself
-        InstallInlineHook(kSteamInstanceCopyLoopRvas[loop], kSteamInstanceCopyLoopBytes,
-                          sizeof(kSteamInstanceCopyLoopBytes), stubAt[loop], &unused,
-                          "instance-slot copy loop");
-    }
-    g_instanceSlots.capacity = kInstanceSlotCapacity;
-    g_instanceSlots.slots = g_instanceSlotTable;
-    g_instanceSlots.count = reinterpret_cast<const volatile std::uint32_t*>(
-        g_executableBase + kSteamInstanceSlotCounterRva);
-    g_instanceSlots.instanceArray =
-        reinterpret_cast<void* const*>(g_executableBase + kSteamInstanceArrayRva);
-    MemoryBarrier();
-    g_instanceSlots.version = kInstanceSlotsVersion;
-    Log("Instance slot map installed (5 copy loops).");
-}
-
-// Diagnostic (RenderWorldExportLog), flush thread. The engine's counter is
-// usually 0 here (the flush runs between its per-frame reset and the sort
-// pass), so the whole table is scanned: entries stay until a slot is reused,
-// and the highest recorded slot shows last frames' size. Approximate: the
-// renderer may be filling the table meanwhile.
-void LogInstanceSlotStats() {
-    if (g_instanceSlotTable == nullptr) {
-        return;
-    }
-    std::uint32_t recorded = 0;
-    std::uint32_t inSnapshot = 0;
-    std::uint32_t highest = 0;
-    for (std::uint32_t slot = 0; slot < kInstanceSlotCapacity; ++slot) {
-        const D2RWInstanceSlot entry = g_instanceSlotTable[slot];
-        if (entry.model == nullptr || entry.handle == 0xFFFFFFFFu) {
-            continue;
-        }
-        ++recorded;
-        highest = slot + 1;
-        if (entry.handle < g_rwSnapshot.handleCount &&
-            g_rwModels[entry.handle].model == entry.model &&
-            (g_rwModels[entry.handle].flags & kRwAlive) != 0) {
-            ++inSnapshot;
-        }
-    }
-    Log("Instance slots: counter now %u, recorded %u (highest slot %u), of which in the "
-        "snapshot %u.", static_cast<std::uint32_t>(*g_instanceSlots.count), recorded, highest,
-        inSnapshot);
-}
-
-const D2RWInstanceSlots* GetInstanceSlots(std::uint32_t wantVersion) {
-    if (wantVersion != kInstanceSlotsVersion ||
-        g_instanceSlots.version != kInstanceSlotsVersion) {
-        return nullptr;
-    }
-    return &g_instanceSlots;
-}
 
 extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argument) {
     if (g_sourceFlushInProgress.exchange(true, std::memory_order_acq_rel)) {
@@ -13928,8 +13737,6 @@ DWORD WINAPI InstallThread(void*) {
             InstallScreenParticleHook();
         }
         InstallCameraCutLogHooks();
-        // Not installed: in game the five copy loops never ran (2026-12-02,
-        // slot 8); the draws are probably built by the GPU-culling pass.
         // In source mode both the world and first-person layers run after the
         // flush; the per-draw hook is kept only for the A/B comparison.
         const bool perDrawNeeded =
@@ -13961,10 +13768,6 @@ DWORD WINAPI InstallThread(void*) {
 // null on a version mismatch, when disabled, or before the first snapshot.
 extern "C" __declspec(dllexport) const void* D2RW_GetSnapshot(std::uint32_t wantVersion) {
     return GetRenderWorldSnapshot(wantVersion);
-}
-
-extern "C" __declspec(dllexport) const void* D2RW_GetInstanceSlots(std::uint32_t wantVersion) {
-    return GetInstanceSlots(wantVersion);
 }
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
