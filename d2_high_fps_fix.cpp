@@ -9551,9 +9551,87 @@ const void* AppendModelSurfaces(D2RWModel& entry, const unsigned char* model) {
 // mesh+0x28. Geometry mesh+0x90 and joint offset mesh+0x5C, unless the
 // mesh's running number n has cloth ([model+0x1F50+16*lod][n]): then the
 // cloth triangles (already skinned, decl 10) with joint offset 0.
-template <typename Emit>
-void WalkSkinnedSurfaces(const unsigned char* model, Emit emit) {
-    const std::int32_t visible = std::clamp(ReadAt<std::int32_t>(model, 0x1F40), 0, 64);
+//
+// The render thread rebuilds these lists while the flush thread reads them,
+// so every read, geometry included, happens under SEH into plain data; a
+// fault drops the model's surfaces for that read and is counted.
+constexpr std::uint32_t kSkinnedMaxSurfaces = 128;
+constexpr std::uint32_t kSkinnedMaxStreams = 8;
+struct SkinnedSurfaceRead {
+    const unsigned char* material;
+    const char* materialName;
+    std::uint32_t materialFlags;
+    const unsigned char* geometry;
+    std::uint32_t jointOffset;
+    std::uint32_t firstIndex;
+    std::uint32_t numIndices;
+    std::uint32_t vertexCount;
+    std::uint32_t topologyIndex;
+    std::uint32_t declId;
+    void* indexBuffer;
+    std::uint32_t indexByteOffset;
+    std::uint32_t wholeIndexCount;
+    bool hasIndexView;
+    bool wideIndices;
+    std::uint32_t streamCount;
+    D2RWStream streams[kSkinnedMaxStreams];
+};
+struct SkinnedRead {
+    std::uint32_t count;
+    bool truncated;
+    SkinnedSurfaceRead surfaces[kSkinnedMaxSurfaces];
+};
+SkinnedRead g_skinnedRead;  // flush thread only
+std::uint64_t g_rwSkinnedReadFaults = 0;
+bool g_skinnedReadFaulted = false;
+
+void ReadSkinnedGeometry(SkinnedSurfaceRead& out) {
+    const unsigned char* geometry = out.geometry;
+    out.materialName = ReadMaterialName(out.material);
+    out.materialFlags = ReadMaterialFlags(out.material);
+    out.vertexCount = ReadAt<std::uint32_t>(geometry, 0x38);
+    out.topologyIndex = ReadAt<std::uint32_t>(geometry, 0x98);
+    const auto* decl = ReadAt<const unsigned char*>(geometry, 0x90);
+    out.declId = decl != nullptr ? ReadAt<std::uint16_t>(decl, 0x12) : 0xFFFFu;
+    const auto* indexView = ReadAt<const unsigned char*>(geometry, 0x298);
+    out.hasIndexView = indexView != nullptr;
+    if (indexView != nullptr) {
+        out.wideIndices = geometry[0x9C] == 4;
+        out.indexBuffer = ReadViewBuffer(indexView);
+        out.indexByteOffset = ReadAt<std::uint32_t>(indexView, 0x10);
+        out.wholeIndexCount = ReadAt<std::uint32_t>(geometry, 0x34);
+    }
+    const auto* views = ReadAt<const unsigned char*>(geometry, 0xA0);
+    const std::uint32_t streams = views != nullptr ? geometry[0xA8] : 0;
+    out.streamCount = streams < kSkinnedMaxStreams ? streams : kSkinnedMaxStreams;
+    for (std::uint32_t stream = 0; stream < out.streamCount; ++stream) {
+        const unsigned char* view = views + static_cast<std::size_t>(stream) * 0x20;
+        out.streams[stream] = {ReadViewBuffer(view), ReadAt<std::uint32_t>(view, 0x10),
+                               ReadAt<std::uint32_t>(view, 0x18)};
+    }
+}
+
+void EmitSkinnedSurface(SkinnedRead& read, const unsigned char* material,
+                        const unsigned char* geometry, std::uint32_t jointOffset,
+                        std::uint32_t first, std::uint32_t count) {
+    if (read.count >= kSkinnedMaxSurfaces) {
+        read.truncated = true;
+        return;
+    }
+    SkinnedSurfaceRead& out = read.surfaces[read.count];
+    memset(&out, 0, sizeof(out));
+    out.material = material;
+    out.geometry = geometry;
+    out.jointOffset = jointOffset;
+    out.firstIndex = first;
+    out.numIndices = count;
+    ReadSkinnedGeometry(out);
+    ++read.count;
+}
+
+void WalkSkinnedSurfacesUnguarded(const unsigned char* model, SkinnedRead& read) {
+    std::int32_t visible = ReadAt<std::int32_t>(model, 0x1F40);
+    visible = visible < 0 ? 0 : (visible > 64 ? 64 : visible);
     const std::int32_t lod = ReadAt<std::int32_t>(model, 0x1FB8);
     const std::uint64_t bodyParts = ReadAt<std::uint64_t>(model, 0x1FF0);
     const auto* remap = ReadAt<const unsigned char* const*>(model, 0x18A0);
@@ -9562,7 +9640,7 @@ void WalkSkinnedSurfaces(const unsigned char* model, Emit emit) {
     std::uint32_t clothCount = 0;
     if (lod >= 0 && lod < 6) {
         cloth = ReadAt<const unsigned char* const*>(model, 0x1F50 + 16 * static_cast<std::size_t>(lod));
-        clothCount = ReadAt<std::uint32_t>(model, 0x1F58 + 16 * static_cast<std::size_t>(lod));
+        clothCount = ReadAt<std::uint32_t>(model, 0x1F58 + 16 * static_cast<std::size_t>(lod)) & 0xFFFFFF;
     }
     for (std::int32_t i = 0; i < visible; ++i) {
         const auto* mesh = ReadAt<const unsigned char*>(model, 0x1C40 + 8 * static_cast<std::size_t>(i));
@@ -9590,13 +9668,13 @@ void WalkSkinnedSurfaces(const unsigned char* model, Emit emit) {
         const auto* parts = ReadAt<const unsigned char*>(mesh, 0xA8);
         const std::uint32_t partCount = ReadAt<std::uint32_t>(mesh, 0xB0) & 0xFFFFFF;
         if (parts == nullptr || partCount == 0) {
-            emit(material, geometry, jointOffset, 0u, 0u);
+            EmitSkinnedSurface(read, material, geometry, jointOffset, 0, 0);
             continue;
         }
         bool inRun = false;
         std::uint32_t runStart = 0;
         std::uint32_t runCount = 0;
-        for (std::uint32_t part = 0; part < partCount; ++part) {
+        for (std::uint32_t part = 0; part < partCount && part < 256; ++part) {
             const unsigned char* entry = parts + static_cast<std::size_t>(part) * 12;
             const std::uint32_t id = ReadAt<std::uint32_t>(entry, 0);
             const bool kept = id < 64 && ((bodyParts >> id) & 1) != 0;
@@ -9608,24 +9686,61 @@ void WalkSkinnedSurfaces(const unsigned char* model, Emit emit) {
                 }
                 runCount += ReadAt<std::uint32_t>(entry, 8);
             } else if (inRun) {
-                emit(material, geometry, jointOffset, runStart, runCount);
+                EmitSkinnedSurface(read, material, geometry, jointOffset, runStart, runCount);
                 inRun = false;
             }
         }
         if (inRun) {
-            emit(material, geometry, jointOffset, runStart, runCount);
+            EmitSkinnedSurface(read, material, geometry, jointOffset, runStart, runCount);
         }
     }
 }
 
-void AppendSkinnedSurfaces(D2RWModel& entry, const unsigned char* model) {
+// Fills g_skinnedRead; false (and nothing read) on a fault.
+bool ReadSkinnedSurfaces(const unsigned char* model) {
+    g_skinnedReadFaulted = false;
+    g_skinnedRead.count = 0;
+    g_skinnedRead.truncated = false;
+    __try {
+        WalkSkinnedSurfacesUnguarded(model, g_skinnedRead);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_skinnedRead.count = 0;
+        ++g_rwSkinnedReadFaults;
+        g_skinnedReadFaulted = true;
+        return false;
+    }
+    return true;
+}
+
+void AppendSkinnedSurfaces(D2RWModel& entry) {
+    const auto* topologies = reinterpret_cast<const std::uint32_t*>(g_executableBase + 0x1B14D08);
     entry.firstSurface = static_cast<std::uint32_t>(g_rwSurfaces.size());
     entry.surfaceCount = 0;
-    WalkSkinnedSurfaces(model, [&entry](const unsigned char* material, const unsigned char* geometry,
-                                        std::uint32_t jointOffset, std::uint32_t first,
-                                        std::uint32_t count) {
-        AppendSurface(entry, material, geometry, jointOffset, first, count);
-    });
+    for (std::uint32_t index = 0; index < g_skinnedRead.count; ++index) {
+        const SkinnedSurfaceRead& read = g_skinnedRead.surfaces[index];
+        D2RWSurface out{};
+        out.material = read.material;
+        out.materialName = read.materialName;
+        out.materialFlags = read.materialFlags;
+        out.vertexCount = read.vertexCount;
+        out.topology = read.topologyIndex < 5 ? topologies[read.topologyIndex] : 0;
+        out.declId = read.declId < std::size(kD2VertexDecls) ? read.declId : 0xFFFFFFFFu;
+        out.jointOffset = read.jointOffset;
+        if (read.hasIndexView) {
+            const std::uint32_t indexSize = read.wideIndices ? 4 : 2;
+            out.indexBuffer = read.indexBuffer;
+            out.indexFormat = read.wideIndices ? 42u : 57u;
+            out.startIndex = read.indexByteOffset / indexSize + read.firstIndex;
+            out.indexCount = read.numIndices != 0 ? read.numIndices : read.wholeIndexCount;
+        }
+        out.firstStream = static_cast<std::uint32_t>(g_rwStreams.size());
+        out.streamCount = read.streamCount;
+        for (std::uint32_t stream = 0; stream < read.streamCount; ++stream) {
+            g_rwStreams.push_back(read.streams[stream]);
+        }
+        g_rwSurfaces.push_back(out);
+        ++entry.surfaceCount;
+    }
 }
 
 // Skinned state that changes per frame: which joint buffer is current, LOD
@@ -9657,17 +9772,18 @@ RwSurfaceSignature ReadSurfaceSignature(const unsigned char* model, bool skinned
         const auto mix = [&hash](std::uint64_t value) {
             hash = (hash ^ value) * 1099511628211ull;
         };
-        WalkSkinnedSurfaces(model, [&mix, &signature](const unsigned char* material,
-                                                      const unsigned char* geometry,
-                                                      std::uint32_t jointOffset, std::uint32_t first,
-                                                      std::uint32_t count) {
-            mix(reinterpret_cast<std::uintptr_t>(material));
-            mix(reinterpret_cast<std::uintptr_t>(geometry));
-            mix(jointOffset);
-            mix(first);
-            mix(count);
-            ++signature.count;
-        });
+        if (ReadSkinnedSurfaces(model)) {
+            for (std::uint32_t index = 0; index < g_skinnedRead.count; ++index) {
+                const SkinnedSurfaceRead& read = g_skinnedRead.surfaces[index];
+                mix(reinterpret_cast<std::uintptr_t>(read.material));
+                mix(reinterpret_cast<std::uintptr_t>(read.geometry));
+                mix(read.jointOffset);
+                mix(read.firstIndex);
+                mix(read.numIndices);
+                mix(reinterpret_cast<std::uintptr_t>(read.indexBuffer));
+            }
+            signature.count = g_skinnedRead.count;
+        }
         signature.contents = hash;
     }
     return signature;
@@ -9684,9 +9800,12 @@ bool RefreshModelSurfaces(D2RWModel& entry, const unsigned char* model, std::uin
     if (signature == g_rwSurfaceListSeen[handle]) {
         return false;
     }
+    if ((entry.flags & kRwSkinned) != 0 && g_skinnedReadFaulted) {
+        return false;  // keep the last good surfaces; retry next build
+    }
     g_rwSurfaceListSeen[handle] = signature;
     if ((entry.flags & kRwSkinned) != 0) {
-        AppendSkinnedSurfaces(entry, model);
+        AppendSkinnedSurfaces(entry);  // from the read the signature just made
     } else {
         AppendModelSurfaces(entry, model);
     }
@@ -10215,11 +10334,12 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     skinnedEmpty += (entry.flags & kRwAlive) != 0 && entry.surfaceCount == 0;
                 }
                 Log("RenderWorldExport geometry: %zu surfaces, %zu streams, %zu skinned "
-                    "(%u alive with 0 surfaces), re-reads %llu, compactions %llu; "
+                    "(%u alive with 0 surfaces), re-reads %llu, compactions %llu, skinned read faults %llu; "
                     "unknown decl %u, not indexed %u, buffers not ID3D11Buffer %u%s.",
                     g_rwSurfaces.size(), g_rwStreams.size(), g_rwSkinnedHandles.size(),
                     skinnedEmpty, static_cast<unsigned long long>(g_rwSurfaceRereads),
                     static_cast<unsigned long long>(g_rwCompactions),
+                    static_cast<unsigned long long>(g_rwSkinnedReadFaults),
                     unknownDecl, notIndexed, bufferMismatch,
                     bufferVtable == nullptr ? " (no static world to compare)" : "");
                 for (std::uint32_t handle : g_rwSkinnedHandles) {
