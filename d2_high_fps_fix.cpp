@@ -9670,6 +9670,8 @@ ViewParmSetupFn g_originalViewParmSetup = nullptr;
 
 D2RWViewParms g_viewParms{2};
 std::uint64_t g_viewFlushSerial = 0;  // main thread: render-world flushes so far
+std::atomic<const void*> g_mainViewDef{nullptr};          // last main view's viewDef
+std::atomic<std::uint32_t> g_drawSerial{0};               // g_viewFlushSerial, for job threads
 std::uint64_t g_viewSetups = 0;
 std::uint64_t g_viewSetupsPerFlushMax = 0;
 std::uint64_t g_viewSetupsSinceFlush = 0;
@@ -9713,6 +9715,7 @@ extern "C" std::uint64_t __fastcall HookViewParmSetup(void* context, void* viewD
         memcpy(out.cameraPosition, bytes + 0x3A78, sizeof(out.cameraPosition));
         memcpy(out.fov, bytes + 0x3A6C, sizeof(out.fov));
         out.noProjRebuild = bytes[0x3A66];
+        g_mainViewDef.store(viewDef, std::memory_order_release);
         MemoryBarrier();
         out.sequence = out.sequence + 1;  // even: stable
         ++g_viewSetups;
@@ -9725,6 +9728,7 @@ extern "C" std::uint64_t __fastcall HookViewParmSetup(void* context, void* viewD
 // Main thread, at each render-world flush.
 void NoteViewFlush() {
     ++g_viewFlushSerial;
+    g_drawSerial.store(static_cast<std::uint32_t>(g_viewFlushSerial), std::memory_order_release);
     g_viewSetupsPerFlushMax = std::max(g_viewSetupsPerFlushMax, g_viewSetupsSinceFlush);
     g_viewSetupsSinceFlush = 0;
 }
@@ -9762,6 +9766,145 @@ bool InstallViewParmSetupHook() {
     DWORD ignored = 0;
     VirtualProtect(entry, sizeof(patch), oldProtection, &ignored);
     Log("Installed the view parameter hook at RVA 0x3586A0.");
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Which view last wrote a model's +0x120 (MV) / +0x1A0 (MVP). The only writer
+// is the dynamic-model gather pass (ARK_RENDERPASS_GATHER_DYN_MODELS, job fn
+// 0x31AD30, 6 jobs, rcx = the job element, returns bool). At 0x31B7D0 it
+// rotates the previous matrices and writes both for the job's view
+// [job+0x70], then appends the model to its slot's list in the work object's
+// [work+0x28] per-slot array (0x31B93B). The work object is the job+0xE0
+// entry whose [entry]+8 == 0xA4719E7A (work = [entry]+0x10, else the first
+// entry); slot = job+0xF8; slot lists are idLists (data +0, count +8, low 24
+// bits) of model pointers, stride 0x10, cleared by the job at its start.
+// After the original returns, the slot's list is exactly the models this job
+// wrote, so each one is stamped with {view, flush serial}. (re-corpus
+// notes/dyn-model-gather.md)
+// ---------------------------------------------------------------------------
+constexpr std::uintptr_t kSteamGatherDynModelsRva = 0x31AD30;
+constexpr unsigned char kSteamGatherDynModelsBytes[15] = {
+    0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57};
+using GatherDynModelsFn = bool(__fastcall*)(void*);
+GatherDynModelsFn g_originalGatherDynModels = nullptr;
+
+struct DrawnStamp {
+    std::atomic<const void*> model{nullptr};
+    std::atomic<const void*> view{nullptr};
+    std::atomic<std::uint32_t> serial{0};
+    std::atomic<std::uint32_t> writes{0};  // views that wrote it in that serial
+};
+std::unique_ptr<DrawnStamp[]> g_drawnStamps;  // per handle, kRenderWorldExportMaxHandles
+std::atomic<std::uint64_t> g_gatherJobs{0};
+std::atomic<std::uint64_t> g_gatherStamped{0};
+std::atomic<std::uint64_t> g_gatherStampedMain{0};
+std::atomic<std::uint64_t> g_gatherRewritten{0};  // second view in the same serial
+std::atomic<std::uint64_t> g_gatherFaults{0};
+
+const unsigned char* GatherWorkObject(const unsigned char* job) {
+    const auto* passes = ReadAt<const unsigned char*>(job, 0xE0);
+    const std::uint32_t count = ReadAt<std::uint32_t>(job, 0xE0 + 8) & 0xFFFFFF;
+    if (passes == nullptr || count == 0) {
+        return nullptr;
+    }
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const auto* entry = ReadAt<const unsigned char*>(passes, index * 16u);
+        if (entry != nullptr && ReadAt<std::uint32_t>(entry, 8) == 0xA4719E7Au) {
+            return ReadAt<const unsigned char*>(entry, 0x10);
+        }
+    }
+    const auto* first = ReadAt<const unsigned char*>(passes, 0);
+    return first != nullptr ? ReadAt<const unsigned char*>(first, 0x10) : nullptr;
+}
+
+void StampGatheredModelsUnguarded(const unsigned char* job) {
+    const void* view = ReadAt<const void*>(job, 0x70);
+    const std::uint32_t slot = ReadAt<std::uint32_t>(job, 0xF8);
+    const unsigned char* work = GatherWorkObject(job);
+    if (work == nullptr) {
+        return;
+    }
+    const auto* slotLists = ReadAt<const unsigned char*>(work, 0x28);
+    if (slotLists == nullptr) {
+        return;
+    }
+    const unsigned char* list = slotLists + static_cast<std::size_t>(slot) * 0x10;
+    const auto* models = ReadAt<const unsigned char* const*>(list, 0);
+    const std::uint32_t count = ReadAt<std::uint32_t>(list, 8) & 0xFFFFFF;
+    const std::uint32_t serial = g_drawSerial.load(std::memory_order_acquire);
+    const void* mainView = g_mainViewDef.load(std::memory_order_acquire);
+    std::uint64_t stampedMain = 0;
+    std::uint64_t rewritten = 0;
+    for (std::uint32_t index = 0; models != nullptr && index < count; ++index) {
+        const unsigned char* model = models[index];
+        if (model == nullptr) {
+            continue;
+        }
+        std::uint16_t handle = 0;
+        memcpy(&handle, model + kRenderModelHandleOffset, sizeof(handle));
+        DrawnStamp& stamp = g_drawnStamps[handle];
+        const bool sameSerial = stamp.model.load(std::memory_order_relaxed) == model &&
+                                stamp.serial.load(std::memory_order_relaxed) == serial;
+        stamp.writes.store(sameSerial ? stamp.writes.load(std::memory_order_relaxed) + 1 : 1,
+                           std::memory_order_relaxed);
+        stamp.view.store(view, std::memory_order_relaxed);
+        stamp.model.store(model, std::memory_order_relaxed);
+        stamp.serial.store(serial, std::memory_order_release);
+        rewritten += sameSerial ? 1 : 0;
+        stampedMain += view == mainView ? 1 : 0;
+    }
+    g_gatherStamped.fetch_add(count, std::memory_order_relaxed);
+    g_gatherStampedMain.fetch_add(stampedMain, std::memory_order_relaxed);
+    g_gatherRewritten.fetch_add(rewritten, std::memory_order_relaxed);
+}
+
+extern "C" bool __fastcall HookGatherDynModels(void* job) {
+    const bool result = g_originalGatherDynModels(job);
+    g_gatherJobs.fetch_add(1, std::memory_order_relaxed);
+    __try {
+        StampGatheredModelsUnguarded(static_cast<const unsigned char*>(job));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_gatherFaults.fetch_add(1, std::memory_order_relaxed);
+    }
+    return result;
+}
+
+bool InstallGatherDynModelsHook() {
+    if (g_layout != &kSteamLayout) {
+        return false;
+    }
+    auto* entry = reinterpret_cast<unsigned char*>(g_executableBase + kSteamGatherDynModelsRva);
+    if (memcmp(entry, kSteamGatherDynModelsBytes, sizeof(kSteamGatherDynModelsBytes)) != 0) {
+        Log("Drawn-view hook not installed: 0x31AD30 does not match this build.");
+        return false;
+    }
+    g_drawnStamps.reset(new DrawnStamp[kRenderWorldExportMaxHandles]);
+    auto* trampoline = static_cast<unsigned char*>(
+        VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    if (trampoline == nullptr) {
+        return false;
+    }
+    // 15 bytes: mov rax,rsp and eight pushes, nothing RIP-relative; the
+    // original continues at lea rbp,[rax-208h] with the same rax.
+    memcpy(trampoline, entry, sizeof(kSteamGatherDynModelsBytes));
+    WriteAbsoluteIndirectJump(trampoline + sizeof(kSteamGatherDynModelsBytes),
+                              entry + sizeof(kSteamGatherDynModelsBytes));
+    FlushInstructionCache(GetCurrentProcess(), trampoline, 0x40);
+    unsigned char patch[sizeof(kSteamGatherDynModelsBytes)];
+    memset(patch, 0x90, sizeof(patch));
+    WriteAbsoluteIndirectJump(patch, reinterpret_cast<const void*>(&HookGatherDynModels));
+    DWORD oldProtection = 0;
+    if (!VirtualProtect(entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProtection)) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return false;
+    }
+    g_originalGatherDynModels = reinterpret_cast<GatherDynModelsFn>(trampoline);
+    memcpy(entry, patch, sizeof(patch));
+    FlushInstructionCache(GetCurrentProcess(), entry, sizeof(patch));
+    DWORD ignored = 0;
+    VirtualProtect(entry, sizeof(patch), oldProtection, &ignored);
+    Log("Installed the drawn-view hook at RVA 0x31AD30.");
     return true;
 }
 
@@ -11174,6 +11317,14 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_rwSkinWalkSkips),
                     static_cast<unsigned long long>(g_rwSkinSkipChecks),
                     static_cast<unsigned long long>(g_rwSkinSkipMismatches));
+                Log("RenderWorldExport drawn views (since start): gather jobs %llu, "
+                    "models stamped %llu, by the main view %llu, written again by a "
+                    "second view in the same frame %llu, faults %llu.",
+                    static_cast<unsigned long long>(g_gatherJobs.load()),
+                    static_cast<unsigned long long>(g_gatherStamped.load()),
+                    static_cast<unsigned long long>(g_gatherStampedMain.load()),
+                    static_cast<unsigned long long>(g_gatherRewritten.load()),
+                    static_cast<unsigned long long>(g_gatherFaults.load()));
             }
             std::array<std::uint64_t, 8> classes{};
             for (std::uint32_t handle = 0; handle < g_rwSnapshot.handleCount; ++handle) {
@@ -15870,6 +16021,7 @@ DWORD WINAPI InstallThread(void*) {
         InstallShadowCasterBuildHooks();
         if (g_renderWorldExportEnabled) {
             InstallViewParmSetupHook();
+            InstallGatherDynModelsHook();
         }
         if (g_overlay) {
             InstallDevGuiTextLogHook();
@@ -15952,6 +16104,36 @@ extern "C" __declspec(dllexport) bool D2RW_ReadDrawnMatrices(const void* model, 
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+// Who last wrote those matrices (see HookGatherDynModels): out4[0] = 1 when
+// the writer was the main view (the one D2RWViewParms describes), out4[1] =
+// the flush serial it was written in (D2RWViewParms::flushSerial's low 32
+// bits; equal means this frame), out4[2] = how many views wrote it in that
+// serial (1 = no other view overwrote the main view's), out4[3] = reserved.
+// Returns false when this model was never written by the gather pass.
+extern "C" __declspec(dllexport) bool D2RW_ReadDrawnView(const void* model, std::uint32_t* out4) {
+    if (model == nullptr || out4 == nullptr || !g_drawnStamps) {
+        return false;
+    }
+    std::uint16_t handle = 0;
+    __try {
+        memcpy(&handle, static_cast<const unsigned char*>(model) + kRenderModelHandleOffset,
+               sizeof(handle));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    const DrawnStamp& stamp = g_drawnStamps[handle];
+    const std::uint32_t serial = stamp.serial.load(std::memory_order_acquire);
+    if (stamp.model.load(std::memory_order_relaxed) != model) {
+        return false;
+    }
+    out4[0] = stamp.view.load(std::memory_order_relaxed) ==
+                      g_mainViewDef.load(std::memory_order_relaxed) ? 1u : 0u;
+    out4[1] = serial;
+    out4[2] = stamp.writes.load(std::memory_order_relaxed);
+    out4[3] = 0;
+    return true;
 }
 
 // A global parameter index (D2RWViewParms::envIndex, material blocks) -> its
