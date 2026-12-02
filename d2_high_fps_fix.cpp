@@ -10164,6 +10164,30 @@ std::atomic<std::uint64_t> g_staticOwnerNoIds{0};
 // model+0x140 arkBuffer's write offset when 0x2A1BE0 appended the list,
 // 0x2A1CA1). Instance k of the draw is instanceBuffer[instanceBufferIndex[
 // firstInstance + k]].
+// The split-render mod (Dishonored2SplitRender.asi) owns 0x2A1BE0's entry
+// and runs the body per sub-range; chunks 1..N-1 pass a per-thread copy of
+// the static world model head, so [rbp+150h] is the copy there. Its export
+// maps the calling thread's copy back to the original while that chunk's
+// body runs (input otherwise). Resolved once on the first static draw, when
+// every ASI is loaded; absent module means nothing to map.
+using SplitSourceModelFn = const void*(__cdecl*)(const void*);
+std::atomic<SplitSourceModelFn> g_splitSourceModel{nullptr};
+std::atomic<bool> g_splitSourceModelResolved{false};
+
+const void* SplitSourceModel(const void* model) {
+    if (!g_splitSourceModelResolved.load(std::memory_order_acquire)) {
+        HMODULE split = GetModuleHandleW(L"Dishonored2SplitRender.asi");
+        g_splitSourceModel.store(
+            split != nullptr ? reinterpret_cast<SplitSourceModelFn>(
+                                   GetProcAddress(split, "D2Split_SourceModel"))
+                             : nullptr,
+            std::memory_order_relaxed);
+        g_splitSourceModelResolved.store(true, std::memory_order_release);
+    }
+    const SplitSourceModelFn map = g_splitSourceModel.load(std::memory_order_relaxed);
+    return map != nullptr ? map(model) : model;
+}
+
 void SetStaticDrawOwnerUnguarded(const unsigned char* frame, void* const* buffers,
                                  const std::uint32_t* strides, const std::uint32_t* offsets) {
     const auto* cursor = ReadAt<const unsigned char* const*>(frame, 0x30);
@@ -10171,7 +10195,7 @@ void SetStaticDrawOwnerUnguarded(const unsigned char* frame, void* const* buffer
     D2RWDrawOwner& owner = t_drawOwner;
     owner.version = 2;
     owner.kind = 2;
-    owner.model = ReadAt<const void*>(frame, 0x150);
+    owner.model = SplitSourceModel(ReadAt<const void*>(frame, 0x150));
     owner.drawSurface = item;
     owner.handle = 0;
     owner.flushSerial = g_drawSerial.load(std::memory_order_relaxed);
