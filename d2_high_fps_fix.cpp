@@ -5395,10 +5395,22 @@ void HookRenderModelGpuCopyBody(
 }
 
 void CompareUploadWithExport(const void* renderModel, std::uint64_t outputChecksum);
+void NoteUploadedPalette(const void* renderModel, const void* rows, bool uploaded,
+                         bool interpolated);
 
 bool SkinnedPoseUploaded(std::uint64_t result) {
     return g_layout->skinnedPoseUploadReturnsByte ? (result & 0xFFU) != 0
                                                   : result != 0;
+}
+
+// The engine's own upload of the CPU pose (+0x1FF8), noted for the export.
+std::uint64_t UploadCpuPalette(void* renderModel, void* renderContext) {
+    const std::uint64_t result = CallOriginalSkinnedPoseUpload(renderModel, renderContext);
+    const void* cpu = nullptr;
+    memcpy(&cpu, static_cast<const unsigned char*>(renderModel) + kSkinnedPoseCpuListOffset,
+           sizeof(cpu));
+    NoteUploadedPalette(renderModel, cpu, SkinnedPoseUploaded(result), false);
+    return result;
 }
 
 std::uint64_t HookSkinnedPoseUploadBody(
@@ -5411,7 +5423,7 @@ std::uint64_t HookSkinnedPoseUploadBody(
          !g_interpolateFirstPersonSkeletons &&
          !g_interpolateCinematicSkeletons) ||
         g_skinnedPoseUploadTrampoline == nullptr) {
-        return CallOriginalSkinnedPoseUpload(renderModel, renderContext);
+        return UploadCpuPalette(renderModel, renderContext);
     }
 
     // PrepareSkeletalPose initializes every byte that can be consumed when it
@@ -5457,6 +5469,8 @@ std::uint64_t HookSkinnedPoseUploadBody(
         }
         memcpy(bytes + kSkinnedPoseCpuListOffset, &sourcePalette,
                sizeof(sourcePalette));
+        NoteUploadedPalette(renderModel, interpolatedPalette.data(),
+                            SkinnedPoseUploaded(result), true);
 
         if (SkinnedPoseUploaded(result)) {
             RecordSkeletalUpload(prepared);
@@ -5498,7 +5512,7 @@ std::uint64_t HookSkinnedPoseUploadBody(
         }
         return result;
     }
-    return CallOriginalSkinnedPoseUpload(renderModel, renderContext);
+    return UploadCpuPalette(renderModel, renderContext);
 }
 
 extern "C" void __fastcall HookRenderModelGpuCopy(
@@ -9871,11 +9885,13 @@ struct RwPaletteSlot {
     std::uint32_t jointCount = 0;
     std::uint32_t padded = 0;
     std::uint8_t state = 0;  // 0 empty, 1 interpolated, 2 CPU pose, 3 held (interpolated pose the engine keeps)
+    std::uint32_t hookFrame = 0;  // frameIndex + 1 of the last upload-hook call (0: never)
     std::vector<d2_pose::JointMatrix> rows;
 };
 std::vector<RwPaletteSlot> g_rwPaletteSlots;
 std::uint64_t g_rwPaletteEvaluated = 0;
 std::uint64_t g_rwPaletteReused = 0;
+std::uint64_t g_rwPaletteHooked = 0;
 std::unique_ptr<std::atomic<std::uint64_t>[]> g_rwPaletteChecksums;  // per handle
 std::atomic<std::uint64_t> g_rwPaletteUploadMatches{0};
 std::atomic<std::uint64_t> g_rwPaletteUploadMismatches{0};
@@ -9907,6 +9923,19 @@ void BuildSkinPalette(std::uint32_t handle, void* model) {
     }
     const bool sameModel = slot.state != 0 && slot.model == model && slot.cpu == cpu &&
                            slot.jointCount == jointCount && slot.padded == padded;
+    D2RWSkinPalette& out = g_rwSkinPalettes[handle];
+    if (sameModel && slot.hookFrame == g_rwSnapshot.frameIndex) {
+        // The upload hook ran for it last frame (frameIndex - 1 + 1): it will
+        // most likely run again in this frame's render jobs and write the slot
+        // there, in parallel. Until it does, frameIndex says last frame.
+        ++g_rwPaletteHooked;
+        out.rows = slot.rows[0].values;
+        out.jointCount = jointCount;
+        out.paddedJointCount = padded;
+        out.frameIndex = g_rwSnapshot.frameIndex - 1;
+        out.source = slot.state == 2 ? 2 : 1;
+        return;
+    }
     if (!(sameModel && pending <= 0 && slot.state != 1)) {
         ++g_rwPaletteEvaluated;
         SkeletalPreparedUpload prepared{};
@@ -9946,11 +9975,40 @@ void BuildSkinPalette(std::uint32_t handle, void* model) {
             g_rwPaletteChecksums[handle].store(0, std::memory_order_relaxed);
         }
     }
-    D2RWSkinPalette& out = g_rwSkinPalettes[handle];
     out.rows = slot.rows[0].values;
     out.jointCount = jointCount;
     out.paddedJointCount = padded;
     out.frameIndex = g_rwSnapshot.frameIndex;
+    out.source = slot.state == 2 ? 2 : 1;
+}
+
+// Render jobs, after this frame's flush: the palette the upload hook just
+// sent (or, with no upload, the one the GPU keeps) goes into the model's slot.
+// Slots are sized at the flush, so this never reallocates; each handle is
+// written by one job.
+void NoteUploadedPalette(const void* renderModel, const void* rows, bool uploaded,
+                         bool interpolated) {
+    if (renderModel == nullptr || rows == nullptr || g_rwPaletteSlots.empty()) {
+        return;
+    }
+    std::uint16_t handle = 0;
+    memcpy(&handle, static_cast<const unsigned char*>(renderModel) + kRenderModelHandleOffset,
+           sizeof(handle));
+    if (handle >= g_rwPaletteSlots.size() || handle >= g_rwSkinPalettes.size()) {
+        return;
+    }
+    RwPaletteSlot& slot = g_rwPaletteSlots[handle];
+    if (slot.state == 0 || slot.model != renderModel || slot.rows.size() != slot.padded) {
+        return;
+    }
+    if (uploaded) {
+        memcpy(slot.rows.data(), rows, slot.padded * sizeof(d2_pose::JointMatrix));
+        slot.state = interpolated ? 1 : 2;
+    }
+    const std::uint32_t frame = g_rwSnapshot.frameIndex;
+    slot.hookFrame = frame + 1;
+    D2RWSkinPalette& out = g_rwSkinPalettes[handle];
+    out.frameIndex = frame;
     out.source = slot.state == 2 ? 2 : 1;
 }
 
@@ -10886,10 +10944,12 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<double>(g_rwStats.rigidVisited) /
                         static_cast<double>(g_rwStats.builds),
                     t[4] * toMs, t[5] * toMs);
-                Log("RenderWorldExport palettes: last second %llu evaluated, %llu reused; "
-                    "uploads equal to the export %llu, different %llu (since start).",
+                Log("RenderWorldExport palettes: last second %llu evaluated, %llu reused, "
+                    "%llu left to the upload hook; uploads equal to the export %llu, "
+                    "different %llu (since start).",
                     static_cast<unsigned long long>(g_rwPaletteEvaluated),
                     static_cast<unsigned long long>(g_rwPaletteReused),
+                    static_cast<unsigned long long>(g_rwPaletteHooked),
                     static_cast<unsigned long long>(
                         g_rwPaletteUploadMatches.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(
@@ -11119,6 +11179,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             g_rwStats = {};
             g_rwPaletteEvaluated = 0;
             g_rwPaletteReused = 0;
+            g_rwPaletteHooked = 0;
             g_rwStats.lastLog = buildEnd;
         }
     }
