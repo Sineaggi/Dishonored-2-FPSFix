@@ -9671,6 +9671,15 @@ ViewParmSetupFn g_originalViewParmSetup = nullptr;
 D2RWViewParms g_viewParms{2};
 std::uint64_t g_viewFlushSerial = 0;  // main thread: render-world flushes so far
 std::atomic<const void*> g_mainViewDef{nullptr};          // last main view's viewDef
+// The last few main viewDefs with the flush serial they were set up after;
+// the renderer runs a frame behind the main thread, so a gather write is
+// matched to its own view here, not to whatever view is newest.
+struct MainViewRecord {
+    std::atomic<const void*> viewDef{nullptr};
+    std::atomic<std::uint32_t> serial{0};
+};
+MainViewRecord g_mainViews[4];
+std::atomic<std::uint32_t> g_mainViewNext{0};
 std::atomic<std::uint32_t> g_drawSerial{0};               // g_viewFlushSerial, for job threads
 std::uint64_t g_viewSetups = 0;
 std::uint64_t g_viewSetupsPerFlushMax = 0;
@@ -9716,6 +9725,14 @@ extern "C" std::uint64_t __fastcall HookViewParmSetup(void* context, void* viewD
         memcpy(out.fov, bytes + 0x3A6C, sizeof(out.fov));
         out.noProjRebuild = bytes[0x3A66];
         g_mainViewDef.store(viewDef, std::memory_order_release);
+        {
+            MainViewRecord& record =
+                g_mainViews[g_mainViewNext.fetch_add(1, std::memory_order_relaxed) & 3];
+            record.viewDef.store(nullptr, std::memory_order_relaxed);
+            record.serial.store(static_cast<std::uint32_t>(g_viewFlushSerial),
+                                std::memory_order_relaxed);
+            record.viewDef.store(viewDef, std::memory_order_release);
+        }
         MemoryBarrier();
         out.sequence = out.sequence + 1;  // even: stable
         ++g_viewSetups;
@@ -9795,7 +9812,21 @@ struct DrawnStamp {
     std::atomic<const void*> view{nullptr};
     std::atomic<std::uint32_t> serial{0};
     std::atomic<std::uint32_t> writes{0};  // views that wrote it in that serial
+    std::atomic<std::uint32_t> viewSerial{0};  // flush serial of the main view written for
+    std::atomic<std::uint32_t> mainView{0};    // 1: written for a main view (at write time)
 };
+
+// Write time: the flush serial of a main view, or false when the view is not
+// one of the recent main views.
+bool MainViewSerial(const void* view, std::uint32_t& serial) {
+    for (MainViewRecord& record : g_mainViews) {
+        if (record.viewDef.load(std::memory_order_acquire) == view) {
+            serial = record.serial.load(std::memory_order_relaxed);
+            return record.viewDef.load(std::memory_order_acquire) == view;
+        }
+    }
+    return false;
+}
 std::unique_ptr<DrawnStamp[]> g_drawnStamps;  // per handle, kRenderWorldExportMaxHandles
 std::atomic<std::uint64_t> g_drawnStamped{0};
 std::atomic<std::uint64_t> g_drawnStampedMain{0};
@@ -9840,11 +9871,15 @@ extern "C" void __fastcall HookModelMatrices(void* mv, void* mvp, void* model, v
                                 stamp.serial.load(std::memory_order_relaxed) == serial;
         stamp.writes.store(sameSerial ? stamp.writes.load(std::memory_order_relaxed) + 1 : 1,
                            std::memory_order_relaxed);
+        std::uint32_t viewSerial = 0;
+        const bool mainView = MainViewSerial(view, viewSerial);
         stamp.view.store(view, std::memory_order_relaxed);
         stamp.model.store(model, std::memory_order_relaxed);
+        stamp.viewSerial.store(viewSerial, std::memory_order_relaxed);
+        stamp.mainView.store(mainView ? 1u : 0u, std::memory_order_relaxed);
         stamp.serial.store(serial, std::memory_order_release);
         g_drawnStamped.fetch_add(1, std::memory_order_relaxed);
-        if (view == g_mainViewDef.load(std::memory_order_relaxed)) {
+        if (mainView) {
             g_drawnStampedMain.fetch_add(1, std::memory_order_relaxed);
         }
         if (sameSerial) {
@@ -16142,11 +16177,14 @@ extern "C" __declspec(dllexport) bool D2RW_ReadDrawnMatrices(const void* model, 
     }
 }
 
-// Who last wrote those matrices (see HookModelMatrices): out4[0] = 1 when
-// the writer was the main view (the one D2RWViewParms describes), out4[1] =
-// the flush serial it was written in (D2RWViewParms::flushSerial's low 32
-// bits; equal means this frame), out4[2] = how many views wrote it in that
-// serial (1 = no other view overwrote the main view's), out4[3] = reserved.
+// Who last wrote those matrices (see HookModelMatrices), all decided at write
+// time: out4[0] = 1 when the writer's view was one of the last four main
+// viewDefs (main-thread view setups), out4[1] = the newest flush serial when
+// it was written, out4[2] = how many views wrote it in that serial (1 = no
+// other view overwrote it), out4[3] = the flush serial (low 32 bits of
+// D2RWViewParms::flushSerial) of the main view it was built for, valid when
+// out4[0] is 1. The renderer runs about a frame behind the main thread, so
+// match draws by out4[3], not by the newest D2RWViewParms.
 // Returns false when this model was never written by the gather pass.
 extern "C" __declspec(dllexport) bool D2RW_ReadDrawnView(const void* model, std::uint32_t* out4) {
     if (model == nullptr || out4 == nullptr || !g_drawnStamps) {
@@ -16164,11 +16202,10 @@ extern "C" __declspec(dllexport) bool D2RW_ReadDrawnView(const void* model, std:
     if (stamp.model.load(std::memory_order_relaxed) != model) {
         return false;
     }
-    out4[0] = stamp.view.load(std::memory_order_relaxed) ==
-                      g_mainViewDef.load(std::memory_order_relaxed) ? 1u : 0u;
+    out4[0] = stamp.mainView.load(std::memory_order_relaxed);
     out4[1] = serial;
     out4[2] = stamp.writes.load(std::memory_order_relaxed);
-    out4[3] = 0;
+    out4[3] = stamp.viewSerial.load(std::memory_order_relaxed);
     return true;
 }
 
