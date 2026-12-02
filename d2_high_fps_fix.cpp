@@ -9371,7 +9371,10 @@ struct RwSurfaceSignature {
     std::uint32_t count = 0;
     std::int32_t lod = 0;
     std::uint64_t contents = 0;  // skinned: hash of geometry, ranges, joint offsets
-    bool operator==(const RwSurfaceSignature&) const = default;
+    bool operator==(const RwSurfaceSignature& other) const {
+        return data == other.data && count == other.count && lod == other.lod &&
+               contents == other.contents;
+    }
 };
 std::vector<RwSurfaceSignature> g_rwSurfaceListSeen;
 std::vector<std::uint32_t> g_rwGeometryChanged;
