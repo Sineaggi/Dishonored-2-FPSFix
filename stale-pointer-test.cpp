@@ -99,6 +99,13 @@ void Reset() {
     g_screenPlacements.fill(ScreenParticlePlacement{});
     g_screenParticles.fill(ScreenParticleEntry{});
     g_sourceFlushInProgress.store(false);
+    // The previous test's worlds are treated as freed by the engine, which is
+    // the only thing that makes a world unknown.
+    g_sourceWorlds.fill(nullptr);
+    AcquireSRWLockExclusive(&g_freedModelsLock);
+    g_freedModels.clear();
+    ReleaseSRWLockExclusive(&g_freedModelsLock);
+    g_worldFreeSerialSeen = g_worldFreeSerial.load();
 }
 
 // --- particle placement with a camera the plugin can read ---
@@ -304,6 +311,32 @@ void TestPlacementOfOldGenerationIsNotWritten() {
     Check(before == after, "a placement of an older generation is not written");
 }
 
+// Lifetime hooks: a model the engine deletes is forgotten at the next flush,
+// even when a new model takes the same address and handle (AddModel reuses the
+// lowest free slot), so the old track never writes into the new model.
+void* __fastcall StubDestructor(void* object) { return object; }
+
+void TestDestroyedModelReusedAtSameHandle() {
+    FreshWorlds();
+    Track(*g_worldA, g_model);
+    Check(FindSourceTrack(g_model) != nullptr, "lifetime: the model is tracked");
+    HookModelBaseDestructor(g_model);  // engine deletes it; the memory stays mapped
+    // Same address, same handle, still listed: only the destructor can tell.
+    Flush(*g_worldA);
+    Check(FindSourceTrack(g_model) == nullptr, "lifetime: a destroyed model's track is dropped");
+}
+
+// The engine frees the whole world (same-map reload keeps the object).
+void TestFreedWorldForgetsTracks() {
+    FreshWorlds();
+    Track(*g_worldA, g_model);
+    HookFreeWorld(g_worldA->pointer());
+    Check(!SourceWorldKnown(g_worldA->pointer()), "lifetime: a freed world is no longer known");
+    Flush(*g_worldA);  // refilled in place
+    Check(FindSourceTrack(g_model) == nullptr, "lifetime: tracks of a freed world are dropped");
+    Check(SourceWorldKnown(g_worldA->pointer()), "lifetime: the refilled world is known again");
+}
+
 void TestWorldChangeForgetsPlacements() {
     FreshWorlds();
     SetPose(g_model, 1.0f);
@@ -345,6 +378,12 @@ int main() {
     TestUnlistedModelIsNotTracked();
     TestPlacementOfOldGenerationIsNotWritten();
     TestWorldChangeForgetsPlacements();
+    g_originalModelBaseDestructor = &StubDestructor;
+    g_originalFreeWorld = &StubDestructor;
+    g_originalWorldDestructor = &StubDestructor;
+    g_modelLifetimeInstalled.store(true);
+    TestDestroyedModelReusedAtSameHandle();
+    TestFreedWorldForgetsTracks();
 
     if (g_testFailures != 0) {
         std::fprintf(stderr, "%d stale-pointer checks failed.\n", g_testFailures);
