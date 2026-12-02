@@ -18,6 +18,7 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
@@ -10137,6 +10138,76 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     Log("RenderWorldExport materials: %zu distinct, albedo view %u (default value %u), "
                         "SRV not yet created %u, no resource %u, alpha test %u.",
                         materials.size(), resolved, defaults, noSrv, noResource, alphaTest);
+                    // Which texture parameters the game actually binds: per
+                    // parameter name, materials holding it and how many of
+                    // those views have an SRV (built only for parameters the
+                    // bound shaders declare, 0x2C3630).
+                    const auto* declTable = ReadAt<const unsigned char*>(
+                        reinterpret_cast<const unsigned char*>(g_executableBase), 0x32F3538);
+                    struct ParamStats {
+                        std::uint32_t index = 0;
+                        std::uint32_t materials = 0;
+                        std::uint32_t withSrv = 0;
+                    };
+                    std::vector<std::pair<std::string, ParamStats>> params;
+                    std::uint32_t samples = 0;
+                    for (const void* materialPointer : materials) {
+                        if (declTable == nullptr) {
+                            break;
+                        }
+                        const auto* block = static_cast<const unsigned char*>(materialPointer) + 0x70;
+                        const auto* values = ReadAt<const unsigned char*>(block, 0x00);
+                        const auto* indices = ReadAt<const std::uint16_t*>(block, 0x10);
+                        const std::uint32_t count = ReadAt<std::uint32_t>(block, 0x18) & 0xFFFFFF;
+                        std::string sample;
+                        for (std::uint32_t k = 0; values != nullptr && indices != nullptr && k < count; ++k) {
+                            const auto* decl = ReadAt<const unsigned char*>(
+                                declTable, 0xC290 + 8 * static_cast<std::size_t>(indices[k]));
+                            if (decl == nullptr) {
+                                continue;
+                            }
+                            const std::uint32_t type = ReadAt<std::uint32_t>(decl, 0x4C) & 0xF;
+                            if (type != 1 && type != 2) {
+                                continue;
+                            }
+                            const char* name = ReadAt<const char*>(decl, 0x8);
+                            const std::string key =
+                                reinterpret_cast<std::uintptr_t>(name) > 0x10000 ? std::string(name, strnlen(name, 64)) : "?";
+                            const auto* view = ReadAt<const unsigned char*>(values + 16 * static_cast<std::size_t>(k), 0);
+                            const bool hasSrv = view != nullptr && ReadAt<const void*>(view, 0x30) != nullptr;
+                            auto found = std::find_if(params.begin(), params.end(),
+                                                      [&key](const auto& p) { return p.first == key; });
+                            if (found == params.end()) {
+                                params.push_back({key, ParamStats{indices[k], 0, 0}});
+                                found = params.end() - 1;
+                            }
+                            ++found->second.materials;
+                            found->second.withSrv += hasSrv;
+                            if (samples < 4) {
+                                sample += key + (hasSrv ? "(srv) " : " ");
+                            }
+                        }
+                        if (samples < 4 && !sample.empty()) {
+                            Log("RenderWorldExport material sample %s: %s", 
+                                ReadMaterialName(static_cast<const unsigned char*>(materialPointer))
+                                    ? ReadMaterialName(static_cast<const unsigned char*>(materialPointer)) : "-",
+                                sample.c_str());
+                            ++samples;
+                        }
+                    }
+                    std::sort(params.begin(), params.end(), [](const auto& a, const auto& b) {
+                        return a.second.materials > b.second.materials;
+                    });
+                    std::string summary;
+                    for (std::size_t i = 0; i < params.size() && i < 16; ++i) {
+                        char line[160];
+                        snprintf(line, sizeof(line), "%s[%u] %u/%u; ", params[i].first.c_str(),
+                                 params[i].second.index, params[i].second.withSrv,
+                                 params[i].second.materials);
+                        summary += line;
+                    }
+                    Log("RenderWorldExport texture params (name[index] with SRV/materials): %s",
+                        summary.c_str());
                 }
                 std::uint32_t skinnedEmpty = 0;
                 for (std::uint32_t handle : g_rwSkinnedHandles) {
