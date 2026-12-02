@@ -10545,10 +10545,18 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                             cpuDiffers += read.cpuDeclId != read.declId;
                             if (!sampled[decl]) {
                                 sampled[decl] = true;
+                                std::string strides;
+                                for (std::uint32_t stream = 0; stream < read.streamCount; ++stream) {
+                                    strides += std::to_string(read.streams[stream].stride) + "@" +
+                                               std::to_string(read.streams[stream].byteOffset) + " ";
+                                }
+                                const auto* gpuDecl = ReadAt<const unsigned char*>(read.geometry, 0x90);
                                 Log("RenderWorldExport skinned mesh decl %u: cpu decl %u, "
-                                    "useSkinning bits %u, joint offset %u, joints %u, material %s.",
+                                    "useSkinning bits %u, joint offset %u, joints %u, verts %u, "
+                                    "streams %u [stride@offset: %s], decl object %p, material %s.",
                                     read.declId, read.cpuDeclId, program, read.jointOffset,
-                                    entry.jointCount,
+                                    entry.jointCount, read.vertexCount, read.streamCount,
+                                    strides.c_str(), static_cast<const void*>(gpuDecl),
                                     read.materialName != nullptr ? read.materialName : "-");
                             }
                         }
