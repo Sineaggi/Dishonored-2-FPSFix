@@ -43,6 +43,13 @@ extern "C" __declspec(dllexport) bool D2RW_MaterialTextures(const void* material
 
 namespace {
 
+template <typename T>
+T ReadAt(const unsigned char* base, std::size_t offset) {
+    T value{};
+    memcpy(&value, base + offset, sizeof(value));
+    return value;
+}
+
 constexpr std::uintptr_t kClockOffset = 0x2E7428;
 constexpr std::uintptr_t kScaledTimeOffset = 0x68;
 constexpr std::uintptr_t kSimulationTimeOffset = 0xB8;
@@ -9079,6 +9086,186 @@ extern "C" void __fastcall HookAssemblyMarkDirty(void* model, std::uintptr_t fla
 // sets. This sets the same bit, once, half a second after the prompt is armed.
 // Runs from the render-world flush hook, which keeps running on the main
 // thread while the load screen is shown.
+// ---------------------------------------------------------------------------
+// Per-view parameter setup (0x3586A0, paramCtx rcx, viewDef rdx): sets Time,
+// worldTime, localTime and the view's environment parameters. Its renderView_t
+// sits at viewDef+0x39D0: absTime double[5] +0x8, deltaTime float[5] +0x30,
+// viewID +0x44, m_viewIdStudio +0x48, m_environmentParms +0xBC0 (an
+// idStaticParmBlock<640>: values* +0, u16 indices* +0x10, count +0x18). The
+// static world's localTime uses timescale 3 when viewDef byte +0x39D4 is set,
+// else 1. Called once per rendered view; this first pass records which views
+// run, on which thread and when relative to the flush (RenderWorldExportLog).
+// ---------------------------------------------------------------------------
+constexpr std::uintptr_t kSteamViewParmSetupRva = 0x3586A0;
+constexpr unsigned char kSteamViewParmSetupBytes[14] = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57};
+using ViewParmSetupFn = std::uint64_t(__fastcall*)(void*, void*, void*, void*);
+ViewParmSetupFn g_originalViewParmSetup = nullptr;
+
+struct ViewSeen {
+    std::uintptr_t caller;
+    std::int32_t viewId;
+    std::uint8_t studio;
+    std::uint8_t timeScaleFlag;
+    DWORD thread;
+    std::uint32_t calls;
+    std::uint32_t envCount;
+    double absTime1;
+    double absTime3;
+    float delta1;
+    std::uint64_t lastFlushSerial;  // g_viewFlushSerial when last seen
+};
+SRWLOCK g_viewSeenLock = SRWLOCK_INIT;
+std::vector<ViewSeen> g_viewsSeen;
+std::uint64_t g_viewFlushSerial = 0;     // bumped by the flush hook
+std::uint64_t g_viewCallsSinceFlush = 0;
+std::uint64_t g_viewCallsBeforeFlushMax = 0;
+const unsigned char* g_lastMainEnvBlock = nullptr;
+
+extern "C" std::uint64_t __fastcall HookViewParmSetup(void* context, void* viewDef, void* c, void* d) {
+    const auto* bytes = static_cast<const unsigned char*>(viewDef);
+    if (bytes != nullptr) {
+        const unsigned char* view = bytes + 0x39D0;
+        ViewSeen seen{};
+        seen.caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - g_executableBase;
+        seen.viewId = ReadAt<std::int32_t>(view, 0x44);
+        seen.studio = view[0x48];
+        seen.timeScaleFlag = bytes[0x39D4];
+        seen.thread = GetCurrentThreadId();
+        seen.envCount = ReadAt<std::uint32_t>(view, 0xBC0 + 0x18) & 0xFFFFFF;
+        seen.absTime1 = ReadAt<double>(view, 0x8 + 8);
+        seen.absTime3 = ReadAt<double>(view, 0x8 + 24);
+        seen.delta1 = ReadAt<float>(view, 0x30 + 4);
+        AcquireSRWLockExclusive(&g_viewSeenLock);
+        seen.lastFlushSerial = g_viewFlushSerial;
+        ++g_viewCallsSinceFlush;
+        bool found = false;
+        for (ViewSeen& entry : g_viewsSeen) {
+            if (entry.caller == seen.caller && entry.viewId == seen.viewId &&
+                entry.studio == seen.studio) {
+                const std::uint32_t calls = entry.calls + 1;
+                entry = seen;
+                entry.calls = calls;
+                found = true;
+                break;
+            }
+        }
+        if (!found && g_viewsSeen.size() < 32) {
+            seen.calls = 1;
+            g_viewsSeen.push_back(seen);
+        }
+        if (seen.envCount != 0) {
+            g_lastMainEnvBlock = view + 0xBC0;
+        }
+        ReleaseSRWLockExclusive(&g_viewSeenLock);
+    }
+    return g_originalViewParmSetup(context, viewDef, c, d);
+}
+
+void NoteViewFlush() {
+    AcquireSRWLockExclusive(&g_viewSeenLock);
+    ++g_viewFlushSerial;
+    g_viewCallsBeforeFlushMax = std::max(g_viewCallsBeforeFlushMax, g_viewCallsSinceFlush);
+    g_viewCallsSinceFlush = 0;
+    ReleaseSRWLockExclusive(&g_viewSeenLock);
+}
+
+bool InstallViewParmSetupHook() {
+    if (g_layout != &kSteamLayout) {
+        return false;
+    }
+    auto* entry = reinterpret_cast<unsigned char*>(g_executableBase + kSteamViewParmSetupRva);
+    if (memcmp(entry, kSteamViewParmSetupBytes, sizeof(kSteamViewParmSetupBytes)) != 0) {
+        Log("View parameter hook not installed: 0x3586A0 does not match this build.");
+        return false;
+    }
+    auto* trampoline = static_cast<unsigned char*>(
+        VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    if (trampoline == nullptr) {
+        return false;
+    }
+    // The 14 replayed bytes have no RIP-relative operand; mov rax,rsp runs at
+    // the trampoline's entry with the caller's rsp, as at the original.
+    memcpy(trampoline, entry, sizeof(kSteamViewParmSetupBytes));
+    WriteAbsoluteIndirectJump(trampoline + sizeof(kSteamViewParmSetupBytes),
+                              entry + sizeof(kSteamViewParmSetupBytes));
+    FlushInstructionCache(GetCurrentProcess(), trampoline, 0x40);
+    unsigned char patch[14];
+    WriteAbsoluteIndirectJump(patch, reinterpret_cast<const void*>(&HookViewParmSetup));
+    DWORD oldProtection = 0;
+    if (!VirtualProtect(entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProtection)) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return false;
+    }
+    g_originalViewParmSetup = reinterpret_cast<ViewParmSetupFn>(trampoline);
+    memcpy(entry, patch, sizeof(patch));
+    FlushInstructionCache(GetCurrentProcess(), entry, sizeof(patch));
+    DWORD ignored = 0;
+    VirtualProtect(entry, sizeof(patch), oldProtection, &ignored);
+    Log("Installed the view parameter hook at RVA 0x3586A0.");
+    return true;
+}
+
+// Export log: the views seen since the last log, and (once per level) the
+// names of the environment parameters a view carries.
+void LogViewParms(DWORD flushThread) {
+    std::vector<ViewSeen> views;
+    std::uint64_t maxBefore = 0;
+    std::uint64_t serial = 0;
+    const unsigned char* env = nullptr;
+    AcquireSRWLockExclusive(&g_viewSeenLock);
+    views.swap(g_viewsSeen);
+    maxBefore = g_viewCallsBeforeFlushMax;
+    g_viewCallsBeforeFlushMax = 0;
+    serial = g_viewFlushSerial;
+    env = g_lastMainEnvBlock;
+    ReleaseSRWLockExclusive(&g_viewSeenLock);
+    for (const ViewSeen& view : views) {
+        Log("RenderWorldExport view: caller +0x%llX viewID %d studio %u ts-flag %u thread %lu%s "
+            "calls %u env %u absTime[1] %.4f absTime[3] %.4f delta[1] %.5f, seen %llu flush(es) ago.",
+            static_cast<unsigned long long>(view.caller), view.viewId, view.studio,
+            view.timeScaleFlag, view.thread, view.thread == flushThread ? " (flush thread)" : "",
+            view.calls, view.envCount, view.absTime1, view.absTime3, view.delta1,
+            static_cast<unsigned long long>(serial - view.lastFlushSerial));
+    }
+    Log("RenderWorldExport views: at most %llu view setup(s) between two flushes.",
+        static_cast<unsigned long long>(maxBefore));
+    static const unsigned char* loggedEnv = nullptr;
+    static std::uint32_t loggedCount = 0;
+    const auto* declTable = ReadAt<const unsigned char*>(
+        reinterpret_cast<const unsigned char*>(g_executableBase), 0x32F3538);
+    if (env == nullptr || declTable == nullptr) {
+        return;
+    }
+    const std::uint32_t count = ReadAt<std::uint32_t>(env, 0x18) & 0xFFFFFF;
+    if (env == loggedEnv && count == loggedCount) {
+        return;
+    }
+    loggedEnv = env;
+    loggedCount = count;
+    const auto* values = ReadAt<const float*>(env, 0x0);
+    const auto* indices = ReadAt<const std::uint16_t*>(env, 0x10);
+    std::string line;
+    for (std::uint32_t k = 0; values != nullptr && indices != nullptr && k < count && k < 640; ++k) {
+        const auto* decl = ReadAt<const unsigned char*>(declTable, 0xC290 + 8 * static_cast<std::size_t>(indices[k]));
+        const char* name = decl != nullptr ? ReadAt<const char*>(decl, 0x8) : nullptr;
+        char item[160];
+        snprintf(item, sizeof(item), "%s[%u]=(%.3g %.3g %.3g %.3g) ",
+                 reinterpret_cast<std::uintptr_t>(name) > 0x10000 ? name : "?", indices[k],
+                 values[k * 4 + 0], values[k * 4 + 1], values[k * 4 + 2], values[k * 4 + 3]);
+        line += item;
+        if (line.size() > 1500) {
+            Log("RenderWorldExport env parms: %s", line.c_str());
+            line.clear();
+        }
+    }
+    if (!line.empty()) {
+        Log("RenderWorldExport env parms: %s", line.c_str());
+    }
+    Log("RenderWorldExport env parms: %u in the block.", count);
+}
+
+
 // Test-run loads for other mods (D2RW_LoadGame): queued from any thread,
 // appended to the engine's command buffer from the flush hook on the main
 // thread, which the main loop (0x45460) runs next iteration. The "LoadGame"
@@ -9614,12 +9801,6 @@ void* CheckedBuffer(void* object) {
     return object;
 }
 
-template <typename T>
-T ReadAt(const unsigned char* base, std::size_t offset) {
-    T value{};
-    memcpy(&value, base + offset, sizeof(value));
-    return value;
-}
 
 // --- per-model geometry (version 3; layouts: render-world-coverage.md pass 10)
 std::uint32_t ReadMaterialFlags(const unsigned char* material) {
@@ -10579,6 +10760,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     Log("RenderWorldExport skinned sources: %s mesh CPU decl differs %u.",
                         byDecl.c_str(), cpuDiffers);
                 }
+                LogViewParms(GetCurrentThreadId());
                 std::uint32_t skinnedEmpty = 0;
                 for (std::uint32_t handle : g_rwSkinnedHandles) {
                     const D2RWModel& entry = g_rwModels[handle];
@@ -10881,6 +11063,7 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
     }
     TryAutoContinueLoadScreen();
     AppendQueuedLoadCommands();
+    NoteViewFlush();
     if (g_flushHookOnly) {
         g_originalRenderWorldFlush(world, argument);
         g_sourceFlushInProgress.store(false, std::memory_order_release);
@@ -15021,6 +15204,9 @@ DWORD WINAPI InstallThread(void*) {
         }
         InstallSkinnedPoseUploadHook();
         InstallShadowCasterBuildHooks();
+        if (g_renderWorldExportEnabled) {
+            InstallViewParmSetupHook();
+        }
         if (g_overlay) {
             InstallDevGuiTextLogHook();
             InstallPauseDevGuiCallbackHook();
@@ -15048,6 +15234,7 @@ extern "C" __declspec(dllexport) const void* D2RW_GetStaticWorld(std::uint32_t w
 extern "C" __declspec(dllexport) const char* D2RW_MaterialName(const void* material) {
     return ReadMaterialName(static_cast<const unsigned char*>(material));
 }
+
 
 // Albedo texture and alpha test of an idMaterial, as the game binds them
 // (Steam 1.77.9.0). The parameter block at material+0x70 holds parallel
