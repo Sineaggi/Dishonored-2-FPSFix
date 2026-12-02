@@ -12753,6 +12753,15 @@ bool PurgeFreedModels() {
         }
     }
     ReleaseSRWLockExclusive(&g_screenPlacementLock);
+    // Models the particle hook saw: RegisterScreenParticleModels reads them
+    // later in this flush.
+    AcquireSRWLockExclusive(&g_screenParticleLock);
+    for (ScreenParticleEntry& entry : g_screenParticles) {
+        if (entry.model != nullptr && freed(entry.model)) {
+            entry = ScreenParticleEntry{};
+        }
+    }
+    ReleaseSRWLockExclusive(&g_screenParticleLock);
     ForgetRenderWorldExportModels(g_freedModelsScratch);
     return worldFreed;
 }

@@ -61,7 +61,13 @@ unsigned char* NewModel(FakeWorld& world, std::uint16_t handle) {
 }
 
 void Unregister(FakeWorld& world, std::uint16_t handle) { world.models[handle] = nullptr; }
-void FreeModel(unsigned char* model) { VirtualFree(model, 0, MEM_RELEASE); }
+void* __fastcall StubDestructor(void* object) { return object; }
+
+// The engine's delete: the base destructor runs (hooked), then the memory goes.
+void FreeModel(unsigned char* model) {
+    HookModelBaseDestructor(model);
+    VirtualFree(model, 0, MEM_RELEASE);
+}
 
 void __fastcall StubFlush(void*, std::uintptr_t) {}
 void __fastcall StubMarkDirty(void*, std::uintptr_t) {}
@@ -314,8 +320,6 @@ void TestPlacementOfOldGenerationIsNotWritten() {
 // Lifetime hooks: a model the engine deletes is forgotten at the next flush,
 // even when a new model takes the same address and handle (AddModel reuses the
 // lowest free slot), so the old track never writes into the new model.
-void* __fastcall StubDestructor(void* object) { return object; }
-
 void TestDestroyedModelReusedAtSameHandle() {
     FreshWorlds();
     Track(*g_worldA, g_model);
@@ -363,6 +367,11 @@ int main() {
     g_interpolateWorldTransforms = true;
     g_originalRenderWorldFlush = reinterpret_cast<RenderWorldFlushFn>(&StubFlush);
     g_originalRenderModelMarkDirty = reinterpret_cast<RenderModelMarkDirtyFn>(&StubMarkDirty);
+    // Source-level runs only with the lifetime hooks, so every test has them.
+    g_originalModelBaseDestructor = &StubDestructor;
+    g_originalFreeWorld = &StubDestructor;
+    g_originalWorldDestructor = &StubDestructor;
+    g_modelLifetimeInstalled.store(true);
 
     TestLiveModelIsTracked();
     TestDirtyModelFreedBeforeFlush();
@@ -378,10 +387,6 @@ int main() {
     TestUnlistedModelIsNotTracked();
     TestPlacementOfOldGenerationIsNotWritten();
     TestWorldChangeForgetsPlacements();
-    g_originalModelBaseDestructor = &StubDestructor;
-    g_originalFreeWorld = &StubDestructor;
-    g_originalWorldDestructor = &StubDestructor;
-    g_modelLifetimeInstalled.store(true);
     TestDestroyedModelReusedAtSameHandle();
     TestFreedWorldForgetsTracks();
 
