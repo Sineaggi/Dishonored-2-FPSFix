@@ -9610,41 +9610,68 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
 // valid until worldGeneration changes.
 // ---------------------------------------------------------------------------
 
-struct D2RWStaticDraw {
-    std::uint32_t firstInstance;  // +0x0 of the engine's draw entry
-    std::uint32_t endInstance;    // +0x4, exclusive (direct or via instanceBufferIndex: open)
-    std::uint32_t surfaceIndex;  // +0x8, into surfaceInfos
-    std::uint32_t field10;       // +0x10 (flag bit, meaning unknown)
-    const void* material;        // +0x18 idMaterial*
-    const void* surfaceInfo;     // the 0x50-byte surface info this draw uses
+// D2RWStaticDraw::flags
+enum : std::uint32_t {
+    kStaticDrawEngineFlag = 0x01,  // the engine's draw entry +0x10 bit 0 (meaning unknown)
+    kStaticDrawWind = 0x02,        // material +0x48 bit 6: wind-animated (vegetation)
+    kStaticDrawAllStreams = 0x04,  // material +0x4B bit 4 or wind: every stream is bound
+    kStaticDrawSkipped = 0x08,     // material +0x48 bit 0 clear: the game does not draw it
 };
-static_assert(sizeof(D2RWStaticDraw) == 32, "D2RWStaticDraw layout");
+
+struct D2RWStaticStream {
+    void* buffer;  // ID3D11Buffer*
+    std::uint32_t byteOffset;
+    std::uint32_t stride;
+};
+static_assert(sizeof(D2RWStaticStream) == 16, "D2RWStaticStream layout");
+
+// One engine draw: instances [firstInstance, endInstance) of instanceBuffer,
+// each drawn with this index range and these vertex streams (IASetVertexBuffers
+// slots 0..streamCount-1 = streams[firstStream ...]).
+struct D2RWStaticDraw {
+    std::uint32_t firstInstance;
+    std::uint32_t endInstance;    // exclusive
+    std::uint32_t surfaceIndex;   // into surfaceInfos
+    std::uint32_t flags;          // kStaticDraw*
+    const void* material;         // idMaterial*
+    const void* surfaceInfo;      // the engine's 0x50-byte surface info
+    std::uint32_t indexFormat;    // DXGI_FORMAT: 57 R16_UINT or 42 R32_UINT
+    std::uint32_t indexByteOffset;
+    std::uint32_t indexCount;     // StartIndex and BaseVertex are 0
+    std::uint32_t topology;       // D3D11_PRIMITIVE_TOPOLOGY, 0 if unknown
+    std::uint32_t firstStream;    // into D2RWStaticWorld::streams
+    std::uint32_t streamCount;
+};
+static_assert(sizeof(D2RWStaticDraw) == 56, "D2RWStaticDraw layout");
 
 struct D2RWStaticWorld {
-    std::uint32_t version;  // 1
+    std::uint32_t version;  // 2
     std::uint32_t worldGeneration;  // same counter as the snapshot's
     void* world;
     void* worldModel;
     void* instanceBuffer;       // ID3D11Buffer*, 48-byte records (3x4 float world matrix)
     std::uint32_t instanceCount;
     std::uint32_t instanceStride;  // 0x30
-    void* instanceIndexBuffer;  // ID3D11Buffer* bound as instanceBufferIndex
+    void* instanceIndexBuffer;  // the game's per-frame visible list; RT can ignore it
     void* splineBuffer;         // ID3D11Buffer*, 24-byte splineInfos
-    void* windBuffer;           // ID3D11Buffer* bound as windBuffer (vegetation)
+    void* windBuffer;           // ID3D11Buffer* (vegetation)
     std::uint32_t drawCount;
     std::uint32_t surfaceCount;
     const D2RWStaticDraw* draws;
     const void* surfaceInfos;   // the engine's array, 0x50 bytes each
     volatile std::uint32_t sequence;  // odd while being written
-    std::uint32_t reserved;
+    std::uint32_t streamCount;  // entries in streams (per-draw slices)
+    void* indexBuffer;          // ID3D11Buffer*, shared by every draw
+    const D2RWStaticStream* streams;
 };
 
-constexpr std::uint32_t kStaticWorldVersion = 1;
+constexpr std::uint32_t kStaticWorldVersion = 2;
 constexpr std::size_t kWorldStaticModelOffset = 0x20518;
 
 std::atomic<bool> g_staticWorldRequested{false};
 D2RWStaticWorld g_staticWorld{};
 std::vector<D2RWStaticDraw> g_staticDraws;
+std::vector<D2RWStaticStream> g_staticStreams;
 void* g_staticWorldModelSeen = nullptr;
 std::uint32_t g_staticWorldGenerationSeen = 0;
 
@@ -9674,6 +9701,7 @@ void BuildStaticWorldExport(void* world) {
     g_staticWorldModelSeen = const_cast<unsigned char*>(worldModel);
     g_staticWorldGenerationSeen = generation;
     g_staticDraws.clear();
+    g_staticStreams.clear();
     D2RWStaticWorld next{};
     next.version = kStaticWorldVersion;
     next.worldGeneration = generation;
@@ -9699,6 +9727,13 @@ void BuildStaticWorldExport(void* world) {
         const std::uint32_t drawCount = ReadAt<std::uint32_t>(worldModel, 0x230) & 0xFFFFFF;
         next.surfaceInfos = surfaces;
         next.surfaceCount = surfaces != nullptr ? surfaceCount : 0;
+        next.indexBuffer = ReadAt<void*>(worldModel, 0x88);
+        const auto* worldStreams = ReadAt<const unsigned char*>(worldModel, 0x8);
+        const std::uint32_t worldStreamCount =
+            worldStreams != nullptr ? ReadAt<std::uint32_t>(worldModel, 0x10) & 0xFFFFFF : 0;
+        // Topology table: u32 per surface topology index, D3D11 values 1..5.
+        const auto* topologies =
+            reinterpret_cast<const std::uint32_t*>(g_executableBase + 0x1B11318);
         if (draws != nullptr) {
             g_staticDraws.reserve(drawCount);
             for (std::uint32_t index = 0; index < drawCount; ++index) {
@@ -9707,14 +9742,55 @@ void BuildStaticWorldExport(void* world) {
                 draw.firstInstance = ReadAt<std::uint32_t>(entry, 0x0);
                 draw.endInstance = ReadAt<std::uint32_t>(entry, 0x4);
                 draw.surfaceIndex = ReadAt<std::uint32_t>(entry, 0x8);
-                draw.field10 = ReadAt<std::uint32_t>(entry, 0x10);
-                draw.material = ReadAt<const void*>(entry, 0x18);
-                draw.surfaceInfo = draw.surfaceIndex < next.surfaceCount
+                if ((ReadAt<std::uint32_t>(entry, 0x10) & 1) != 0) {
+                    draw.flags |= kStaticDrawEngineFlag;
+                }
+                const auto* material = ReadAt<const unsigned char*>(entry, 0x18);
+                draw.material = material;
+                if (material == nullptr || (material[0x48] & 0x01) == 0) {
+                    draw.flags |= kStaticDrawSkipped;
+                }
+                if (material != nullptr && (material[0x48] & 0x40) != 0) {
+                    draw.flags |= kStaticDrawWind | kStaticDrawAllStreams;
+                }
+                if (material != nullptr && (material[0x4B] & 0x10) != 0) {
+                    draw.flags |= kStaticDrawAllStreams;
+                }
+                const unsigned char* surface = draw.surfaceIndex < next.surfaceCount
                     ? surfaces + static_cast<std::size_t>(draw.surfaceIndex) * 0x50
                     : nullptr;
+                draw.surfaceInfo = surface;
+                if (surface != nullptr) {
+                    draw.indexFormat = (surface[0x48] & 0x01) != 0 ? 57u : 42u;
+                    draw.indexByteOffset = ReadAt<std::uint32_t>(surface, 0x38);
+                    draw.indexCount = ReadAt<std::uint32_t>(surface, 0x40);
+                    const std::uint32_t topologyIndex = ReadAt<std::uint32_t>(surface, 0x44);
+                    draw.topology = topologyIndex < 5 ? topologies[topologyIndex] : 0;
+                    // Per-stream byte offsets (idList at +0x0) and strides (+0x18).
+                    const auto* offsets = ReadAt<const std::uint32_t*>(surface, 0x0);
+                    const std::uint32_t offsetCount = ReadAt<std::uint32_t>(surface, 0x8) & 0xFFFFFF;
+                    const auto* strides = ReadAt<const std::uint32_t*>(surface, 0x18);
+                    const std::uint32_t strideCount = ReadAt<std::uint32_t>(surface, 0x20) & 0xFFFFFF;
+                    std::uint32_t streams = (draw.flags & kStaticDrawAllStreams) != 0
+                        ? worldStreamCount
+                        : std::min<std::uint32_t>(1, worldStreamCount);
+                    if (offsets == nullptr || strides == nullptr) {
+                        streams = 0;
+                    }
+                    streams = std::min({streams, offsetCount, strideCount});
+                    draw.firstStream = static_cast<std::uint32_t>(g_staticStreams.size());
+                    draw.streamCount = streams;
+                    for (std::uint32_t stream = 0; stream < streams; ++stream) {
+                        g_staticStreams.push_back(
+                            {ReadAt<void*>(worldStreams, static_cast<std::size_t>(stream) * 0x38),
+                             offsets[stream], strides[stream]});
+                    }
+                }
                 g_staticDraws.push_back(draw);
             }
         }
+        next.streamCount = static_cast<std::uint32_t>(g_staticStreams.size());
+        next.streams = g_staticStreams.data();
         next.drawCount = static_cast<std::uint32_t>(g_staticDraws.size());
         next.draws = g_staticDraws.data();
         static std::atomic<int> logged{0};
@@ -9730,14 +9806,31 @@ void BuildStaticWorldExport(void* world) {
                 const auto vtableOf = [](const void* object) {
                     return object != nullptr ? *static_cast<void* const*>(object) : nullptr;
                 };
-                Log("StaticWorldExport vtables: instance %p index %p spline %p wind %p.",
+                Log("StaticWorldExport vtables: instance %p index %p spline %p wind %p; "
+                    "geometry index buffer %p stream0 %p.",
                     vtableOf(next.instanceBuffer), vtableOf(next.instanceIndexBuffer),
-                    vtableOf(next.splineBuffer), vtableOf(next.windBuffer));
+                    vtableOf(next.splineBuffer), vtableOf(next.windBuffer),
+                    vtableOf(next.indexBuffer),
+                    vtableOf(next.streamCount != 0 ? g_staticStreams[0].buffer : nullptr));
+                std::uint32_t skipped = 0;
+                std::uint32_t wind = 0;
+                for (const D2RWStaticDraw& draw : g_staticDraws) {
+                    skipped += (draw.flags & kStaticDrawSkipped) != 0;
+                    wind += (draw.flags & kStaticDrawWind) != 0;
+                }
+                Log("StaticWorldExport: %u vertex streams in the world, %u stream slices, "
+                    "%u draws skipped by material, %u wind draws.", worldStreamCount,
+                    next.streamCount, skipped, wind);
                 for (std::size_t index = 0; index < g_staticDraws.size() && index < 4; ++index) {
                     const D2RWStaticDraw& draw = g_staticDraws[index];
-                    Log("StaticWorldExport draw %zu: %08X %08X surface %u flag %08X material %p.",
-                        index, draw.firstInstance, draw.endInstance, draw.surfaceIndex, draw.field10,
-                        draw.material);
+                    Log("StaticWorldExport draw %zu: instances [%u, %u) surface %u flags %X "
+                        "material %p; index fmt %u offset %u count %u topology %u; streams %u "
+                        "(first stride %u offset %u).",
+                        index, draw.firstInstance, draw.endInstance, draw.surfaceIndex,
+                        draw.flags, draw.material, draw.indexFormat, draw.indexByteOffset,
+                        draw.indexCount, draw.topology, draw.streamCount,
+                        draw.streamCount != 0 ? g_staticStreams[draw.firstStream].stride : 0,
+                        draw.streamCount != 0 ? g_staticStreams[draw.firstStream].byteOffset : 0);
                 }
             }
         }
