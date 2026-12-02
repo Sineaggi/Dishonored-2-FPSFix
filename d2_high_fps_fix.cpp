@@ -10522,14 +10522,13 @@ std::uint64_t ClothPointerHashUnguarded(const unsigned char* model) {
         return 0;
     }
     const auto* cloth = ReadAt<const void* const*>(model, 0x1F50 + 16 * static_cast<std::size_t>(lod));
-    std::uint32_t count = ReadAt<std::uint32_t>(model, 0x1F58 + 16 * static_cast<std::size_t>(lod)) &
-                          0xFFFFFF;
+    const std::uint32_t count =
+        ReadAt<std::uint32_t>(model, 0x1F58 + 16 * static_cast<std::size_t>(lod)) & 0xFFFFFF;
     std::uint64_t hash = 1469598103934665603ull ^ static_cast<std::uint64_t>(lod);
     hash = (hash ^ reinterpret_cast<std::uintptr_t>(cloth)) * 1099511628211ull;
     if (cloth == nullptr) {
         return hash;
     }
-    count = std::min<std::uint32_t>(count, 64);
     for (std::uint32_t index = 0; index < count; ++index) {
         hash = (hash ^ reinterpret_cast<std::uintptr_t>(cloth[index])) * 1099511628211ull;
     }
