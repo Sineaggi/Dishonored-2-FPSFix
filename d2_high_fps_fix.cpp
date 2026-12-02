@@ -9774,8 +9774,8 @@ bool InstallViewParmSetupHook() {
 // is the dynamic-model gather pass (ARK_RENDERPASS_GATHER_DYN_MODELS, job fn
 // 0x31AD30, 6 jobs, rcx = the job element, returns bool). At 0x31B7D0 it
 // rotates the previous matrices and writes both for the job's view
-// [job+0x70], then appends the model to its slot's list in the work object's
-// [work+0x28] per-slot array (0x31B93B). The work object is the job+0xE0
+// [job+0x70], then appends the model to its slot's list in the per-slot
+// array behind the work object's [work+0x28] list header (0x31B93B). The work object is the job+0xE0
 // entry whose [entry]+8 == 0xA4719E7A (work = [entry]+0x10, else the first
 // entry); slot = job+0xF8; slot lists are idLists (data +0, count +8, low 24
 // bits) of model pointers, stride 0x10, cleared by the job at its start.
@@ -9825,7 +9825,11 @@ void StampGatheredModelsUnguarded(const unsigned char* job) {
     if (work == nullptr) {
         return;
     }
-    const auto* slotLists = ReadAt<const unsigned char*>(work, 0x28);
+    // [work+0x28] is an idList header whose data is the per-slot array
+    // (0x31AE3B: mov rax,[r9+28h] / mov r11,[rax] / add r11,slot<<4).
+    const auto* slotHeader = ReadAt<const unsigned char*>(work, 0x28);
+    const auto* slotLists =
+        slotHeader != nullptr ? ReadAt<const unsigned char*>(slotHeader, 0) : nullptr;
     if (slotLists == nullptr) {
         return;
     }
