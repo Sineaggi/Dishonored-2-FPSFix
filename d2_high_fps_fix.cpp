@@ -9770,24 +9770,21 @@ bool InstallViewParmSetupHook() {
 }
 
 // ---------------------------------------------------------------------------
-// Which view last wrote a model's +0x120 (MV) / +0x1A0 (MVP). The only writer
-// is the dynamic-model gather pass (ARK_RENDERPASS_GATHER_DYN_MODELS, job fn
-// 0x31AD30, 6 jobs, rcx = the job element, returns bool). At 0x31B7D0 it
-// rotates the previous matrices and writes both for the job's view
-// [job+0x70], then appends the model to its slot's list in the per-slot
-// array behind the work object's [work+0x28] list header (0x31B93B). The work object is the job+0xE0
-// entry whose [entry]+8 == 0xA4719E7A (work = [entry]+0x10, else the first
-// entry); slot = job+0xF8; slot lists are idLists (data +0, count +8, low 24
-// bits) of model pointers, stride 0x10, cleared by the job at its start.
-// After the original returns, the slot's list is exactly the models this job
-// wrote, so each one is stamped with {view, flush serial}. (re-corpus
-// notes/dyn-model-gather.md)
+// Which view last wrote a model's +0x120 (MV) / +0x1A0 (MVP). 0x340410
+// (rcx MV out, rdx MVP out, r8 model, r9 view, three float stack args, void)
+// builds them; its only call that stores into the model is the dynamic-model
+// gather's at 0x31B7CB (returns to 0x31B7D0, followed by straight-line code
+// that rotates the previous matrices and stores both). The other caller,
+// 0x319BB0 (returns to 0x319C33), keeps them local. So a call returning to
+// 0x31B7D0 is exactly one write of that model's matrices for that view.
+// (re-corpus notes/dyn-model-gather.md)
 // ---------------------------------------------------------------------------
-constexpr std::uintptr_t kSteamGatherDynModelsRva = 0x31AD30;
-constexpr unsigned char kSteamGatherDynModelsBytes[15] = {
-    0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57};
-using GatherDynModelsFn = bool(__fastcall*)(void*);
-GatherDynModelsFn g_originalGatherDynModels = nullptr;
+constexpr std::uintptr_t kSteamModelMatricesRva = 0x340410;
+constexpr std::uintptr_t kSteamGatherMatricesReturnRva = 0x31B7D0;
+constexpr unsigned char kSteamModelMatricesBytes[14] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x55, 0x57, 0x41, 0x56};
+using ModelMatricesFn = void(__fastcall*)(void*, void*, void*, void*, float, float, float);
+ModelMatricesFn g_originalModelMatrices = nullptr;
 
 struct DrawnStamp {
     std::atomic<const void*> model{nullptr};
@@ -9796,58 +9793,20 @@ struct DrawnStamp {
     std::atomic<std::uint32_t> writes{0};  // views that wrote it in that serial
 };
 std::unique_ptr<DrawnStamp[]> g_drawnStamps;  // per handle, kRenderWorldExportMaxHandles
-std::atomic<std::uint64_t> g_gatherJobs{0};
-std::atomic<std::uint64_t> g_gatherStamped{0};
-std::atomic<std::uint64_t> g_gatherStampedMain{0};
-std::atomic<std::uint64_t> g_gatherRewritten{0};  // second view in the same serial
-std::atomic<std::uint64_t> g_gatherFaults{0};
+std::atomic<std::uint64_t> g_drawnStamped{0};
+std::atomic<std::uint64_t> g_drawnStampedMain{0};
+std::atomic<std::uint64_t> g_drawnRewritten{0};  // second view in the same serial
 
-const unsigned char* GatherWorkObject(const unsigned char* job) {
-    const auto* passes = ReadAt<const unsigned char*>(job, 0xE0);
-    const std::uint32_t count = ReadAt<std::uint32_t>(job, 0xE0 + 8) & 0xFFFFFF;
-    if (passes == nullptr || count == 0) {
-        return nullptr;
-    }
-    for (std::uint32_t index = 0; index < count; ++index) {
-        const auto* entry = ReadAt<const unsigned char*>(passes, index * 16u);
-        if (entry != nullptr && ReadAt<std::uint32_t>(entry, 8) == 0xA4719E7Au) {
-            return ReadAt<const unsigned char*>(entry, 0x10);
-        }
-    }
-    const auto* first = ReadAt<const unsigned char*>(passes, 0);
-    return first != nullptr ? ReadAt<const unsigned char*>(first, 0x10) : nullptr;
-}
-
-void StampGatheredModelsUnguarded(const unsigned char* job) {
-    const void* view = ReadAt<const void*>(job, 0x70);
-    const std::uint32_t slot = ReadAt<std::uint32_t>(job, 0xF8);
-    const unsigned char* work = GatherWorkObject(job);
-    if (work == nullptr) {
-        return;
-    }
-    // [work+0x28] is an idList header whose data is the per-slot array
-    // (0x31AE3B: mov rax,[r9+28h] / mov r11,[rax] / add r11,slot<<4).
-    const auto* slotHeader = ReadAt<const unsigned char*>(work, 0x28);
-    const auto* slotLists =
-        slotHeader != nullptr ? ReadAt<const unsigned char*>(slotHeader, 0) : nullptr;
-    if (slotLists == nullptr) {
-        return;
-    }
-    const unsigned char* list = slotLists + static_cast<std::size_t>(slot) * 0x10;
-    const auto* models = ReadAt<const unsigned char* const*>(list, 0);
-    const std::uint32_t count = ReadAt<std::uint32_t>(list, 8) & 0xFFFFFF;
-    const std::uint32_t serial = g_drawSerial.load(std::memory_order_acquire);
-    const void* mainView = g_mainViewDef.load(std::memory_order_acquire);
-    std::uint64_t stampedMain = 0;
-    std::uint64_t rewritten = 0;
-    for (std::uint32_t index = 0; models != nullptr && index < count; ++index) {
-        const unsigned char* model = models[index];
-        if (model == nullptr) {
-            continue;
-        }
+extern "C" void __fastcall HookModelMatrices(void* mv, void* mvp, void* model, void* view,
+                                             float a5, float a6, float a7) {
+    if (reinterpret_cast<std::uintptr_t>(_ReturnAddress()) ==
+            g_executableBase + kSteamGatherMatricesReturnRva &&
+        model != nullptr) {
         std::uint16_t handle = 0;
-        memcpy(&handle, model + kRenderModelHandleOffset, sizeof(handle));
+        memcpy(&handle, static_cast<const unsigned char*>(model) + kRenderModelHandleOffset,
+               sizeof(handle));
         DrawnStamp& stamp = g_drawnStamps[handle];
+        const std::uint32_t serial = g_drawSerial.load(std::memory_order_acquire);
         const bool sameSerial = stamp.model.load(std::memory_order_relaxed) == model &&
                                 stamp.serial.load(std::memory_order_relaxed) == serial;
         stamp.writes.store(sameSerial ? stamp.writes.load(std::memory_order_relaxed) + 1 : 1,
@@ -9855,32 +9814,24 @@ void StampGatheredModelsUnguarded(const unsigned char* job) {
         stamp.view.store(view, std::memory_order_relaxed);
         stamp.model.store(model, std::memory_order_relaxed);
         stamp.serial.store(serial, std::memory_order_release);
-        rewritten += sameSerial ? 1 : 0;
-        stampedMain += view == mainView ? 1 : 0;
+        g_drawnStamped.fetch_add(1, std::memory_order_relaxed);
+        if (view == g_mainViewDef.load(std::memory_order_relaxed)) {
+            g_drawnStampedMain.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (sameSerial) {
+            g_drawnRewritten.fetch_add(1, std::memory_order_relaxed);
+        }
     }
-    g_gatherStamped.fetch_add(count, std::memory_order_relaxed);
-    g_gatherStampedMain.fetch_add(stampedMain, std::memory_order_relaxed);
-    g_gatherRewritten.fetch_add(rewritten, std::memory_order_relaxed);
+    g_originalModelMatrices(mv, mvp, model, view, a5, a6, a7);
 }
 
-extern "C" bool __fastcall HookGatherDynModels(void* job) {
-    const bool result = g_originalGatherDynModels(job);
-    g_gatherJobs.fetch_add(1, std::memory_order_relaxed);
-    __try {
-        StampGatheredModelsUnguarded(static_cast<const unsigned char*>(job));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        g_gatherFaults.fetch_add(1, std::memory_order_relaxed);
-    }
-    return result;
-}
-
-bool InstallGatherDynModelsHook() {
+bool InstallModelMatricesHook() {
     if (g_layout != &kSteamLayout) {
         return false;
     }
-    auto* entry = reinterpret_cast<unsigned char*>(g_executableBase + kSteamGatherDynModelsRva);
-    if (memcmp(entry, kSteamGatherDynModelsBytes, sizeof(kSteamGatherDynModelsBytes)) != 0) {
-        Log("Drawn-view hook not installed: 0x31AD30 does not match this build.");
+    auto* entry = reinterpret_cast<unsigned char*>(g_executableBase + kSteamModelMatricesRva);
+    if (memcmp(entry, kSteamModelMatricesBytes, sizeof(kSteamModelMatricesBytes)) != 0) {
+        Log("Drawn-view hook not installed: 0x340410 does not match this build.");
         return false;
     }
     g_drawnStamps.reset(new DrawnStamp[kRenderWorldExportMaxHandles]);
@@ -9889,26 +9840,25 @@ bool InstallGatherDynModelsHook() {
     if (trampoline == nullptr) {
         return false;
     }
-    // 15 bytes: mov rax,rsp and eight pushes, nothing RIP-relative; the
-    // original continues at lea rbp,[rax-208h] with the same rax.
-    memcpy(trampoline, entry, sizeof(kSteamGatherDynModelsBytes));
-    WriteAbsoluteIndirectJump(trampoline + sizeof(kSteamGatherDynModelsBytes),
-                              entry + sizeof(kSteamGatherDynModelsBytes));
+    // 14 bytes: two home-area stores and three pushes, relative to the
+    // trampoline's entry rsp exactly as at the original; nothing RIP-relative.
+    memcpy(trampoline, entry, sizeof(kSteamModelMatricesBytes));
+    WriteAbsoluteIndirectJump(trampoline + sizeof(kSteamModelMatricesBytes),
+                              entry + sizeof(kSteamModelMatricesBytes));
     FlushInstructionCache(GetCurrentProcess(), trampoline, 0x40);
-    unsigned char patch[sizeof(kSteamGatherDynModelsBytes)];
-    memset(patch, 0x90, sizeof(patch));
-    WriteAbsoluteIndirectJump(patch, reinterpret_cast<const void*>(&HookGatherDynModels));
+    unsigned char patch[sizeof(kSteamModelMatricesBytes)];
+    WriteAbsoluteIndirectJump(patch, reinterpret_cast<const void*>(&HookModelMatrices));
     DWORD oldProtection = 0;
     if (!VirtualProtect(entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProtection)) {
         VirtualFree(trampoline, 0, MEM_RELEASE);
         return false;
     }
-    g_originalGatherDynModels = reinterpret_cast<GatherDynModelsFn>(trampoline);
+    g_originalModelMatrices = reinterpret_cast<ModelMatricesFn>(trampoline);
     memcpy(entry, patch, sizeof(patch));
     FlushInstructionCache(GetCurrentProcess(), entry, sizeof(patch));
     DWORD ignored = 0;
     VirtualProtect(entry, sizeof(patch), oldProtection, &ignored);
-    Log("Installed the drawn-view hook at RVA 0x31AD30.");
+    Log("Installed the drawn-view hook at RVA 0x340410.");
     return true;
 }
 
@@ -11321,14 +11271,12 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_rwSkinWalkSkips),
                     static_cast<unsigned long long>(g_rwSkinSkipChecks),
                     static_cast<unsigned long long>(g_rwSkinSkipMismatches));
-                Log("RenderWorldExport drawn views (since start): gather jobs %llu, "
-                    "models stamped %llu, by the main view %llu, written again by a "
-                    "second view in the same frame %llu, faults %llu.",
-                    static_cast<unsigned long long>(g_gatherJobs.load()),
-                    static_cast<unsigned long long>(g_gatherStamped.load()),
-                    static_cast<unsigned long long>(g_gatherStampedMain.load()),
-                    static_cast<unsigned long long>(g_gatherRewritten.load()),
-                    static_cast<unsigned long long>(g_gatherFaults.load()));
+                Log("RenderWorldExport drawn views (since start): model matrices written "
+                    "%llu, by the main view %llu, written again by a second view in the "
+                    "same frame %llu.",
+                    static_cast<unsigned long long>(g_drawnStamped.load()),
+                    static_cast<unsigned long long>(g_drawnStampedMain.load()),
+                    static_cast<unsigned long long>(g_drawnRewritten.load()));
             }
             std::array<std::uint64_t, 8> classes{};
             for (std::uint32_t handle = 0; handle < g_rwSnapshot.handleCount; ++handle) {
@@ -16025,7 +15973,7 @@ DWORD WINAPI InstallThread(void*) {
         InstallShadowCasterBuildHooks();
         if (g_renderWorldExportEnabled) {
             InstallViewParmSetupHook();
-            InstallGatherDynModelsHook();
+            InstallModelMatricesHook();
         }
         if (g_overlay) {
             InstallDevGuiTextLogHook();
@@ -16110,7 +16058,7 @@ extern "C" __declspec(dllexport) bool D2RW_ReadDrawnMatrices(const void* model, 
     }
 }
 
-// Who last wrote those matrices (see HookGatherDynModels): out4[0] = 1 when
+// Who last wrote those matrices (see HookModelMatrices): out4[0] = 1 when
 // the writer was the main view (the one D2RWViewParms describes), out4[1] =
 // the flush serial it was written in (D2RWViewParms::flushSerial's low 32
 // bits; equal means this frame), out4[2] = how many views wrote it in that
