@@ -9861,8 +9861,21 @@ void NoteModelDraw(std::uint32_t handle, const unsigned char* bytes) {
 // the flush and finish before the next one).
 std::vector<D2RWSkinPalette> g_rwSkinPalettes;
 std::vector<std::uint32_t> g_rwPaletteHandlesLast;
-std::vector<d2_pose::JointMatrix> g_rwPalettePool;
-std::vector<std::size_t> g_rwPaletteOffsets;  // per handle, into the pool
+// Per handle, the palette the GPU joint buffer holds after this frame's
+// upload. The upload (0x25F930) only sends a new pose while pending (+0x1FB1)
+// > 0, or when FPS-fix forces an interpolated one, so a model with pending <= 0
+// that was not interpolating keeps last frame's rows: no work for it.
+struct RwPaletteSlot {
+    const void* model = nullptr;
+    const void* cpu = nullptr;
+    std::uint32_t jointCount = 0;
+    std::uint32_t padded = 0;
+    std::uint8_t state = 0;  // 0 empty, 1 interpolated, 2 CPU pose, 3 held (interpolated pose the engine keeps)
+    std::vector<d2_pose::JointMatrix> rows;
+};
+std::vector<RwPaletteSlot> g_rwPaletteSlots;
+std::uint64_t g_rwPaletteEvaluated = 0;
+std::uint64_t g_rwPaletteReused = 0;
 std::unique_ptr<std::atomic<std::uint64_t>[]> g_rwPaletteChecksums;  // per handle
 std::atomic<std::uint64_t> g_rwPaletteUploadMatches{0};
 std::atomic<std::uint64_t> g_rwPaletteUploadMismatches{0};
@@ -9882,27 +9895,59 @@ void BuildSkinPalette(std::uint32_t handle, void* model) {
     const std::uint32_t padded =
         ReadAt<std::uint32_t>(bytes, kSkinnedPosePaddedCountOffset) & 0x00FFFFFFU;
     const auto* cpu = ReadAt<const d2_pose::JointMatrix*>(bytes, kSkinnedPoseCpuListOffset);
+    const auto pending = static_cast<signed char>(bytes[kSkinnedPosePendingOffset]);
+    if (handle >= g_rwPaletteSlots.size()) {
+        g_rwPaletteSlots.resize(static_cast<std::size_t>(handle) + 1);
+    }
+    RwPaletteSlot& slot = g_rwPaletteSlots[handle];
     if (cpu == nullptr || jointCount == 0 || jointCount > kMaximumJointCount ||
         padded != ((jointCount + 7U) & ~7U) || padded > kMaximumJointCount) {
+        slot.state = 0;
         return;
     }
-    SkeletalPreparedUpload prepared{};
-    const bool interpolated = SkeletalExportInterpolationEnabled() &&
-                              PrepareSkeletalPose(model, g_rwPaletteScratch, prepared);
-    const d2_pose::JointMatrix* source = interpolated ? g_rwPaletteScratch.data() : cpu;
-    const std::size_t offset = g_rwPalettePool.size();
-    g_rwPalettePool.insert(g_rwPalettePool.end(), source, source + padded);
-    g_rwPaletteOffsets[handle] = offset;
+    const bool sameModel = slot.state != 0 && slot.model == model && slot.cpu == cpu &&
+                           slot.jointCount == jointCount && slot.padded == padded;
+    if (!(sameModel && pending <= 0 && slot.state != 1)) {
+        ++g_rwPaletteEvaluated;
+        SkeletalPreparedUpload prepared{};
+        const bool interpolated = SkeletalExportInterpolationEnabled() &&
+                                  PrepareSkeletalPose(model, g_rwPaletteScratch, prepared);
+        std::uint8_t state = 2;
+        const d2_pose::JointMatrix* source = cpu;
+        if (interpolated) {
+            state = 1;
+            source = g_rwPaletteScratch.data();
+        } else if (sameModel && pending <= 0) {
+            // The last upload was an interpolated pose and the engine has
+            // nothing pending: the GPU keeps it.
+            state = 3;
+            source = nullptr;
+        }
+        if (source != nullptr) {
+            slot.rows.assign(source, source + padded);
+        }
+        slot.model = model;
+        slot.cpu = cpu;
+        slot.jointCount = jointCount;
+        slot.padded = padded;
+        slot.state = state;
+        if (g_rwPaletteChecksums) {
+            g_rwPaletteChecksums[handle].store(
+                interpolated ? HashJointPalette(source, jointCount) : 0,
+                std::memory_order_relaxed);
+        }
+    } else {
+        ++g_rwPaletteReused;
+        if (g_rwPaletteChecksums) {
+            g_rwPaletteChecksums[handle].store(0, std::memory_order_relaxed);
+        }
+    }
     D2RWSkinPalette& out = g_rwSkinPalettes[handle];
+    out.rows = slot.rows[0].values;
     out.jointCount = jointCount;
     out.paddedJointCount = padded;
     out.frameIndex = g_rwSnapshot.frameIndex;
-    out.source = interpolated ? 1 : 2;
-    if (g_rwPaletteChecksums) {
-        g_rwPaletteChecksums[handle].store(
-            interpolated ? HashJointPalette(source, jointCount) : 0,
-            std::memory_order_relaxed);
-    }
+    out.source = slot.state == 2 ? 2 : 1;
 }
 
 // Upload hook: does the palette it just sent equal the one exported at the
@@ -9963,8 +10008,7 @@ void ClearRenderWorldExport() {
     g_rwModelTimes.clear();
     g_rwModelDraw.clear();
     g_rwSkinPalettes.clear();
-    g_rwPalettePool.clear();
-    g_rwPaletteOffsets.clear();
+    g_rwPaletteSlots.clear();
 }
 
 // Flush thread: freed models' slots are marked so the next snapshot reports
@@ -10716,11 +10760,13 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         if (handle < kRenderWorldExportMaxHandles) {
             g_rwPaletteChecksums[handle].store(0, std::memory_order_relaxed);
         }
+        if (handle < g_rwSkinPalettes.size()) {
+            g_rwSkinPalettes[handle] = {};
+        }
     }
     g_rwPaletteHandlesLast.clear();
-    g_rwSkinPalettes.assign(g_rwModels.size(), D2RWSkinPalette{});
-    g_rwPaletteOffsets.assign(g_rwModels.size(), 0);
-    g_rwPalettePool.clear();
+    g_rwSkinPalettes.resize(g_rwModels.size());
+    D2_ZONE_BEGIN(zPalettes, "export: skinned palettes");
     for (std::uint32_t handle : g_rwSkinnedHandles) {
         D2RWModel& entry = g_rwModels[handle];
         if (SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
@@ -10728,12 +10774,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             g_rwPaletteHandlesLast.push_back(handle);
         }
     }
-    for (std::uint32_t handle : g_rwPaletteHandlesLast) {
-        D2RWSkinPalette& out = g_rwSkinPalettes[handle];
-        if (out.paddedJointCount != 0) {
-            out.rows = g_rwPalettePool[g_rwPaletteOffsets[handle]].values;
-        }
-    }
+    D2_ZONE_END(zPalettes);
     const std::uint64_t phaseSkinned = ReadPerformanceCounter();
     D2_ZONE_END(zSkinned);
     D2_ZONE_BEGIN(zRigid, "export: rigid");
@@ -10839,9 +10880,10 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<double>(g_rwStats.rigidVisited) /
                         static_cast<double>(g_rwStats.builds),
                     t[4] * toMs, t[5] * toMs);
-                Log("RenderWorldExport palettes: %zu joints exported, uploads equal to the "
-                    "export %llu, different %llu (since start).",
-                    g_rwPalettePool.size(),
+                Log("RenderWorldExport palettes: last second %llu evaluated, %llu reused; "
+                    "uploads equal to the export %llu, different %llu (since start).",
+                    static_cast<unsigned long long>(g_rwPaletteEvaluated),
+                    static_cast<unsigned long long>(g_rwPaletteReused),
                     static_cast<unsigned long long>(
                         g_rwPaletteUploadMatches.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(
@@ -11069,6 +11111,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                 }
             }
             g_rwStats = {};
+            g_rwPaletteEvaluated = 0;
+            g_rwPaletteReused = 0;
             g_rwStats.lastLog = buildEnd;
         }
     }
