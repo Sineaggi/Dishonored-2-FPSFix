@@ -7537,6 +7537,46 @@ std::uintptr_t ExecutableImageSize() {
     return headers->Signature == IMAGE_NT_SIGNATURE ? headers->OptionalHeader.SizeOfImage : 0;
 }
 
+// Hook trampolines replay a function's first bytes and then jump back, so
+// they unwind exactly like that function's prologue. Any stack walk that
+// lands in one (an exception from a callee, a profiler's sample) needs unwind
+// data for it, so trampolines are allocated above the executable (dynamic
+// function table RVAs are unsigned 32-bit from the image base) and get a
+// RUNTIME_FUNCTION that reuses the function's own UNWIND_INFO: offsets in the
+// trampoline equal offsets in the original prologue.
+constexpr std::size_t kTrampolineUnwindOffset = 0x800;  // table slot in the trampoline page
+
+unsigned char* AllocateHookTrampoline() {
+    const std::uintptr_t imageSize = ExecutableImageSize();
+    if (imageSize == 0) {
+        return nullptr;
+    }
+    return static_cast<unsigned char*>(AllocateExecutableInRange(
+        g_executableBase + imageSize, g_executableBase + 0x7FFF0000ULL));
+}
+
+void RegisterTrampolineUnwind(unsigned char* trampoline, const unsigned char* entry,
+                              const char* description) {
+    DWORD64 imageBase = 0;
+    const PRUNTIME_FUNCTION function =
+        RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(entry), &imageBase, nullptr);
+    const std::uintptr_t entryRva = reinterpret_cast<std::uintptr_t>(entry) - g_executableBase;
+    const std::uintptr_t trampolineRva = reinterpret_cast<std::uintptr_t>(trampoline) - g_executableBase;
+    if (function == nullptr || imageBase != g_executableBase || function->BeginAddress != entryRva ||
+        reinterpret_cast<std::uintptr_t>(trampoline) < g_executableBase ||
+        trampolineRva + 0x1000 > 0xFFFFFFFFULL) {
+        Log("The %s trampoline has no unwind data (no matching function entry).", description);
+        return;
+    }
+    auto* table = reinterpret_cast<RUNTIME_FUNCTION*>(trampoline + kTrampolineUnwindOffset);
+    table->BeginAddress = static_cast<DWORD>(trampolineRva);
+    table->EndAddress = static_cast<DWORD>(trampolineRva + kTrampolineUnwindOffset);
+    table->UnwindData = function->UnwindData;
+    if (!RtlAddFunctionTable(table, 1, g_executableBase)) {
+        Log("The %s trampoline has no unwind data (RtlAddFunctionTable failed).", description);
+    }
+}
+
 void WriteAbsoluteIndirectJump(unsigned char* destination, const void* target) {
     destination[0] = 0xFF;
     destination[1] = 0x25;
@@ -9774,8 +9814,7 @@ bool InstallViewParmSetupHook() {
         Log("View parameter hook not installed: 0x3586A0 does not match this build.");
         return false;
     }
-    auto* trampoline = static_cast<unsigned char*>(
-        VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    auto* trampoline = AllocateHookTrampoline();
     if (trampoline == nullptr) {
         return false;
     }
@@ -9793,6 +9832,7 @@ bool InstallViewParmSetupHook() {
         return false;
     }
     g_originalViewParmSetup = reinterpret_cast<ViewParmSetupFn>(trampoline);
+    RegisterTrampolineUnwind(trampoline, entry, "view parameter");
     memcpy(entry, patch, sizeof(patch));
     FlushInstructionCache(GetCurrentProcess(), entry, sizeof(patch));
     DWORD ignored = 0;
@@ -9947,8 +9987,7 @@ bool InstallModelMatricesHook() {
     }
     g_drawnStamps.reset(new DrawnStamp[kRenderWorldExportMaxHandles]);
     g_drawMatrices.reset(new DrawMatrices[kRenderWorldExportMaxHandles]);
-    auto* trampoline = static_cast<unsigned char*>(
-        VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    auto* trampoline = AllocateHookTrampoline();
     if (trampoline == nullptr) {
         return false;
     }
@@ -9966,6 +10005,7 @@ bool InstallModelMatricesHook() {
         return false;
     }
     g_originalModelMatrices = reinterpret_cast<ModelMatricesFn>(trampoline);
+    RegisterTrampolineUnwind(trampoline, entry, "drawn-view");
     memcpy(entry, patch, sizeof(patch));
     FlushInstructionCache(GetCurrentProcess(), entry, sizeof(patch));
     DWORD ignored = 0;
@@ -10076,8 +10116,7 @@ bool InstallModelSurfaceDrawHook() {
         Log("Draw-owner hook not installed: 0x319900 does not match this build.");
         return false;
     }
-    auto* trampoline = static_cast<unsigned char*>(
-        VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    auto* trampoline = AllocateHookTrampoline();
     if (trampoline == nullptr) {
         return false;
     }
@@ -10095,6 +10134,7 @@ bool InstallModelSurfaceDrawHook() {
         return false;
     }
     g_originalModelSurfaceDraw = reinterpret_cast<ModelSurfaceDrawFn>(trampoline);
+    RegisterTrampolineUnwind(trampoline, entry, "draw-owner");
     memcpy(entry, patch, sizeof(patch));
     FlushInstructionCache(GetCurrentProcess(), entry, sizeof(patch));
     DWORD ignored = 0;
@@ -10118,81 +10158,6 @@ constexpr unsigned char kSteamStaticDrawSiteBytes[9] = {
 std::atomic<std::uint64_t> g_staticOwnerSets{0};
 std::atomic<std::uint64_t> g_staticOwnerNoInstanceSlot{0};
 std::atomic<std::uint64_t> g_staticOwnerNoIds{0};
-std::atomic<std::uint64_t> g_staticOwnerOtherIdList{0};  // item's own +0x10 differs from item 0's
-thread_local const unsigned char* t_staticDrawList = nullptr;  // 0x2A1BE0's r8 (list header)
-
-extern "C" void __fastcall StashStaticDrawList(const unsigned char* list) {
-    t_staticDrawList = list;
-}
-
-// 0x2A1BE0 entry: stash r8 (the list header) per thread, then run the
-// original. A register-preserving stub: rcx/rdx/r8/r9 and xmm0-3 are saved
-// around the call, rsp is restored, and the 16 replayed bytes (three home
-// stores and push rbp) run with the entry rsp.
-constexpr std::uintptr_t kSteamStaticDrawListRva = 0x2A1BE0;
-constexpr unsigned char kSteamStaticDrawListBytes[16] = {
-    0x44, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x89, 0x54, 0x24, 0x10,
-    0x48, 0x89, 0x4C, 0x24, 0x08, 0x55};
-
-bool InstallStaticDrawListHook() {
-    auto* entry = reinterpret_cast<unsigned char*>(g_executableBase + kSteamStaticDrawListRva);
-    if (memcmp(entry, kSteamStaticDrawListBytes, sizeof(kSteamStaticDrawListBytes)) != 0) {
-        Log("Static draw-list hook not installed: 0x2A1BE0 does not match this build.");
-        return false;
-    }
-    auto* stub = static_cast<unsigned char*>(
-        VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
-    if (stub == nullptr) {
-        return false;
-    }
-    // Entry rsp is 8 mod 16; 4 pushes + 0x68 makes it 0 mod 16 for the call.
-    const unsigned char head[] = {
-        0x51, 0x52, 0x41, 0x50, 0x41, 0x51,        // push rcx, rdx, r8, r9
-        0x48, 0x83, 0xEC, 0x68,                    // sub rsp,68h
-        0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20,        // movdqu [rsp+20h],xmm0
-        0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x30,        // movdqu [rsp+30h],xmm1
-        0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x40,        // movdqu [rsp+40h],xmm2
-        0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x50,        // movdqu [rsp+50h],xmm3
-        0x4C, 0x89, 0xC1,                          // mov rcx,r8
-        0xFF, 0x15, 0, 0, 0, 0,                    // call [rip+stash]   (offset 37)
-        0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20,        // movdqu xmm0,[rsp+20h]
-        0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x30,        // movdqu xmm1,[rsp+30h]
-        0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x40,        // movdqu xmm2,[rsp+40h]
-        0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x50,        // movdqu xmm3,[rsp+50h]
-        0x48, 0x83, 0xC4, 0x68,                    // add rsp,68h
-        0x41, 0x59, 0x41, 0x58, 0x5A, 0x59,        // pop r9, r8, rdx, rcx
-    };
-    static_assert(sizeof(head) == 77, "stash stub layout");
-    std::size_t at = 0;
-    memcpy(stub + at, head, sizeof(head));
-    at += sizeof(head);
-    memcpy(stub + at, kSteamStaticDrawListBytes, sizeof(kSteamStaticDrawListBytes));
-    at += sizeof(kSteamStaticDrawListBytes);
-    WriteAbsoluteIndirectJump(stub + at, entry + sizeof(kSteamStaticDrawListBytes));
-    at += kAbsoluteJumpLength;
-    const std::size_t slot = (at + 7) & ~static_cast<std::size_t>(7);
-    const std::uintptr_t stash = reinterpret_cast<std::uintptr_t>(&StashStaticDrawList);
-    memcpy(stub + slot, &stash, sizeof(stash));
-    const std::int32_t disp = static_cast<std::int32_t>(slot - (37 + 6));
-    memcpy(stub + 37 + 2, &disp, sizeof(disp));
-    FlushInstructionCache(GetCurrentProcess(), stub, 0x100);
-
-    unsigned char patch[sizeof(kSteamStaticDrawListBytes)];
-    memset(patch, 0x90, sizeof(patch));
-    WriteAbsoluteIndirectJump(patch, stub);
-    DWORD oldProtection = 0;
-    if (!VirtualProtect(entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProtection)) {
-        VirtualFree(stub, 0, MEM_RELEASE);
-        return false;
-    }
-    memcpy(entry, patch, sizeof(patch));
-    FlushInstructionCache(GetCurrentProcess(), entry, sizeof(patch));
-    DWORD ignored = 0;
-    VirtualProtect(entry, sizeof(patch), oldProtection, &ignored);
-    Log("Installed the static draw-list hook at RVA 0x2A1BE0.");
-    return true;
-}
-
 // The static world feeds instances by SV_InstanceID + instanceBufferOffset
 // (param handle exe+0x229A798), set per item at 0x2A1ECE to u16 [item+4] +
 // [rbp+40h], where [rbp+40h] is this list's base in instanceBufferIndex (the
@@ -10221,22 +10186,21 @@ void SetStaticDrawOwnerUnguarded(const unsigned char* frame, void* const* buffer
     if (item != nullptr) {
         owner.firstInstance =
             ReadAt<std::uint16_t>(item, 4) + ReadAt<std::uint32_t>(frame, 0x40);
-        // 0x2A1BE0 memcpy'd item 0's idList (u32) to instanceBufferIndex at
-        // base [rbp+40h] (always 0), so the draw's ids are that list from
-        // firstInstance. The list header is stashed at 0x2A1BE0's entry.
-        const unsigned char* list = t_staticDrawList;
-        const auto* items = list != nullptr ? ReadAt<const unsigned char* const*>(list, 0) : nullptr;
-        const unsigned char* item0 = items != nullptr ? items[0] : nullptr;
-        const unsigned char* idList = item0 != nullptr ? ReadAt<const unsigned char*>(item0, 0x10) : nullptr;
+        // 0x2A1BE0 uploads one idList per call (its first item's, memcpy'd
+        // to instanceBufferIndex at base [rbp+40h]) and indexes it per item
+        // by u16 [item+4], so every item of a list shares that idList (the
+        // engine relies on it; v37 counted 0 of 339k batches differing). So
+        // the draw's ids are the item's own idList from firstInstance. Read
+        // here rather than from the list header so the 0x2A1BE0 entry stays
+        // unpatched (the split-render mod owns it and calls the body per
+        // sub-range).
+        const unsigned char* idList = ReadAt<const unsigned char*>(item, 0x10);
         const auto* ids = idList != nullptr ? ReadAt<const std::uint32_t*>(idList, 0) : nullptr;
         const std::uint32_t idCount = idList != nullptr ? ReadAt<std::uint32_t>(idList, 8) & 0xFFFFFF : 0;
         if (ids != nullptr && owner.firstInstance + owner.instanceCount <= idCount) {
             owner.instanceIds = ids + owner.firstInstance;
         } else {
             g_staticOwnerNoIds.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (ReadAt<const unsigned char*>(item, 0x10) != idList) {
-            g_staticOwnerOtherIdList.fetch_add(1, std::memory_order_relaxed);
         }
     } else {
         owner.firstInstance = 0xFFFFFFFFu;
@@ -11850,12 +11814,11 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_drawnRewritten.load()));
                 Log("RenderWorldExport draw owners (since start): model surface draws "
                     "tagged %llu, static-world batches tagged %llu (no item %llu, no ids "
-                    "%llu, item idList differs from item 0's %llu).",
+                    "%llu).",
                     static_cast<unsigned long long>(g_drawOwnerSets.load()),
                     static_cast<unsigned long long>(g_staticOwnerSets.load()),
                     static_cast<unsigned long long>(g_staticOwnerNoInstanceSlot.load()),
-                    static_cast<unsigned long long>(g_staticOwnerNoIds.load()),
-                    static_cast<unsigned long long>(g_staticOwnerOtherIdList.load()));
+                    static_cast<unsigned long long>(g_staticOwnerNoIds.load()));
                 Log("RenderWorldExport draw matrices (since start): 0x319BB0 builds %llu, "
                     "main view %llu (last other view %p, main %p), same model again in "
                     "a frame %llu, calls from other sites %llu.",
@@ -15000,8 +14963,7 @@ bool InstallRenderModelGpuCopyHook() {
     }
 
     const std::size_t trampolineSize = hookLength + kAbsoluteJumpLength;
-    auto* trampoline = static_cast<unsigned char*>(
-        VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    auto* trampoline = AllocateHookTrampoline();
     if (trampoline == nullptr) {
         Log("Unable to allocate the renderer GPU-copy trampoline; "
             "hands stabilization was not installed.");
@@ -15025,6 +14987,7 @@ bool InstallRenderModelGpuCopyHook() {
     }
     g_originalRenderModelGpuCopy = reinterpret_cast<RenderModelGpuCopyFn>(trampoline);
     g_renderModelGpuCopyTrampoline = trampoline;
+    RegisterTrampolineUnwind(trampoline, entry, "GPU-copy");
     memcpy(entry, patch, hookLength);
     FlushInstructionCache(GetCurrentProcess(), entry, hookLength);
     DWORD ignored = 0;
@@ -15057,9 +15020,7 @@ bool InstallSkinnedPoseUploadHook() {
     }
 
     const std::size_t trampolineSize = hookLength + kAbsoluteJumpLength;
-    auto* trampoline = static_cast<unsigned char*>(
-        VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT,
-                     PAGE_EXECUTE_READWRITE));
+    auto* trampoline = AllocateHookTrampoline();
     if (trampoline == nullptr) {
         Log("Unable to allocate the skinned-pose upload trampoline; skeletal "
             "interpolation was not installed.");
@@ -15085,6 +15046,7 @@ bool InstallSkinnedPoseUploadHook() {
     g_originalSkinnedPoseUpload =
         reinterpret_cast<SkinnedPoseUploadFn>(trampoline);
     g_skinnedPoseUploadTrampoline = trampoline;
+    RegisterTrampolineUnwind(trampoline, entry, "pose-upload");
     memcpy(entry, patch, hookLength);
     FlushInstructionCache(GetCurrentProcess(), entry, hookLength);
     DWORD ignored = 0;
@@ -15247,8 +15209,7 @@ bool InstallInlineHook(std::uintptr_t rva, const unsigned char* expected, std::s
         Log("%s hook bytes do not match; not installed.", description);
         return false;
     }
-    auto* trampoline = static_cast<unsigned char*>(
-        VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    auto* trampoline = AllocateHookTrampoline();
     if (trampoline == nullptr) {
         return false;
     }
@@ -15264,6 +15225,7 @@ bool InstallInlineHook(std::uintptr_t rva, const unsigned char* expected, std::s
         return false;
     }
     *original = trampoline;
+    RegisterTrampolineUnwind(trampoline, entry, description);
     memcpy(entry, patch, length);
     FlushInstructionCache(GetCurrentProcess(), entry, length);
     DWORD ignored = 0;
@@ -15981,8 +15943,7 @@ bool InstallPauseDevGuiCallbackHook() {
                sizeof(kSteamPauseDevGuiCallbackEntryBytes)) != 0) {
         return false;
     }
-    auto* trampoline = static_cast<unsigned char*>(
-        VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    auto* trampoline = AllocateHookTrampoline();
     if (trampoline == nullptr) {
         return false;
     }
@@ -16009,6 +15970,7 @@ bool InstallPauseDevGuiCallbackHook() {
         return false;
     }
     g_originalPauseDevGuiCallback = reinterpret_cast<PauseCallbackFn>(trampoline);
+    RegisterTrampolineUnwind(trampoline, entry, "pause DevGUI");
     memcpy(entry, patch, sizeof(patch));
     FlushInstructionCache(GetCurrentProcess(), entry, sizeof(patch));
     DWORD ignored = 0;
@@ -16562,9 +16524,7 @@ DWORD WINAPI InstallThread(void*) {
             InstallViewParmSetupHook();
             InstallModelMatricesHook();
             InstallModelSurfaceDrawHook();
-            if (InstallStaticDrawListHook()) {
-                InstallStaticDrawOwnerHook();
-            }
+            InstallStaticDrawOwnerHook();
         }
         if (g_overlay) {
             InstallDevGuiTextLogHook();
