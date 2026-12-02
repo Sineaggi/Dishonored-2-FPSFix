@@ -9980,8 +9980,15 @@ struct D2RWDrawOwner {
     std::uint32_t entry;          // kind 2: draw entry index (model+0x228 table)
     std::uint32_t firstInstance;  // kind 2: instanceBufferIndex position of instance 0 (u16 item+4 + list base)
     std::uint32_t instanceCount;  // kind 2
+    // Version 2 (D2RW_CurrentDrawOwnerEx): kind 2's static-world instance ids,
+    // instanceIds[0 .. instanceCount), u32 each: the CPU list 0x2A1BE0 copied
+    // into instanceBufferIndex. Valid during the draw callback only; null when
+    // unknown.
+    const std::uint32_t* instanceIds;
+    std::uint64_t reserved;
 };
-static_assert(sizeof(D2RWDrawOwner) == 48, "D2RWDrawOwner layout");
+static_assert(sizeof(D2RWDrawOwner) == 64, "D2RWDrawOwner layout");
+constexpr std::size_t kD2RWDrawOwnerV1Size = 48;
 
 thread_local D2RWDrawOwner t_drawOwner{};
 thread_local bool t_drawOwnerSet = false;
@@ -9990,7 +9997,7 @@ std::atomic<std::uint64_t> g_drawOwnerSets{0};
 void SetModelDrawOwner(const void* drawSurface) {
     const void* model = ReadAt<const void*>(static_cast<const unsigned char*>(drawSurface), 8);
     D2RWDrawOwner& owner = t_drawOwner;
-    owner.version = 1;
+    owner.version = 2;
     owner.kind = 1;
     owner.model = model;
     owner.drawSurface = drawSurface;
@@ -10013,6 +10020,8 @@ void SetModelDrawOwner(const void* drawSurface) {
     owner.entry = 0;
     owner.firstInstance = 0;
     owner.instanceCount = 0;
+    owner.instanceIds = nullptr;
+    owner.reserved = 0;
     t_drawOwnerSet = true;
     g_drawOwnerSets.fetch_add(1, std::memory_order_relaxed);
 }
@@ -10093,6 +10102,81 @@ constexpr unsigned char kSteamStaticDrawSiteBytes[9] = {
     0x48, 0x8B, 0xCF, 0xFF, 0x90, 0xA0, 0x00, 0x00, 0x00};
 std::atomic<std::uint64_t> g_staticOwnerSets{0};
 std::atomic<std::uint64_t> g_staticOwnerNoInstanceSlot{0};
+std::atomic<std::uint64_t> g_staticOwnerNoIds{0};
+std::atomic<std::uint64_t> g_staticOwnerOtherIdList{0};  // item's own +0x10 differs from item 0's
+thread_local const unsigned char* t_staticDrawList = nullptr;  // 0x2A1BE0's r8 (list header)
+
+extern "C" void __fastcall StashStaticDrawList(const unsigned char* list) {
+    t_staticDrawList = list;
+}
+
+// 0x2A1BE0 entry: stash r8 (the list header) per thread, then run the
+// original. A register-preserving stub: rcx/rdx/r8/r9 and xmm0-3 are saved
+// around the call, rsp is restored, and the 16 replayed bytes (three home
+// stores and push rbp) run with the entry rsp.
+constexpr std::uintptr_t kSteamStaticDrawListRva = 0x2A1BE0;
+constexpr unsigned char kSteamStaticDrawListBytes[16] = {
+    0x44, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x89, 0x54, 0x24, 0x10,
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x55};
+
+bool InstallStaticDrawListHook() {
+    auto* entry = reinterpret_cast<unsigned char*>(g_executableBase + kSteamStaticDrawListRva);
+    if (memcmp(entry, kSteamStaticDrawListBytes, sizeof(kSteamStaticDrawListBytes)) != 0) {
+        Log("Static draw-list hook not installed: 0x2A1BE0 does not match this build.");
+        return false;
+    }
+    auto* stub = static_cast<unsigned char*>(
+        VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    if (stub == nullptr) {
+        return false;
+    }
+    // Entry rsp is 8 mod 16; 4 pushes + 0x68 makes it 0 mod 16 for the call.
+    const unsigned char head[] = {
+        0x51, 0x52, 0x41, 0x50, 0x41, 0x51,        // push rcx, rdx, r8, r9
+        0x48, 0x83, 0xEC, 0x68,                    // sub rsp,68h
+        0xF3, 0x0F, 0x7F, 0x44, 0x24, 0x20,        // movdqu [rsp+20h],xmm0
+        0xF3, 0x0F, 0x7F, 0x4C, 0x24, 0x30,        // movdqu [rsp+30h],xmm1
+        0xF3, 0x0F, 0x7F, 0x54, 0x24, 0x40,        // movdqu [rsp+40h],xmm2
+        0xF3, 0x0F, 0x7F, 0x5C, 0x24, 0x50,        // movdqu [rsp+50h],xmm3
+        0x4C, 0x89, 0xC1,                          // mov rcx,r8
+        0xFF, 0x15, 0, 0, 0, 0,                    // call [rip+stash]   (offset 37)
+        0xF3, 0x0F, 0x6F, 0x44, 0x24, 0x20,        // movdqu xmm0,[rsp+20h]
+        0xF3, 0x0F, 0x6F, 0x4C, 0x24, 0x30,        // movdqu xmm1,[rsp+30h]
+        0xF3, 0x0F, 0x6F, 0x54, 0x24, 0x40,        // movdqu xmm2,[rsp+40h]
+        0xF3, 0x0F, 0x6F, 0x5C, 0x24, 0x50,        // movdqu xmm3,[rsp+50h]
+        0x48, 0x83, 0xC4, 0x68,                    // add rsp,68h
+        0x41, 0x59, 0x41, 0x58, 0x5A, 0x59,        // pop r9, r8, rdx, rcx
+    };
+    static_assert(sizeof(head) == 77, "stash stub layout");
+    std::size_t at = 0;
+    memcpy(stub + at, head, sizeof(head));
+    at += sizeof(head);
+    memcpy(stub + at, kSteamStaticDrawListBytes, sizeof(kSteamStaticDrawListBytes));
+    at += sizeof(kSteamStaticDrawListBytes);
+    WriteAbsoluteIndirectJump(stub + at, entry + sizeof(kSteamStaticDrawListBytes));
+    at += kAbsoluteJumpLength;
+    const std::size_t slot = (at + 7) & ~static_cast<std::size_t>(7);
+    const std::uintptr_t stash = reinterpret_cast<std::uintptr_t>(&StashStaticDrawList);
+    memcpy(stub + slot, &stash, sizeof(stash));
+    const std::int32_t disp = static_cast<std::int32_t>(slot - (37 + 6));
+    memcpy(stub + 37 + 2, &disp, sizeof(disp));
+    FlushInstructionCache(GetCurrentProcess(), stub, 0x100);
+
+    unsigned char patch[sizeof(kSteamStaticDrawListBytes)];
+    memset(patch, 0x90, sizeof(patch));
+    WriteAbsoluteIndirectJump(patch, stub);
+    DWORD oldProtection = 0;
+    if (!VirtualProtect(entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProtection)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return false;
+    }
+    memcpy(entry, patch, sizeof(patch));
+    FlushInstructionCache(GetCurrentProcess(), entry, sizeof(patch));
+    DWORD ignored = 0;
+    VirtualProtect(entry, sizeof(patch), oldProtection, &ignored);
+    Log("Installed the static draw-list hook at RVA 0x2A1BE0.");
+    return true;
+}
 
 // The static world feeds instances by SV_InstanceID + instanceBufferOffset
 // (param handle exe+0x229A798), set per item at 0x2A1ECE to u16 [item+4] +
@@ -10105,7 +10189,7 @@ void SetStaticDrawOwnerUnguarded(const unsigned char* frame, void* const* buffer
     const auto* cursor = ReadAt<const unsigned char* const*>(frame, 0x30);
     const unsigned char* item = cursor != nullptr ? *cursor : nullptr;
     D2RWDrawOwner& owner = t_drawOwner;
-    owner.version = 1;
+    owner.version = 2;
     owner.kind = 2;
     owner.model = ReadAt<const void*>(frame, 0x150);
     owner.drawSurface = item;
@@ -10117,9 +10201,28 @@ void SetStaticDrawOwnerUnguarded(const unsigned char* frame, void* const* buffer
     (void)buffers;
     (void)strides;
     (void)offsets;
+    owner.instanceIds = nullptr;
+    owner.reserved = 0;
     if (item != nullptr) {
         owner.firstInstance =
             ReadAt<std::uint16_t>(item, 4) + ReadAt<std::uint32_t>(frame, 0x40);
+        // 0x2A1BE0 memcpy'd item 0's idList (u32) to instanceBufferIndex at
+        // base [rbp+40h] (always 0), so the draw's ids are that list from
+        // firstInstance. The list header is stashed at 0x2A1BE0's entry.
+        const unsigned char* list = t_staticDrawList;
+        const auto* items = list != nullptr ? ReadAt<const unsigned char* const*>(list, 0) : nullptr;
+        const unsigned char* item0 = items != nullptr ? items[0] : nullptr;
+        const unsigned char* idList = item0 != nullptr ? ReadAt<const unsigned char*>(item0, 0x10) : nullptr;
+        const auto* ids = idList != nullptr ? ReadAt<const std::uint32_t*>(idList, 0) : nullptr;
+        const std::uint32_t idCount = idList != nullptr ? ReadAt<std::uint32_t>(idList, 8) & 0xFFFFFF : 0;
+        if (ids != nullptr && owner.firstInstance + owner.instanceCount <= idCount) {
+            owner.instanceIds = ids + owner.firstInstance;
+        } else {
+            g_staticOwnerNoIds.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (ReadAt<const unsigned char*>(item, 0x10) != idList) {
+            g_staticOwnerOtherIdList.fetch_add(1, std::memory_order_relaxed);
+        }
     } else {
         owner.firstInstance = 0xFFFFFFFFu;
         g_staticOwnerNoInstanceSlot.fetch_add(1, std::memory_order_relaxed);
@@ -11660,10 +11763,13 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_drawnStampedMain.load()),
                     static_cast<unsigned long long>(g_drawnRewritten.load()));
                 Log("RenderWorldExport draw owners (since start): model surface draws "
-                    "tagged %llu, static-world batches tagged %llu (no item %llu).",
+                    "tagged %llu, static-world batches tagged %llu (no item %llu, no ids "
+                    "%llu, item idList differs from item 0's %llu).",
                     static_cast<unsigned long long>(g_drawOwnerSets.load()),
                     static_cast<unsigned long long>(g_staticOwnerSets.load()),
-                    static_cast<unsigned long long>(g_staticOwnerNoInstanceSlot.load()));
+                    static_cast<unsigned long long>(g_staticOwnerNoInstanceSlot.load()),
+                    static_cast<unsigned long long>(g_staticOwnerNoIds.load()),
+                    static_cast<unsigned long long>(g_staticOwnerOtherIdList.load()));
                 Log("RenderWorldExport draw matrices (since start): 0x319BB0 builds %llu, "
                     "main view %llu (last other view %p, main %p), same model again in "
                     "a frame %llu, calls from other sites %llu.",
@@ -16370,7 +16476,9 @@ DWORD WINAPI InstallThread(void*) {
             InstallViewParmSetupHook();
             InstallModelMatricesHook();
             InstallModelSurfaceDrawHook();
-            InstallStaticDrawOwnerHook();
+            if (InstallStaticDrawListHook()) {
+                InstallStaticDrawOwnerHook();
+            }
         }
         if (g_overlay) {
             InstallDevGuiTextLogHook();
@@ -16528,7 +16636,17 @@ extern "C" __declspec(dllexport) bool D2RW_CurrentDrawOwner(D2RWDrawOwner* out) 
     if (out == nullptr || !t_drawOwnerSet) {
         return false;
     }
-    *out = t_drawOwner;
+    memcpy(out, &t_drawOwner, kD2RWDrawOwnerV1Size);  // version-1 layout (48 bytes)
+    out->version = 1;
+    return true;
+}
+
+// The same with the version-2 fields (instanceIds); copies min(size, 64).
+extern "C" __declspec(dllexport) bool D2RW_CurrentDrawOwnerEx(void* out, std::uint32_t size) {
+    if (out == nullptr || size < kD2RWDrawOwnerV1Size || !t_drawOwnerSet) {
+        return false;
+    }
+    memcpy(out, &t_drawOwner, std::min<std::size_t>(size, sizeof(D2RWDrawOwner)));
     return true;
 }
 
