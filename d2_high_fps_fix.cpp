@@ -9073,9 +9073,30 @@ void MaybeLogSourceLevelDiagnostics(std::uint64_t serial) {
     g_sourceLastLogCounter = counter;
 }
 
+// Per handle: MarkDirty calls with any flags, plus those of the owner whose
+// linked model (+0x1930) the flush commits along with it (0x2395A0). Every
+// Commit (0x235680 -> 0x25ED30, which rebuilds a skinned model's visible
+// meshes) follows a MarkDirty of the model or its owner, whatever the flags;
+// the dirty list below keeps only transform dirties, so the skinned walk's
+// skip rule reads this instead.
+std::atomic<std::uint32_t> g_rwMarkDirtyCount[0x10000];
+
+void CountMarkDirty(const unsigned char* model) {
+    std::uint16_t handle = 0;
+    memcpy(&handle, model + kRenderModelHandleOffset, sizeof(handle));
+    g_rwMarkDirtyCount[handle].fetch_add(1, std::memory_order_relaxed);
+    const unsigned char* linked = nullptr;
+    memcpy(&linked, model + kRenderModelLinkedModelOffset, sizeof(linked));
+    if (linked != nullptr && linked != model) {
+        memcpy(&handle, linked + kRenderModelHandleOffset, sizeof(handle));
+        g_rwMarkDirtyCount[handle].fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 extern "C" void __fastcall HookRenderModelMarkDirty(void* model, std::uintptr_t flags) {
     g_originalRenderModelMarkDirty(model, flags);
     g_sourceDiagnostics.markDirtyCalls.fetch_add(1, std::memory_order_relaxed);
+    CountMarkDirty(static_cast<const unsigned char*>(model));
     if ((flags & kRenderModelDirtyTransform) == 0) {
         return;
     }
@@ -10105,7 +10126,8 @@ void ReleaseBuffer(void* buffer) {
     }
 }
 
-std::vector<std::uint32_t> g_rwSkinCommitStamp;    // per handle: frameIndex of last commit seen
+std::vector<std::uint32_t> g_rwSkinMarkSeen;       // per handle: g_rwMarkDirtyCount at the last build
+std::vector<std::uint32_t> g_rwSkinMarkSeenPrev;   // and at the build before
 std::vector<const void*> g_rwSkinWalkModel;        // per handle: model last walked
 std::vector<std::uint64_t> g_rwSkinClothHash;      // per handle
 
@@ -10129,7 +10151,8 @@ void ClearRenderWorldExport() {
     g_rwGeometryChanged.clear();
     g_rwModelTimes.clear();
     g_rwModelDraw.clear();
-    g_rwSkinCommitStamp.clear();
+    g_rwSkinMarkSeen.clear();
+    g_rwSkinMarkSeenPrev.clear();
     g_rwSkinWalkModel.clear();
     g_rwSkinClothHash.clear();
     g_rwSkinPalettes.clear();
@@ -10500,22 +10523,23 @@ std::uint64_t ClothPointerHash(const unsigned char* model) {
     }
 }
 
-void StampSkinCommit(std::uint32_t handle) {
-    if (handle >= g_rwSkinCommitStamp.size()) {
-        g_rwSkinCommitStamp.resize(static_cast<std::size_t>(handle) + 1, 0);
-    }
-    g_rwSkinCommitStamp[handle] = g_rwSnapshot.frameIndex;
-}
-
 // Flush thread: does this skinned model need its visible meshes walked?
 bool SkinnedSurfacesMayHaveChanged(std::uint32_t handle, const void* model) {
     if (handle >= g_rwSkinWalkModel.size()) {
         g_rwSkinWalkModel.resize(static_cast<std::size_t>(handle) + 1, nullptr);
         g_rwSkinClothHash.resize(static_cast<std::size_t>(handle) + 1, 0);
+        g_rwSkinMarkSeen.resize(static_cast<std::size_t>(handle) + 1, 0);
+        g_rwSkinMarkSeenPrev.resize(static_cast<std::size_t>(handle) + 1, 0);
     }
     const std::uint64_t clothHash = ClothPointerHash(static_cast<const unsigned char*>(model));
-    const bool committed = handle < g_rwSkinCommitStamp.size() &&
-                           g_rwSkinCommitStamp[handle] == g_rwSnapshot.frameIndex;
+    // Marked since either of the last two builds: a MarkDirty that lands
+    // after this flush's commit pass is committed by the next flush.
+    const std::uint32_t marks =
+        g_rwMarkDirtyCount[handle & 0xFFFF].load(std::memory_order_acquire);
+    const bool committed = marks != g_rwSkinMarkSeen[handle] ||
+                           g_rwSkinMarkSeen[handle] != g_rwSkinMarkSeenPrev[handle];
+    g_rwSkinMarkSeenPrev[handle] = g_rwSkinMarkSeen[handle];
+    g_rwSkinMarkSeen[handle] = marks;
     const bool walk = committed || g_rwSkinWalkModel[handle] != model ||
                       g_rwSkinClothHash[handle] != clothHash;
     g_rwSkinWalkModel[handle] = model;
@@ -10928,19 +10952,6 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                        }),
         g_rwSkinnedHandles.end());
     D2_ZONE_BEGIN(zSkinWalk, "export: skinned walk");
-    // Models committed in this flush (dirty list and their attached models).
-    for (const SourceDirtyModel& dirtyModel : dirty) {
-        StampSkinCommit(dirtyModel.handle);
-        const void* linked = nullptr;
-        memcpy(&linked, static_cast<unsigned char*>(dirtyModel.model) +
-                            kRenderModelLinkedModelOffset, sizeof(linked));
-        if (linked != nullptr && linked != dirtyModel.model) {
-            std::uint16_t linkedHandle = 0;
-            memcpy(&linkedHandle, static_cast<const unsigned char*>(linked) +
-                                      kRenderModelHandleOffset, sizeof(linkedHandle));
-            StampSkinCommit(linkedHandle);
-        }
-    }
     for (std::uint32_t handle : g_rwSkinnedHandles) {
         D2RWModel& entry = g_rwModels[handle];
         if (SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
@@ -10964,6 +10975,22 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                 const RwSurfaceSignature check = ReadSurfaceSignature(bytes, true);
                 if (!g_skinnedReadFaulted && !(check == g_rwSurfaceListSeen[handle])) {
                     ++g_rwSkinSkipMismatches;
+                    static std::uint32_t logged = 0;
+                    if (logged < 24) {
+                        ++logged;
+                        const RwSurfaceSignature& seen = g_rwSurfaceListSeen[handle];
+                        Log("Render-world export: skip mismatch handle %u model %p vtable "
+                            "+0x%llX: lod %d->%d, surfaces %u->%u, marks %u, "
+                            "linked %p, frame %u",
+                            handle, entry.model,
+                            static_cast<unsigned long long>(
+                                ReadAt<std::uintptr_t>(bytes, 0) - g_executableBase),
+                            seen.lod, check.lod, seen.count, check.count,
+                            g_rwMarkDirtyCount[handle & 0xFFFF].load(
+                                std::memory_order_relaxed),
+                            ReadAt<const void*>(bytes, kRenderModelLinkedModelOffset),
+                            g_rwSnapshot.frameIndex);
+                    }
                 }
             }
         }
