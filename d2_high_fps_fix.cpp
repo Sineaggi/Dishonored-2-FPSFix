@@ -9077,6 +9077,51 @@ extern "C" void __fastcall HookAssemblyMarkDirty(void* model, std::uintptr_t fla
 // sets. This sets the same bit, once, half a second after the prompt is armed.
 // Runs from the render-world flush hook, which keeps running on the main
 // thread while the load screen is shown.
+// Test-run loads for other mods (D2RW_LoadGame): queued from any thread,
+// appended to the engine's command buffer from the flush hook on the main
+// thread, which the main loop (0x45460) runs next iteration. The "LoadGame"
+// command (handler 0x658D00) retries itself until a load can start. Only
+// loads are offered, so a test harness cannot save.
+constexpr std::uintptr_t kSteamCmdSystemPointerRva = 0x228BAE0;
+constexpr std::uintptr_t kSteamCmdSystemVtableRva = 0x1AEF458;
+constexpr std::uintptr_t kSteamCmdAppendTextRva = 0xFEC70;
+constexpr std::size_t kCmdAppendTextSlot = 0x48;
+SRWLOCK g_loadRequestLock = SRWLOCK_INIT;
+std::vector<std::int32_t> g_loadRequests;
+
+void AppendQueuedLoadCommands() {
+    if (g_layout != &kSteamLayout) {
+        return;
+    }
+    std::vector<std::int32_t> requests;
+    AcquireSRWLockExclusive(&g_loadRequestLock);
+    requests.swap(g_loadRequests);
+    ReleaseSRWLockExclusive(&g_loadRequestLock);
+    if (requests.empty()) {
+        return;
+    }
+    void* cmdSystem = nullptr;
+    memcpy(&cmdSystem, reinterpret_cast<const void*>(g_executableBase + kSteamCmdSystemPointerRva),
+           sizeof(cmdSystem));
+    void** vtable = cmdSystem != nullptr ? *static_cast<void***>(cmdSystem) : nullptr;
+    if (vtable == nullptr ||
+        reinterpret_cast<std::uintptr_t>(vtable) != g_executableBase + kSteamCmdSystemVtableRva ||
+        reinterpret_cast<std::uintptr_t>(vtable[kCmdAppendTextSlot / sizeof(void*)]) !=
+            g_executableBase + kSteamCmdAppendTextRva) {
+        Log("D2RW_LoadGame: the command system did not match this build; %zu request(s) dropped.",
+            requests.size());
+        return;
+    }
+    using AppendTextFn = void(__fastcall*)(void*, const char*);
+    const auto append = reinterpret_cast<AppendTextFn>(vtable[kCmdAppendTextSlot / sizeof(void*)]);
+    for (std::int32_t slot : requests) {
+        char text[32];
+        snprintf(text, sizeof(text), "LoadGame %d\n", slot);
+        append(cmdSystem, text);
+        Log("D2RW_LoadGame: buffered \"LoadGame %d\" (thread %lu).", slot, GetCurrentThreadId());
+    }
+}
+
 void TryAutoContinueLoadScreen() {
     if (!g_autoContinueLoadScreen) {
         return;
@@ -9430,6 +9475,21 @@ void* ReadGameRenderWorld() {
     return world;
 }
 
+// Every buffer in g_rwSurfaces/g_rwStreams holds one reference, taken when
+// its slice is appended and dropped when the slice is (compaction, clear), so
+// any pointer in the current snapshot stays alive at least until the next
+// build.
+void RetainBuffer(void* buffer) {
+    if (buffer != nullptr) {
+        static_cast<IUnknown*>(buffer)->AddRef();
+    }
+}
+void ReleaseBuffer(void* buffer) {
+    if (buffer != nullptr) {
+        static_cast<IUnknown*>(buffer)->Release();
+    }
+}
+
 void ClearRenderWorldExport() {
     g_rwModels.clear();
     g_rwSlotPointer.clear();
@@ -9437,6 +9497,12 @@ void ClearRenderWorldExport() {
     g_rwRemoved.clear();
     g_rwMoved.clear();
     g_rwPolled.clear();
+    for (const D2RWSurface& surface : g_rwSurfaces) {
+        ReleaseBuffer(surface.indexBuffer);
+    }
+    for (const D2RWStream& stream : g_rwStreams) {
+        ReleaseBuffer(stream.buffer);
+    }
     g_rwSurfaces.clear();
     g_rwStreams.clear();
     g_rwSurfaceListSeen.clear();
@@ -9518,6 +9584,7 @@ void AppendSurface(D2RWModel& entry, const unsigned char* material, const unsign
         const bool wide = geometry[0x9C] == 4;
         const std::uint32_t indexSize = wide ? 4 : 2;
         out.indexBuffer = CheckedBuffer(ReadViewBuffer(indexView));
+        RetainBuffer(out.indexBuffer);
         out.indexFormat = wide ? 42u : 57u;
         out.startIndex = ReadAt<std::uint32_t>(indexView, 0x10) / indexSize + firstIndex;
         out.indexCount = numIndices != 0 ? numIndices : ReadAt<std::uint32_t>(geometry, 0x34);
@@ -9530,6 +9597,7 @@ void AppendSurface(D2RWModel& entry, const unsigned char* material, const unsign
         const unsigned char* view = views + static_cast<std::size_t>(stream) * 0x20;
         g_rwStreams.push_back({CheckedBuffer(ReadViewBuffer(view)), ReadAt<std::uint32_t>(view, 0x10),
                                ReadAt<std::uint32_t>(view, 0x18)});
+        RetainBuffer(g_rwStreams.back().buffer);
     }
     g_rwSurfaces.push_back(out);
     ++entry.surfaceCount;
@@ -9748,6 +9816,7 @@ void AppendSkinnedSurfaces(D2RWModel& entry) {
         if (read.hasIndexView) {
             const std::uint32_t indexSize = read.wideIndices ? 4 : 2;
             out.indexBuffer = read.indexBuffer;
+            RetainBuffer(out.indexBuffer);
             out.indexFormat = read.wideIndices ? 42u : 57u;
             out.startIndex = read.indexByteOffset / indexSize + read.firstIndex;
             out.indexCount = read.numIndices != 0 ? read.numIndices : read.wholeIndexCount;
@@ -9756,6 +9825,7 @@ void AppendSkinnedSurfaces(D2RWModel& entry) {
         out.streamCount = read.streamCount;
         for (std::uint32_t stream = 0; stream < read.streamCount; ++stream) {
             g_rwStreams.push_back(read.streams[stream]);
+            RetainBuffer(read.streams[stream].buffer);
         }
         g_rwSurfaces.push_back(out);
         ++entry.surfaceCount;
@@ -9960,6 +10030,19 @@ void CompactRenderWorldGeometry(std::uint32_t handleCount) {
         }
         entry.firstSurface = first;
     }
+    // The kept slices take new references before the old arrays drop theirs.
+    for (const D2RWSurface& surface : surfaces) {
+        RetainBuffer(surface.indexBuffer);
+    }
+    for (const D2RWStream& stream : streams) {
+        RetainBuffer(stream.buffer);
+    }
+    for (const D2RWSurface& surface : g_rwSurfaces) {
+        ReleaseBuffer(surface.indexBuffer);
+    }
+    for (const D2RWStream& stream : g_rwStreams) {
+        ReleaseBuffer(stream.buffer);
+    }
     g_rwSurfaces.swap(surfaces);
     g_rwStreams.swap(streams);
     ++g_rwCompactions;
@@ -10146,6 +10229,19 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                 entry.flags |= kRwGeometryChanged;
                 g_rwGeometryChanged.push_back(handle);
             }
+        }
+    }
+    // Rigid models: a surface list can be replaced without the model moving.
+    for (std::uint32_t handle = 0; handle < handleCount && handle < g_rwModels.size(); ++handle) {
+        D2RWModel& entry = g_rwModels[handle];
+        if ((entry.flags & (kRwAlive | kRwSkinned)) != kRwAlive ||
+            (entry.flags & kRwGeometryChanged) != 0 || g_layout != &kSteamLayout ||
+            !SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
+            continue;
+        }
+        if (RefreshModelSurfaces(entry, static_cast<const unsigned char*>(entry.model), handle)) {
+            entry.flags |= kRwGeometryChanged;
+            g_rwGeometryChanged.push_back(handle);
         }
     }
     CompactRenderWorldGeometry(handleCount);
@@ -10648,6 +10744,7 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
         return;
     }
     TryAutoContinueLoadScreen();
+    AppendQueuedLoadCommands();
     if (g_flushHookOnly) {
         g_originalRenderWorldFlush(world, argument);
         g_sourceFlushInProgress.store(false, std::memory_order_release);
@@ -14876,6 +14973,20 @@ extern "C" __declspec(dllexport) bool D2RW_MaterialTextures(const void* material
         out->albedoResource = image != nullptr ? ReadAt<void*>(image, 0x130) : nullptr;
     }
     return view != nullptr;
+}
+
+// Loads save slot `slot` (load only): the engine's "LoadGame <slot>", as the
+// menus issue it, buffered on the main thread at the next render-world flush.
+// Works mid-level for a same-map reload or another map. Returns false on a
+// build it does not know. Valid slots are the game's; nothing is checked here.
+extern "C" __declspec(dllexport) bool D2RW_LoadGame(std::int32_t slot) {
+    if (g_layout != &kSteamLayout || slot < 0) {
+        return false;
+    }
+    AcquireSRWLockExclusive(&g_loadRequestLock);
+    g_loadRequests.push_back(slot);
+    ReleaseSRWLockExclusive(&g_loadRequestLock);
+    return true;
 }
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
