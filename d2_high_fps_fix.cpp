@@ -18,10 +18,24 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <unordered_set>
 #include <vector>
 
 #include "frame_cap.h"
 #include "joint_pose_interpolation.h"
+
+// Exported to other mods; see D2RW_MaterialTextures.
+struct D2RWMaterialTextures {
+    std::uint32_t version;       // 1
+    std::uint32_t flags;         // 1 = alpha test (material +0x4B bit 4), 2 = default value used
+    void* albedoView;            // arkImageView*
+    void* albedoSRV;             // ID3D11ShaderResourceView*, null until the game binds it
+    void* albedoResource;        // ID3D11Resource* (Texture2D/3D); make an SRV from it if needed
+    float alphaRef;              // 0.5 (r_DefaultAlphaTest)
+    std::uint32_t reserved;
+};
+extern "C" __declspec(dllexport) bool D2RW_MaterialTextures(const void* material,
+                                                            D2RWMaterialTextures* out);
 
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "user32.lib")
@@ -10007,6 +10021,28 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                         ++bufferMismatch;
                     }
                 }
+                {
+                    std::unordered_set<const void*> materials;
+                    for (const D2RWSurface& surface : g_rwSurfaces) {
+                        if (surface.material != nullptr) {
+                            materials.insert(surface.material);
+                        }
+                    }
+                    std::uint32_t resolved = 0, defaults = 0, alphaTest = 0, noSrv = 0, noResource = 0;
+                    for (const void* material : materials) {
+                        D2RWMaterialTextures textures{};
+                        if (D2RW_MaterialTextures(material, &textures)) {
+                            ++resolved;
+                            noSrv += textures.albedoSRV == nullptr;
+                            noResource += textures.albedoResource == nullptr;
+                        }
+                        defaults += (textures.flags & 2) != 0;
+                        alphaTest += (textures.flags & 1) != 0;
+                    }
+                    Log("RenderWorldExport materials: %zu distinct, albedo view %u (default value %u), "
+                        "SRV not yet created %u, no resource %u, alpha test %u.",
+                        materials.size(), resolved, defaults, noSrv, noResource, alphaTest);
+                }
                 std::uint32_t skinnedEmpty = 0;
                 for (std::uint32_t handle : g_rwSkinnedHandles) {
                     const D2RWModel& entry = g_rwModels[handle];
@@ -14472,6 +14508,68 @@ extern "C" __declspec(dllexport) const void* D2RW_GetStaticWorld(std::uint32_t w
 // keying materials. Valid while the material is loaded.
 extern "C" __declspec(dllexport) const char* D2RW_MaterialName(const void* material) {
     return ReadMaterialName(static_cast<const unsigned char*>(material));
+}
+
+// Albedo texture and alpha test of an idMaterial, as the game binds them
+// (Steam 1.77.9.0). The parameter block at material+0x70 holds parallel
+// arrays: +0x00 16-byte values, +0x10 u16 global parameter indices, +0x18
+// count. The diffuseMap decl comes from [exe+0x229CB68]; its global index is
+// decl+0x48 and its default value decl+0x50 (idParmBlock::GetImage 0x342740).
+// A texture value starts with an arkImageView*: +0 idImage*, +0x30 the
+// game's SRV (created lazily at first bind, 0x2BD380, so it can be null);
+// idImage+0x130 is the ID3D11Resource. Per-effect blocks (material+0x90) are
+// not followed. Returns false when the material or decl is unavailable.
+
+
+extern "C" __declspec(dllexport) bool D2RW_MaterialTextures(const void* materialPointer,
+                                                            D2RWMaterialTextures* out) {
+    if (out == nullptr) {
+        return false;
+    }
+    *out = {};
+    out->version = 1;
+    out->alphaRef = 0.5f;
+    const auto* material = static_cast<const unsigned char*>(materialPointer);
+    if (material == nullptr || g_layout != &kSteamLayout || g_executableBase == 0) {
+        return false;
+    }
+    if ((material[0x4B] & 0x10) != 0) {
+        out->flags |= 1;
+    }
+    const auto* decl = ReadAt<const unsigned char*>(
+        reinterpret_cast<const unsigned char*>(g_executableBase), 0x229CB68);
+    if (decl == nullptr) {
+        return false;
+    }
+    const std::uint32_t type = ReadAt<std::uint32_t>(decl, 0x4C) & 0xF;
+    if (type != 1 && type != 2) {
+        return false;
+    }
+    const std::uint32_t index = ReadAt<std::uint32_t>(decl, 0x48);
+    const unsigned char* value = decl + 0x50;
+    bool found = false;
+    const unsigned char* block = material + 0x70;
+    const auto* values = ReadAt<const unsigned char*>(block, 0x00);
+    const auto* indices = ReadAt<const std::uint16_t*>(block, 0x10);
+    const std::uint32_t count = ReadAt<std::uint32_t>(block, 0x18) & 0xFFFFFF;
+    for (std::uint32_t k = 0; values != nullptr && indices != nullptr && k < count; ++k) {
+        if (indices[k] == index) {
+            value = values + static_cast<std::size_t>(k) * 16;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        out->flags |= 2;
+    }
+    const auto* view = ReadAt<const unsigned char*>(value, 0);
+    out->albedoView = const_cast<unsigned char*>(view);
+    if (view != nullptr) {
+        out->albedoSRV = ReadAt<void*>(view, 0x30);
+        const auto* image = ReadAt<const unsigned char*>(view, 0);
+        out->albedoResource = image != nullptr ? ReadAt<void*>(image, 0x130) : nullptr;
+    }
+    return view != nullptr;
 }
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
