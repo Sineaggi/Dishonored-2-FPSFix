@@ -9140,7 +9140,32 @@ void HandleSourceWorldChange(void* world) {
 // alive or removed flag are empty slots.
 // ---------------------------------------------------------------------------
 
-constexpr std::uint32_t kRenderWorldExportVersion = 1;
+// 2: modelClass (was pad) and the classes past static and skinned. A reader
+// asking for 1 gets the same snapshot; the layout did not change.
+constexpr std::uint32_t kRenderWorldExportVersion = 2;
+
+// D2RWModel::modelClass. All of these keep their world matrix at +0x20 and
+// share Commit, so world[] means the same thing for each (Steam vtables, see
+// render-world-coverage.md). Particles (world-space geometry), fog zones and
+// volumetrics are left out.
+enum : std::uint8_t {
+    kRwClassStatic = 0,
+    kRwClassSkinned = 1,
+    kRwClassImposter = 2,
+    kRwClassSwarm = 3,     // rats, bloodflies
+    kRwClassAssembly = 4,  // the assembly itself; its parts are static models
+    kRwClassBase = 5,      // idRenderModel used directly
+    kRwClassGui = 6,
+};
+struct RwExtraClass {
+    std::uintptr_t vtableRva;
+    std::uint8_t modelClass;
+};
+constexpr RwExtraClass kSteamRwExtraClasses[] = {
+    {0x1B083C8, kRwClassImposter}, {0x1C44AB8, kRwClassSwarm},
+    {0x1B03BC8, kRwClassAssembly}, {0x1B08128, kRwClassBase},
+    {0x1B078C8, kRwClassGui},
+};
 // Render-world handles are u16.
 constexpr std::uint32_t kRenderWorldExportMaxHandles = 0x10000;
 
@@ -9159,7 +9184,8 @@ struct D2RWModel {
     std::uint16_t handle;
     std::uint8_t lod;
     std::uint8_t flags;
-    std::uint32_t pad;
+    std::uint8_t modelClass;  // kRwClass*; version 1 called this padding
+    std::uint8_t reserved[3];
     std::uint64_t assetId;
     float world[16];
     float prevWorld[16];
@@ -9194,6 +9220,9 @@ std::vector<std::uint32_t> g_rwMoved;
 // that did not change are never read again.
 std::vector<void*> g_rwSlotPointer;
 void* g_rwWorld = nullptr;
+// Handles of extra-class models: their MarkDirty is not hooked, so their
+// matrix is compared every build.
+std::vector<std::uint32_t> g_rwPolled;
 struct RenderWorldExportStats {
     std::uint64_t builds = 0;
     std::uint64_t added = 0;
@@ -9224,6 +9253,7 @@ void ClearRenderWorldExport() {
     g_rwAdded.clear();
     g_rwRemoved.clear();
     g_rwMoved.clear();
+    g_rwPolled.clear();
 }
 
 // Flush thread: freed models' slots are marked so the next snapshot reports
@@ -9241,8 +9271,21 @@ bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
     std::uintptr_t vtable = 0;
     memcpy(&vtable, model, sizeof(vtable));
     const bool skinned = vtable == g_executableBase + g_layout->skinnedModelVtable.rva;
+    std::uint8_t modelClass = skinned ? kRwClassSkinned : kRwClassStatic;
     if (!skinned && vtable != g_executableBase + g_layout->renderModelStaticVtable.rva) {
-        return false;
+        bool known = false;
+        if (g_layout == &kSteamLayout) {
+            for (const RwExtraClass& extra : kSteamRwExtraClasses) {
+                if (vtable == g_executableBase + extra.vtableRva) {
+                    modelClass = extra.modelClass;
+                    known = true;
+                    break;
+                }
+            }
+        }
+        if (!known) {
+            return false;
+        }
     }
     const auto* bytes = static_cast<const unsigned char*>(model);
     entry = {};
@@ -9255,6 +9298,7 @@ bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
     memcpy(entry.world, bytes + kRenderModelMatrixOffset, sizeof(entry.world));
     memcpy(entry.prevWorld, entry.world, sizeof(entry.prevWorld));
     entry.flags = kRwAlive;
+    entry.modelClass = modelClass;
     if (skinned) {
         entry.flags |= kRwSkinned;
     }
@@ -9412,6 +9456,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         if (model != nullptr &&
             FillRenderWorldEntry(entry, model, static_cast<std::uint16_t>(handle))) {
             g_rwAdded.push_back(handle);
+            if (entry.modelClass > kRwClassSkinned) {
+                g_rwPolled.push_back(handle);
+            }
         }
     }
     // Moves: models dirtied this tick, their linked models, and every model
@@ -9424,8 +9471,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             void* linked = nullptr;
             memcpy(&linked, static_cast<unsigned char*>(entry.model) +
                                 kRenderModelLinkedModelOffset, sizeof(linked));
-            if (linked != nullptr && linked != entry.model &&
-                linked != nullptr) {
+            if (linked != nullptr && linked != entry.model) {
                 std::uint16_t linkedHandle = 0;
                 memcpy(&linkedHandle, static_cast<unsigned char*>(linked) +
                                           kRenderModelHandleOffset, sizeof(linkedHandle));
@@ -9438,6 +9484,18 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         if (track.model != nullptr && track.world == world) {
             NoteRenderWorldMoved(view, track.model, track.handle);
         }
+    }
+    // Extra classes: compared every build. Entries that left go from the list.
+    g_rwPolled.erase(std::remove_if(g_rwPolled.begin(), g_rwPolled.end(),
+                                    [](std::uint32_t handle) {
+                                        return handle >= g_rwModels.size() ||
+                                               (g_rwModels[handle].flags & kRwAlive) == 0 ||
+                                               g_rwModels[handle].modelClass <= kRwClassSkinned;
+                                    }),
+                     g_rwPolled.end());
+    for (std::uint32_t handle : g_rwPolled) {
+        NoteRenderWorldMoved(view, g_rwModels[handle].model,
+                             static_cast<std::uint16_t>(handle));
     }
 
     for (const D2RWModel& entry : removedTail) {
@@ -9504,7 +9562,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
 }
 
 const D2RWSnapshot* GetRenderWorldSnapshot(std::uint32_t wantVersion) {
-    if (wantVersion != kRenderWorldExportVersion || !g_renderWorldExportEnabled ||
+    if ((wantVersion != 1 && wantVersion != kRenderWorldExportVersion) ||
+        !g_renderWorldExportEnabled ||
         !g_sourceLevelInstalled) {
         return nullptr;
     }
