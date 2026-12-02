@@ -9281,6 +9281,8 @@ void ForgetRenderWorldExportModels(const std::vector<void*>& freedSorted) {
     }
 }
 
+void BuildStaticWorldExport(void* world);
+
 // Fills an entry from a model the live list holds right now.
 bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
     std::uintptr_t vtable = 0;
@@ -9533,6 +9535,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwSnapshot.moved = g_rwMoved.data();
     MemoryBarrier();
     g_rwSnapshot.sequence = g_rwSnapshot.sequence + 1;  // even: stable
+    BuildStaticWorldExport(world);
 
     const std::uint64_t buildEnd = ReadPerformanceCounter();
     ++g_rwStats.builds;
@@ -9592,6 +9595,163 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             g_rwStats.lastLog = buildEnd;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Static world export (D2RW_GetStaticWorld). Level geometry is not in the live
+// list: the world model (arkStaticWorldModel at world+0x20518) draws it with
+// DrawIndexedInstanced from GPU buffers built at load (no CPU copy survives).
+// This hands over the D3D11 buffers and the draw list so a reader can copy the
+// 48-byte instance records (3x4 matrices) once per world generation. Offsets:
+// render-world-coverage.md, passes 7 and 7b. Steam only.
+//
+// Contract: rebuilt on the flush thread when the world model changes; read on
+// the game thread between flushes (sequence even and unchanged). Pointers are
+// valid until worldGeneration changes.
+// ---------------------------------------------------------------------------
+
+struct D2RWStaticDraw {
+    std::uint32_t field0;        // +0x0 of the engine's draw entry (instance range? inferred)
+    std::uint32_t field4;        // +0x4
+    std::uint32_t surfaceIndex;  // +0x8, into surfaceInfos
+    std::uint32_t field10;       // +0x10 (flag bit, meaning unknown)
+    const void* material;        // +0x18 idMaterial*
+    const void* surfaceInfo;     // the 0x50-byte surface info this draw uses
+};
+static_assert(sizeof(D2RWStaticDraw) == 32, "D2RWStaticDraw layout");
+
+struct D2RWStaticWorld {
+    std::uint32_t version;  // 1
+    std::uint32_t worldGeneration;  // same counter as the snapshot's
+    void* world;
+    void* worldModel;
+    void* instanceBuffer;       // ID3D11Buffer*, 48-byte records (3x4 float world matrix)
+    std::uint32_t instanceCount;
+    std::uint32_t instanceStride;  // 0x30
+    void* instanceIndexBuffer;  // ID3D11Buffer* bound as instanceBufferIndex
+    void* splineBuffer;         // ID3D11Buffer*, 24-byte splineInfos
+    void* windBuffer;           // ID3D11Buffer* bound as windBuffer (vegetation)
+    std::uint32_t drawCount;
+    std::uint32_t surfaceCount;
+    const D2RWStaticDraw* draws;
+    const void* surfaceInfos;   // the engine's array, 0x50 bytes each
+    volatile std::uint32_t sequence;  // odd while being written
+    std::uint32_t reserved;
+};
+
+constexpr std::uint32_t kStaticWorldVersion = 1;
+constexpr std::size_t kWorldStaticModelOffset = 0x20518;
+
+std::atomic<bool> g_staticWorldRequested{false};
+D2RWStaticWorld g_staticWorld{};
+std::vector<D2RWStaticDraw> g_staticDraws;
+void* g_staticWorldModelSeen = nullptr;
+std::uint32_t g_staticWorldGenerationSeen = 0;
+
+template <typename T>
+T ReadAt(const unsigned char* base, std::size_t offset) {
+    T value{};
+    memcpy(&value, base + offset, sizeof(value));
+    return value;
+}
+
+// An arkBufferView embedded at viewOffset: +0 arkBuffer*, whose +0 is the
+// ID3D11Buffer*.
+void* ResolveViewBuffer(const unsigned char* worldModel, std::size_t viewOffset) {
+    const auto* buffer = ReadAt<const unsigned char*>(worldModel, viewOffset);
+    return buffer != nullptr ? ReadAt<void*>(buffer, 0) : nullptr;
+}
+
+// Flush thread, after the snapshot is built for the game's own world.
+void BuildStaticWorldExport(void* world) {
+    if (g_layout != &kSteamLayout ||
+        !(g_renderWorldExportLog || g_staticWorldRequested.load(std::memory_order_acquire))) {
+        return;
+    }
+    const auto* worldModel =
+        ReadAt<const unsigned char*>(static_cast<const unsigned char*>(world),
+                                     kWorldStaticModelOffset);
+    const std::uint32_t generation = g_rwSnapshot.worldGeneration;
+    if (worldModel == g_staticWorldModelSeen && generation == g_staticWorldGenerationSeen &&
+        g_staticWorld.version == kStaticWorldVersion) {
+        return;
+    }
+    g_staticWorld.sequence = g_staticWorld.sequence + 1;  // odd: writing
+    MemoryBarrier();
+    g_staticWorldModelSeen = const_cast<unsigned char*>(worldModel);
+    g_staticWorldGenerationSeen = generation;
+    g_staticDraws.clear();
+    D2RWStaticWorld next{};
+    next.version = kStaticWorldVersion;
+    next.worldGeneration = generation;
+    next.world = world;
+    next.worldModel = const_cast<unsigned char*>(worldModel);
+    if (worldModel != nullptr) {
+        // The instance buffer's view at +0xF8 should point at its arkBuffer
+        // embedded at +0xC0; if not, the view layout is not what was read.
+        const bool viewsAsRead = ReadAt<const unsigned char*>(worldModel, 0xF8) == worldModel + 0xC0;
+        next.instanceBuffer = ReadAt<void*>(worldModel, 0xC0);
+        next.instanceStride = ReadAt<std::uint32_t>(worldModel, 0xD0);
+        next.instanceCount = ReadAt<std::uint32_t>(worldModel, 0xD4);
+        next.splineBuffer = ReadAt<void*>(worldModel, 0x100);
+        next.instanceIndexBuffer = ResolveViewBuffer(worldModel, 0x180);
+        next.windBuffer = ResolveViewBuffer(worldModel, 0x1C8);
+        const auto* surfaces = ReadAt<const unsigned char*>(worldModel, 0x218);
+        const std::uint32_t surfaceCount = ReadAt<std::uint32_t>(worldModel, 0x220) & 0xFFFFFF;
+        const auto* draws = ReadAt<const unsigned char*>(worldModel, 0x228);
+        const std::uint32_t drawCount = ReadAt<std::uint32_t>(worldModel, 0x230) & 0xFFFFFF;
+        next.surfaceInfos = surfaces;
+        next.surfaceCount = surfaces != nullptr ? surfaceCount : 0;
+        if (draws != nullptr) {
+            g_staticDraws.reserve(drawCount);
+            for (std::uint32_t index = 0; index < drawCount; ++index) {
+                const unsigned char* entry = draws + static_cast<std::size_t>(index) * 0x20;
+                D2RWStaticDraw draw{};
+                draw.field0 = ReadAt<std::uint32_t>(entry, 0x0);
+                draw.field4 = ReadAt<std::uint32_t>(entry, 0x4);
+                draw.surfaceIndex = ReadAt<std::uint32_t>(entry, 0x8);
+                draw.field10 = ReadAt<std::uint32_t>(entry, 0x10);
+                draw.material = ReadAt<const void*>(entry, 0x18);
+                draw.surfaceInfo = draw.surfaceIndex < next.surfaceCount
+                    ? surfaces + static_cast<std::size_t>(draw.surfaceIndex) * 0x50
+                    : nullptr;
+                g_staticDraws.push_back(draw);
+            }
+        }
+        next.drawCount = static_cast<std::uint32_t>(g_staticDraws.size());
+        next.draws = g_staticDraws.data();
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1) < 32) {
+            Log("StaticWorldExport: generation %u world model %p, %u instances (stride %u), "
+                "%u draws, %u surfaces; buffers instance %p index %p spline %p wind %p%s.",
+                generation, worldModel, next.instanceCount, next.instanceStride, next.drawCount,
+                next.surfaceCount, next.instanceBuffer, next.instanceIndexBuffer,
+                next.splineBuffer, next.windBuffer,
+                viewsAsRead ? "" : "; ERROR: view at +0xF8 is not the arkBuffer at +0xC0");
+            if (g_renderWorldExportLog) {
+                for (std::size_t index = 0; index < g_staticDraws.size() && index < 4; ++index) {
+                    const D2RWStaticDraw& draw = g_staticDraws[index];
+                    Log("StaticWorldExport draw %zu: %08X %08X surface %u flag %08X material %p.",
+                        index, draw.field0, draw.field4, draw.surfaceIndex, draw.field10,
+                        draw.material);
+                }
+            }
+        }
+    }
+    next.sequence = g_staticWorld.sequence;
+    g_staticWorld = next;
+    MemoryBarrier();
+    g_staticWorld.sequence = g_staticWorld.sequence + 1;  // even: stable
+}
+
+const D2RWStaticWorld* GetStaticWorld(std::uint32_t wantVersion) {
+    if (wantVersion != kStaticWorldVersion || !g_renderWorldExportEnabled ||
+        !g_sourceLevelInstalled || g_layout != &kSteamLayout) {
+        return nullptr;
+    }
+    g_staticWorldRequested.store(true, std::memory_order_release);
+    g_renderWorldExportRequested.store(true, std::memory_order_release);  // built with it
+    return g_staticWorld.version == kStaticWorldVersion ? &g_staticWorld : nullptr;
 }
 
 const D2RWSnapshot* GetRenderWorldSnapshot(std::uint32_t wantVersion) {
@@ -13768,6 +13928,10 @@ DWORD WINAPI InstallThread(void*) {
 // null on a version mismatch, when disabled, or before the first snapshot.
 extern "C" __declspec(dllexport) const void* D2RW_GetSnapshot(std::uint32_t wantVersion) {
     return GetRenderWorldSnapshot(wantVersion);
+}
+
+extern "C" __declspec(dllexport) const void* D2RW_GetStaticWorld(std::uint32_t wantVersion) {
+    return GetStaticWorld(wantVersion);
 }
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
