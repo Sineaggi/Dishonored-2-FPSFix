@@ -9149,6 +9149,20 @@ constexpr std::uint32_t kRenderWorldExportVersion = 2;
 // share Commit, so world[] means the same thing for each (Steam vtables, see
 // render-world-coverage.md). Particles (world-space geometry), fog zones and
 // volumetrics are left out.
+// D2RWModel::visibility, from the model's byte at +0x1C30 (bit 4
+// m_mayBeDrawn, bit 5 m_mayCastShadows; the engine's own getters 0x990450 and
+// 0x990460). A shadow-only proxy casts shadows but is never drawn.
+constexpr std::size_t kRenderModelVisibilityOffset = 0x1C30;
+enum : std::uint8_t {
+    kRwMayBeDrawn = 0x01,
+    kRwMayCastShadows = 0x02,
+};
+std::uint8_t ReadRenderModelVisibility(const unsigned char* bytes) {
+    const std::uint8_t raw = bytes[kRenderModelVisibilityOffset];
+    return static_cast<std::uint8_t>(((raw & 0x10) != 0 ? kRwMayBeDrawn : 0) |
+                                     ((raw & 0x20) != 0 ? kRwMayCastShadows : 0));
+}
+
 enum : std::uint8_t {
     kRwClassStatic = 0,
     kRwClassSkinned = 1,
@@ -9186,7 +9200,8 @@ struct D2RWModel {
     std::uint8_t lod;
     std::uint8_t flags;
     std::uint8_t modelClass;  // kRwClass*; version 1 called this padding
-    std::uint8_t reserved[3];
+    std::uint8_t visibility;  // kRwMayBeDrawn | kRwMayCastShadows (model +0x1C30)
+    std::uint8_t reserved[2];
     std::uint64_t assetId;
     float world[16];
     float prevWorld[16];
@@ -9302,6 +9317,7 @@ bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
     memcpy(entry.prevWorld, entry.world, sizeof(entry.prevWorld));
     entry.flags = kRwAlive;
     entry.modelClass = modelClass;
+    entry.visibility = ReadRenderModelVisibility(bytes);
     if (skinned) {
         entry.flags |= kRwSkinned;
     }
@@ -9330,6 +9346,7 @@ void NoteRenderWorldMoved(const SourceWorldView& view, void* model, std::uint16_
         ++g_rwStats.lodChanges;
     }
     entry.lod = bytes[0x1C10];
+    entry.visibility = ReadRenderModelVisibility(bytes);
     if (memcmp(world, entry.world, sizeof(world)) == 0) {
         return;
     }
@@ -13911,7 +13928,8 @@ DWORD WINAPI InstallThread(void*) {
             InstallScreenParticleHook();
         }
         InstallCameraCutLogHooks();
-        InstallInstanceSlotHooks();
+        // Not installed: in game the five copy loops never ran (2026-12-02,
+        // slot 8); the draws are probably built by the GPU-culling pass.
         // In source mode both the world and first-person layers run after the
         // flush; the per-draw hook is kept only for the A/B comparison.
         const bool perDrawNeeded =
