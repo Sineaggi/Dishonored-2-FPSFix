@@ -10,7 +10,10 @@
 #include <stdint.h>
 #include <string.h>
 namespace d2t {
-struct Ctx { uint32_t id; int32_t active; };
+// Must match D2Tracy's ___tracy_c_zone_context (Tracy 0.15, TRACY_ON_DEMAND):
+// 16 bytes, so it is returned through a hidden pointer and passed by pointer.
+struct Ctx { uint32_t id; int32_t active; uint64_t connectionId; };
+static_assert(sizeof(Ctx) == 16, "D2Tracy is built with TRACY_ON_DEMAND (16-byte zone context)");
 struct Api {
    uint64_t (*alloc_srcloc_name)(uint32_t, const char*, size_t, const char*, size_t, const char*, size_t, uint32_t);
    Ctx (*zone_begin_alloc)(uint64_t, int32_t);
