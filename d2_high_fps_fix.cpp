@@ -10973,6 +10973,14 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                        }),
         g_rwSkinnedHandles.end());
     D2_ZONE_BEGIN(zSkinWalk, "export: skinned walk");
+    // Always on: one skipped model per build is walked anyway (round robin),
+    // and refreshed if the skip rule ever missed a change. With
+    // RenderWorldExportLog every skipped model is checked each 64th frame.
+    static std::size_t skipCheckCursor = 0;
+    const std::uint32_t roundRobinHandle =
+        g_rwSkinnedHandles.empty()
+            ? 0xFFFFFFFFu
+            : g_rwSkinnedHandles[skipCheckCursor++ % g_rwSkinnedHandles.size()];
     for (std::uint32_t handle : g_rwSkinnedHandles) {
         D2RWModel& entry = g_rwModels[handle];
         if (SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
@@ -10987,7 +10995,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                 } else if (g_skinnedReadFaulted) {
                     g_rwSkinWalkModel[handle] = nullptr;  // walk again next build
                 }
-            } else if (g_renderWorldExportLog && (g_rwSnapshot.frameIndex & 63) == 0 &&
+            } else if ((handle == roundRobinHandle ||
+                        (g_renderWorldExportLog && (g_rwSnapshot.frameIndex & 63) == 0)) &&
                        (entry.flags & kRwGeometryChanged) == 0 &&
                        handle < g_rwSurfaceListSeen.size()) {
                 // Proof of the skip rule: the walk it saved would have found
@@ -11011,6 +11020,11 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                                 std::memory_order_relaxed),
                             ReadAt<const void*>(bytes, kRenderModelLinkedModelOffset),
                             g_rwSnapshot.frameIndex);
+                    }
+                    // Publish what the walk found; the miss stays counted.
+                    if (RefreshModelSurfaces(entry, bytes, handle)) {
+                        entry.flags |= kRwGeometryChanged;
+                        g_rwGeometryChanged.push_back(handle);
                     }
                 }
             }
