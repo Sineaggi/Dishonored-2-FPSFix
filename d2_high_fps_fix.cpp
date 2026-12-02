@@ -9093,6 +9093,27 @@ void CountMarkDirty(const unsigned char* model) {
     }
 }
 
+// Skinned vtbl+0xB8 = 0x25ED30, the only writer of a skinned model's visible
+// meshes (+0x1C40/+0x1F40/+0x1E40) and surface list. Commit reaches it
+// through vtbl+0xC8 (0x25D920), and so does asset init (vtbl+0x98, 0x25DBA0)
+// without any MarkDirty, so it is counted at the writer itself.
+constexpr std::size_t kSkinnedSurfaceRebuildSlot = 0xB8;
+constexpr std::uintptr_t kSteamSkinnedSurfaceRebuildRva = 0x25ED30;
+using SkinnedSurfaceRebuildFn = std::uint64_t(__fastcall*)(void*, std::uintptr_t,
+                                                           std::uintptr_t, std::uintptr_t);
+SkinnedSurfaceRebuildFn g_originalSkinnedSurfaceRebuild = nullptr;
+bool g_skinnedSurfaceRebuildHooked = false;
+
+extern "C" std::uint64_t __fastcall HookSkinnedSurfaceRebuild(
+    void* model, std::uintptr_t a2, std::uintptr_t a3, std::uintptr_t a4) {
+    const std::uint64_t result = g_originalSkinnedSurfaceRebuild(model, a2, a3, a4);
+    std::uint16_t handle = 0;
+    memcpy(&handle, static_cast<const unsigned char*>(model) + kRenderModelHandleOffset,
+           sizeof(handle));
+    g_rwMarkDirtyCount[handle].fetch_add(1, std::memory_order_release);
+    return result;
+}
+
 extern "C" void __fastcall HookRenderModelMarkDirty(void* model, std::uintptr_t flags) {
     g_originalRenderModelMarkDirty(model, flags);
     g_sourceDiagnostics.markDirtyCalls.fetch_add(1, std::memory_order_relaxed);
@@ -10536,7 +10557,8 @@ bool SkinnedSurfacesMayHaveChanged(std::uint32_t handle, const void* model) {
     // after this flush's commit pass is committed by the next flush.
     const std::uint32_t marks =
         g_rwMarkDirtyCount[handle & 0xFFFF].load(std::memory_order_acquire);
-    const bool committed = marks != g_rwSkinMarkSeen[handle] ||
+    const bool committed = !g_skinnedSurfaceRebuildHooked ||
+                           marks != g_rwSkinMarkSeen[handle] ||
                            g_rwSkinMarkSeen[handle] != g_rwSkinMarkSeenPrev[handle];
     g_rwSkinMarkSeenPrev[handle] = g_rwSkinMarkSeen[handle];
     g_rwSkinMarkSeen[handle] = marks;
@@ -11827,6 +11849,18 @@ bool InstallSourceLevelHooks() {
         Log("Unable to replace the render-model MarkDirty vtable slots; "
             "source-level transforms were not installed.");
         return false;
+    }
+    if (&layout == &kSteamLayout) {
+        const std::uintptr_t rebuildTarget = g_executableBase + kSteamSkinnedSurfaceRebuildRva;
+        g_originalSkinnedSurfaceRebuild =
+            reinterpret_cast<SkinnedSurfaceRebuildFn>(rebuildTarget);
+        g_skinnedSurfaceRebuildHooked = ReplaceVtableSlot(
+            g_executableBase + layout.skinnedModelVtable.rva + kSkinnedSurfaceRebuildSlot,
+            rebuildTarget, reinterpret_cast<const void*>(&HookSkinnedSurfaceRebuild));
+        if (!g_skinnedSurfaceRebuildHooked) {
+            Log("Skinned surface rebuild slot (vtbl+0xB8) is not 0x25ED30; the "
+                "render-world export walks every skinned model each build.");
+        }
     }
     // Writes are enabled before the flush slot goes live so the first flush
     // already sees a consistent configuration.
