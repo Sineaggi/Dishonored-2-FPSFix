@@ -9781,6 +9781,10 @@ bool InstallViewParmSetupHook() {
 // ---------------------------------------------------------------------------
 constexpr std::uintptr_t kSteamModelMatricesRva = 0x340410;
 constexpr std::uintptr_t kSteamGatherMatricesReturnRva = 0x31B7D0;
+// 0x319BB0 (from 0x351630) builds a model's MV/MVP into locals and hands the
+// MVP to the draw parameters (0x31A0A0, or rows into ctx+0x123F8.. via
+// 0x10B310); the model's +0x120/+0x1A0 are not touched.
+constexpr std::uintptr_t kSteamDrawMatricesReturnRva = 0x319C33;
 constexpr unsigned char kSteamModelMatricesBytes[14] = {
     0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x55, 0x57, 0x41, 0x56};
 using ModelMatricesFn = void(__fastcall*)(void*, void*, void*, void*, float, float, float);
@@ -9796,6 +9800,31 @@ std::unique_ptr<DrawnStamp[]> g_drawnStamps;  // per handle, kRenderWorldExportM
 std::atomic<std::uint64_t> g_drawnStamped{0};
 std::atomic<std::uint64_t> g_drawnStampedMain{0};
 std::atomic<std::uint64_t> g_drawnRewritten{0};  // second view in the same serial
+
+// The matrices 0x319BB0 built for a model's draw, per handle; last writer
+// wins, guarded by a tiny spin lock since draws run on job threads.
+struct DrawMatrices {
+    std::atomic<std::uint32_t> lock{0};
+    const void* model = nullptr;
+    const void* view = nullptr;
+    std::uint32_t serial = 0;
+    std::uint32_t writes = 0;  // calls for this model in that serial
+    float mv[16];
+    float mvp[16];
+    float args[3];  // 0x340410's float stack arguments 5..7 (projection inputs)
+};
+std::unique_ptr<DrawMatrices[]> g_drawMatrices;  // per handle
+std::atomic<std::uint64_t> g_drawCalls{0};
+std::atomic<std::uint64_t> g_drawCallsMain{0};
+std::atomic<std::uint64_t> g_drawCallsRepeat{0};  // same model again in the same serial
+std::atomic<std::uint64_t> g_drawCallsOtherSite{0};
+std::atomic<const void*> g_drawLastOtherView{nullptr};
+
+void LockDrawMatrices(DrawMatrices& entry) {
+    while (entry.lock.exchange(1, std::memory_order_acquire) != 0) {
+        YieldProcessor();
+    }
+}
 
 extern "C" void __fastcall HookModelMatrices(void* mv, void* mvp, void* model, void* view,
                                              float a5, float a6, float a7) {
@@ -9823,6 +9852,38 @@ extern "C" void __fastcall HookModelMatrices(void* mv, void* mvp, void* model, v
         }
     }
     g_originalModelMatrices(mv, mvp, model, view, a5, a6, a7);
+    const std::uintptr_t site =
+        reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - g_executableBase;
+    if (site == kSteamDrawMatricesReturnRva && model != nullptr) {
+        std::uint16_t handle = 0;
+        memcpy(&handle, static_cast<const unsigned char*>(model) + kRenderModelHandleOffset,
+               sizeof(handle));
+        DrawMatrices& entry = g_drawMatrices[handle];
+        const std::uint32_t serial = g_drawSerial.load(std::memory_order_acquire);
+        LockDrawMatrices(entry);
+        const bool repeat = entry.model == model && entry.serial == serial;
+        entry.writes = repeat ? entry.writes + 1 : 1;
+        entry.model = model;
+        entry.view = view;
+        entry.serial = serial;
+        memcpy(entry.mv, mv, sizeof(entry.mv));
+        memcpy(entry.mvp, mvp, sizeof(entry.mvp));
+        entry.args[0] = a5;
+        entry.args[1] = a6;
+        entry.args[2] = a7;
+        entry.lock.store(0, std::memory_order_release);
+        g_drawCalls.fetch_add(1, std::memory_order_relaxed);
+        if (view == g_mainViewDef.load(std::memory_order_relaxed)) {
+            g_drawCallsMain.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_drawLastOtherView.store(view, std::memory_order_relaxed);
+        }
+        if (repeat) {
+            g_drawCallsRepeat.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else if (site != kSteamGatherMatricesReturnRva) {
+        g_drawCallsOtherSite.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 bool InstallModelMatricesHook() {
@@ -9835,6 +9896,7 @@ bool InstallModelMatricesHook() {
         return false;
     }
     g_drawnStamps.reset(new DrawnStamp[kRenderWorldExportMaxHandles]);
+    g_drawMatrices.reset(new DrawMatrices[kRenderWorldExportMaxHandles]);
     auto* trampoline = static_cast<unsigned char*>(
         VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
     if (trampoline == nullptr) {
@@ -11277,6 +11339,14 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_drawnStamped.load()),
                     static_cast<unsigned long long>(g_drawnStampedMain.load()),
                     static_cast<unsigned long long>(g_drawnRewritten.load()));
+                Log("RenderWorldExport draw matrices (since start): 0x319BB0 builds %llu, "
+                    "main view %llu (last other view %p, main %p), same model again in "
+                    "a frame %llu, calls from other sites %llu.",
+                    static_cast<unsigned long long>(g_drawCalls.load()),
+                    static_cast<unsigned long long>(g_drawCallsMain.load()),
+                    g_drawLastOtherView.load(), g_mainViewDef.load(),
+                    static_cast<unsigned long long>(g_drawCallsRepeat.load()),
+                    static_cast<unsigned long long>(g_drawCallsOtherSite.load()));
             }
             std::array<std::uint64_t, 8> classes{};
             for (std::uint32_t handle = 0; handle < g_rwSnapshot.handleCount; ++handle) {
@@ -16086,6 +16156,39 @@ extern "C" __declspec(dllexport) bool D2RW_ReadDrawnView(const void* model, std:
     out4[2] = stamp.writes.load(std::memory_order_relaxed);
     out4[3] = 0;
     return true;
+}
+
+// The MV/MVP the draw path 0x319BB0 last built for a model (bit-exact what
+// that draw's parameters got): out32[0..15] MV, [16..31] MVP, same layout as
+// D2RWModel::world. out4[0] = 1 when built for the main view, out4[1] = flush
+// serial (low 32 bits of D2RWViewParms::flushSerial; equal = this frame),
+// out4[2] = builds for this model in that serial, out4[3] = reserved (0).
+// False if never built.
+extern "C" __declspec(dllexport) bool D2RW_ReadDrawMatrices(const void* model, float* out32,
+                                                            std::uint32_t* out4) {
+    if (model == nullptr || out32 == nullptr || out4 == nullptr || !g_drawMatrices) {
+        return false;
+    }
+    std::uint16_t handle = 0;
+    __try {
+        memcpy(&handle, static_cast<const unsigned char*>(model) + kRenderModelHandleOffset,
+               sizeof(handle));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    DrawMatrices& entry = g_drawMatrices[handle];
+    LockDrawMatrices(entry);
+    const bool found = entry.model == model;
+    if (found) {
+        memcpy(out32, entry.mv, sizeof(entry.mv));
+        memcpy(out32 + 16, entry.mvp, sizeof(entry.mvp));
+        out4[0] = entry.view == g_mainViewDef.load(std::memory_order_relaxed) ? 1u : 0u;
+        out4[1] = entry.serial;
+        out4[2] = entry.writes;
+        out4[3] = 0;
+    }
+    entry.lock.store(0, std::memory_order_release);
+    return found;
 }
 
 // A global parameter index (D2RWViewParms::envIndex, material blocks) -> its
