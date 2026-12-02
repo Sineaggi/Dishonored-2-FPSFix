@@ -9359,11 +9359,10 @@ struct D2RWSurface {
     std::uint32_t declId;     // into the snapshot's vertex declarations, 0xFFFFFFFF unknown
     std::uint32_t firstStream;
     std::uint32_t streamCount;
-    // Skinned: the surface's joint (mtxOffset). Decls with SKININDICES and a
-    // material with +0x4A bit 0/1 (useSkinning/useSkinning8, bits 16/17 of
-    // materialFlags) blend per vertex from here; other decls (9/10/11) are
-    // rigid: the whole surface follows joint[jointOffset]. kD2RWJointNone =
-    // cloth, already posed in model space: use the vertices as they are.
+    // Skinned: the surface's first joint (mtxOffset); decls with SKININDICES
+    // (3, 4, 9, 10, 7) blend per vertex from here (material +0x4A bit 0/1 =
+    // useSkinning/useSkinning8, bits 16/17 of materialFlags). kD2RWJointNone =
+    // cloth (decl 11), already posed in model space: use the vertices as is.
     std::uint32_t jointOffset;
     std::uint32_t materialFlags;  // material bytes +0x48..+0x4B; bit 28 (+0x4B bit 4) = alpha test, ref 0.5
 };
@@ -9376,7 +9375,8 @@ struct D2RWStream {
     std::uint32_t stride;
 };
 
-// The engine's 13 vertex declarations (0x2D0DC0); the id is u16 at decl+0x12.
+// The engine's 13 vertex declaration element lists (0x2D0DC0) in construction
+// order; kD2VertexDecls maps engine ids (u16 at decl+0x12) to them.
 struct D2RWVertexElement {
     const char* semantic;  // "VERTEX_POSITION", "VERTEX_SKININDICES", ...
     std::uint8_t semanticIndex;
@@ -9451,10 +9451,15 @@ constexpr D2RWVertexElement kD2Decl12[] = {
     D2RW_E("VERTEX_TEXCOORD", 4, 10, 48, 0), D2RW_E("VERTEX_TEXCOORD", 5, 10, 56, 0)};
 #undef D2RW_E
 #define D2RW_D(table) {static_cast<std::uint32_t>(std::size(table)), 0, table}
+// Indexed by engine id. kD2DeclN above are the engine's element lists in
+// construction order (manager+0x138+0x10*k); 0x2D0DC0 gives decl i the list
+// k = [0, 1, 4, 5, 7, 10, 11, 12, 2, 6, 8, 9, 3][i] through jump tables.
+// 3/4/9/10 skinned (4/8 bones, single/split), 8 static world split, 11 cloth
+// (POSITION1 = previous position).
 constexpr D2RWVertexDecl kD2VertexDecls[] = {
-    D2RW_D(kD2Decl0), D2RW_D(kD2Decl1), D2RW_D(kD2Decl2), D2RW_D(kD2Decl3), D2RW_D(kD2Decl4),
-    D2RW_D(kD2Decl5), D2RW_D(kD2Decl6), D2RW_D(kD2Decl7), D2RW_D(kD2Decl8), D2RW_D(kD2Decl9),
-    D2RW_D(kD2Decl10), D2RW_D(kD2Decl11), D2RW_D(kD2Decl12)};
+    D2RW_D(kD2Decl0), D2RW_D(kD2Decl1), D2RW_D(kD2Decl4), D2RW_D(kD2Decl5), D2RW_D(kD2Decl7),
+    D2RW_D(kD2Decl10), D2RW_D(kD2Decl11), D2RW_D(kD2Decl12), D2RW_D(kD2Decl2), D2RW_D(kD2Decl6),
+    D2RW_D(kD2Decl8), D2RW_D(kD2Decl9), D2RW_D(kD2Decl3)};
 #undef D2RW_D
 
 struct D2RWSnapshot {
