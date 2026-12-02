@@ -9978,7 +9978,7 @@ struct D2RWDrawOwner {
     std::uint32_t flushSerial;    // newest flush serial when the draw was recorded
     std::uint32_t viewSerial;     // kind 1: main-view serial its matrices were built for, else 0
     std::uint32_t entry;          // kind 2: draw entry index (model+0x228 table)
-    std::uint32_t firstInstance;  // kind 2: first instance index (instance stream offset / stride), 0xFFFFFFFF unknown
+    std::uint32_t firstInstance;  // kind 2: instanceBufferIndex position of instance 0 (u16 item+4 + list base)
     std::uint32_t instanceCount;  // kind 2
 };
 static_assert(sizeof(D2RWDrawOwner) == 48, "D2RWDrawOwner layout");
@@ -10094,24 +10094,12 @@ constexpr unsigned char kSteamStaticDrawSiteBytes[9] = {
 std::atomic<std::uint64_t> g_staticOwnerSets{0};
 std::atomic<std::uint64_t> g_staticOwnerNoInstanceSlot{0};
 
-// The per-instance stream is the slot bound to the model's own instance
-// arkBuffer (embedded at model+0x140 or +0x1D0, ID3D11Buffer* at +0);
-// firstInstance = its byte offset / stride. 0xFFFFFFFF when not found.
-std::uint32_t StaticFirstInstance(const unsigned char* model, void* const* buffers,
-                                  const std::uint32_t* strides, const std::uint32_t* offsets,
-                                  std::uint32_t streams) {
-    const void* instanceBuffers[2] = {ReadAt<const void*>(model, 0x140),
-                                      ReadAt<const void*>(model, 0x1D0)};
-    for (std::uint32_t slot = 0; slot < streams && slot < 16; ++slot) {
-        if (buffers[slot] != nullptr &&
-            (buffers[slot] == instanceBuffers[0] || buffers[slot] == instanceBuffers[1]) &&
-            strides[slot] != 0) {
-            return offsets[slot] / strides[slot];
-        }
-    }
-    return 0xFFFFFFFFu;
-}
-
+// The static world feeds instances by SV_InstanceID + instanceBufferOffset
+// (param handle exe+0x229A798), set per item at 0x2A1ECE to u16 [item+4] +
+// [rbp+40h], where [rbp+40h] is this list's base in instanceBufferIndex (the
+// model+0x140 arkBuffer's write offset when 0x2A1BE0 appended the list,
+// 0x2A1CA1). Instance k of the draw is instanceBuffer[instanceBufferIndex[
+// firstInstance + k]].
 void SetStaticDrawOwnerUnguarded(const unsigned char* frame, void* const* buffers,
                                  const std::uint32_t* strides, const std::uint32_t* offsets) {
     const auto* cursor = ReadAt<const unsigned char* const*>(frame, 0x30);
@@ -10126,13 +10114,14 @@ void SetStaticDrawOwnerUnguarded(const unsigned char* frame, void* const* buffer
     owner.viewSerial = 0;
     owner.entry = item != nullptr ? ReadAt<std::uint16_t>(item, 0) : 0;
     owner.instanceCount = ReadAt<std::uint32_t>(frame, 0x3C);
-    const auto* model = static_cast<const unsigned char*>(owner.model);
-    owner.firstInstance =
-        model != nullptr && buffers != nullptr && strides != nullptr && offsets != nullptr
-            ? StaticFirstInstance(model, buffers, strides, offsets,
-                                  ReadAt<std::uint32_t>(frame, 0x38))
-            : 0xFFFFFFFFu;
-    if (owner.firstInstance == 0xFFFFFFFFu) {
+    (void)buffers;
+    (void)strides;
+    (void)offsets;
+    if (item != nullptr) {
+        owner.firstInstance =
+            ReadAt<std::uint16_t>(item, 4) + ReadAt<std::uint32_t>(frame, 0x40);
+    } else {
+        owner.firstInstance = 0xFFFFFFFFu;
         g_staticOwnerNoInstanceSlot.fetch_add(1, std::memory_order_relaxed);
     }
     t_drawOwnerSet = true;
@@ -11671,8 +11660,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_drawnStampedMain.load()),
                     static_cast<unsigned long long>(g_drawnRewritten.load()));
                 Log("RenderWorldExport draw owners (since start): model surface draws "
-                    "tagged %llu, static-world batches tagged %llu (no instance stream "
-                    "found %llu).",
+                    "tagged %llu, static-world batches tagged %llu (no item %llu).",
                     static_cast<unsigned long long>(g_drawOwnerSets.load()),
                     static_cast<unsigned long long>(g_staticOwnerSets.load()),
                     static_cast<unsigned long long>(g_staticOwnerNoInstanceSlot.load()));
