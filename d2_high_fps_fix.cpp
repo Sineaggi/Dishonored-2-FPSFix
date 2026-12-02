@@ -18,6 +18,7 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <execution>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -9895,15 +9896,24 @@ struct RwPaletteSlot {
     std::uint8_t state = 0;  // 0 empty, 1 interpolated, 2 CPU pose, 3 held (interpolated pose the engine keeps)
     std::uint32_t hookFrame = 0;  // frameIndex + 1 of the last upload-hook call (0: never)
     std::vector<d2_pose::JointMatrix> rows;
+    // Models the upload hook does not see (not drawn): their own tick
+    // history, interpolated like PrepareSkeletalPose does (same alpha, same
+    // rigidity and continuity checks) but without its shared track table, so
+    // these run in parallel.
+    std::vector<d2_pose::JointMatrix> histPrev;
+    std::vector<d2_pose::JointMatrix> histCur;
+    double histPrevTime = 0.0;
+    double histCurTime = 0.0;
+    bool histValid = false;
+    bool histPair = false;
+    bool worldModel = false;  // depth hack 0: WorldSkeletons applies
 };
 std::vector<RwPaletteSlot> g_rwPaletteSlots;
 std::uint64_t g_rwPaletteEvaluated = 0;
-std::uint64_t g_rwPaletteReused = 0;
 std::uint64_t g_rwPaletteHooked = 0;
 std::unique_ptr<std::atomic<std::uint64_t>[]> g_rwPaletteChecksums;  // per handle
 std::atomic<std::uint64_t> g_rwPaletteUploadMatches{0};
 std::atomic<std::uint64_t> g_rwPaletteUploadMismatches{0};
-std::array<d2_pose::JointMatrix, kMaximumJointCount> g_rwPaletteScratch;
 
 bool SkeletalExportInterpolationEnabled() {
     return RuntimeSkeletalInterpolationEnabled() &&
@@ -9913,13 +9923,18 @@ bool SkeletalExportInterpolationEnabled() {
 }
 
 
+std::vector<std::uint32_t> g_rwPaletteUndrawn;
+PresentationContext g_rwPaletteContext{};
+bool g_rwPaletteContextValid = false;
+
+// Flush thread: checks the model, sizes its slot, and either leaves it to the
+// upload hook (drawn last frame) or queues it for EvaluateUndrawnPalette.
 void BuildSkinPalette(std::uint32_t handle, void* model) {
     const auto* bytes = static_cast<const unsigned char*>(model);
     const std::uint32_t jointCount = ReadAt<std::uint32_t>(bytes, kSkinnedTrueJointCountOffset);
     const std::uint32_t padded =
         ReadAt<std::uint32_t>(bytes, kSkinnedPosePaddedCountOffset) & 0x00FFFFFFU;
     const auto* cpu = ReadAt<const d2_pose::JointMatrix*>(bytes, kSkinnedPoseCpuListOffset);
-    const auto pending = static_cast<signed char>(bytes[kSkinnedPosePendingOffset]);
     if (handle >= g_rwPaletteSlots.size()) {
         g_rwPaletteSlots.resize(static_cast<std::size_t>(handle) + 1);
     }
@@ -9932,62 +9947,95 @@ void BuildSkinPalette(std::uint32_t handle, void* model) {
     const bool sameModel = slot.state != 0 && slot.model == model && slot.cpu == cpu &&
                            slot.jointCount == jointCount && slot.padded == padded;
     D2RWSkinPalette& out = g_rwSkinPalettes[handle];
+    out.jointCount = jointCount;
+    out.paddedJointCount = padded;
     if (sameModel && slot.hookFrame == g_rwSnapshot.frameIndex) {
         // The upload hook ran for it last frame (frameIndex - 1 + 1): it will
         // most likely run again in this frame's render jobs and write the slot
         // there, in parallel. Until it does, frameIndex says last frame.
         ++g_rwPaletteHooked;
         out.rows = slot.rows[0].values;
-        out.jointCount = jointCount;
-        out.paddedJointCount = padded;
         out.frameIndex = g_rwSnapshot.frameIndex - 1;
         out.source = slot.state == 2 ? 2 : 1;
         return;
     }
-    if (!(sameModel && pending <= 0 && slot.state != 1)) {
-        ++g_rwPaletteEvaluated;
-        SkeletalPreparedUpload prepared{};
-        D2_ZONE_BEGIN(zPrepare, "palette: PrepareSkeletalPose");
-        const bool interpolated = SkeletalExportInterpolationEnabled() &&
-                                  PrepareSkeletalPose(model, g_rwPaletteScratch, prepared);
-        D2_ZONE_END(zPrepare);
-        std::uint8_t state = 2;
-        const d2_pose::JointMatrix* source = cpu;
-        if (interpolated) {
-            state = 1;
-            source = g_rwPaletteScratch.data();
-        } else if (sameModel && pending <= 0) {
-            // The last upload was an interpolated pose and the engine has
-            // nothing pending: the GPU keeps it.
-            state = 3;
-            source = nullptr;
-        }
-        D2_ZONE_BEGIN(zCopy, "palette: copy+hash");
-        if (source != nullptr) {
-            slot.rows.assign(source, source + padded);
-        }
+    if (!sameModel) {
+        slot = RwPaletteSlot{};
         slot.model = model;
         slot.cpu = cpu;
         slot.jointCount = jointCount;
         slot.padded = padded;
-        slot.state = state;
-        if (g_rwPaletteChecksums) {
-            g_rwPaletteChecksums[handle].store(
-                interpolated ? HashJointPalette(source, jointCount) : 0,
-                std::memory_order_relaxed);
+        slot.state = 2;
+    }
+    if (slot.rows.size() != padded) {
+        slot.rows.resize(padded);
+    }
+    float depthHack = 0.0f;
+    memcpy(&depthHack, bytes + kRenderModelDepthHackOffset, sizeof(depthHack));
+    slot.worldModel = std::isfinite(depthHack) && std::abs(depthHack) <= 1.0e-6f;
+    out.rows = slot.rows[0].values;
+    out.frameIndex = g_rwSnapshot.frameIndex;
+    g_rwPaletteUndrawn.push_back(handle);
+}
+
+// Any thread, one handle each (std::execution::par from the flush).
+void EvaluateUndrawnPalette(std::uint32_t handle) {
+    RwPaletteSlot& slot = g_rwPaletteSlots[handle];
+    const auto* cpu = static_cast<const d2_pose::JointMatrix*>(slot.cpu);
+    const std::uint32_t joints = slot.jointCount;
+    const std::size_t padded = slot.padded;
+    memcpy(slot.rows.data(), cpu, padded * sizeof(d2_pose::JointMatrix));
+    bool interpolated = false;
+    if (g_rwPaletteContextValid && slot.worldModel && g_interpolateWorldSkeletons &&
+        RuntimeSkeletalInterpolationEnabled()) {
+        const PresentationContext& context = g_rwPaletteContext;
+        if (!slot.histValid || slot.histCur.size() != padded) {
+            slot.histCur.assign(cpu, cpu + padded);
+            slot.histPrev.assign(cpu, cpu + padded);
+            slot.histCurTime = context.simulationTime;
+            slot.histPrevTime = context.simulationTime;
+            slot.histValid = true;
+            slot.histPair = false;
+        } else if (context.simulationTime > slot.histCurTime + kTimeEpsilon) {
+            const double interval = context.simulationTime - slot.histCurTime;
+            const bool changed =
+                memcmp(slot.histCur.data(), cpu, joints * sizeof(d2_pose::JointMatrix)) != 0;
+            bool rigid = true;
+            for (std::uint32_t index = 0; rigid && index < joints; ++index) {
+                rigid = d2_pose::IsRigid(cpu[index]);
+            }
+            if (changed && rigid && interval > kTimeEpsilon &&
+                interval <= kMaximumSkeletalStateInterval * context.intervalScale &&
+                JointPalettesAreContinuous(slot.histCur.data(), cpu, joints)) {
+                slot.histPrev.swap(slot.histCur);
+                slot.histCur.assign(cpu, cpu + padded);
+                slot.histPair = true;
+            } else {
+                slot.histCur.assign(cpu, cpu + padded);
+                slot.histPair = false;
+            }
+            slot.histPrevTime = slot.histCurTime;
+            slot.histCurTime = context.simulationTime;
+        } else if (context.simulationTime < slot.histCurTime - kTimeEpsilon) {
+            slot.histValid = false;  // time went back (load): restart next frame
+            slot.histPair = false;
         }
-        D2_ZONE_END(zCopy);
-    } else {
-        ++g_rwPaletteReused;
-        if (g_rwPaletteChecksums) {
-            g_rwPaletteChecksums[handle].store(0, std::memory_order_relaxed);
+        const double pairInterval = slot.histCurTime - slot.histPrevTime;
+        if (slot.histPair && pairInterval > kTimeEpsilon) {
+            const double alpha =
+                Clamp((context.scaledTime - slot.histPrevTime) / pairInterval, kMinimumAlpha,
+                      kMaximumAlpha);
+            interpolated = d2_pose::InterpolateJointPalettes(
+                slot.histPrev.data(), slot.histCur.data(), joints, alpha, slot.rows.data(),
+                false);
+            if (!interpolated) {
+                memcpy(slot.rows.data(), cpu, padded * sizeof(d2_pose::JointMatrix));
+                slot.histPair = false;
+            }
         }
     }
-    out.rows = slot.rows[0].values;
-    out.jointCount = jointCount;
-    out.paddedJointCount = padded;
-    out.frameIndex = g_rwSnapshot.frameIndex;
-    out.source = slot.state == 2 ? 2 : 1;
+    slot.state = interpolated ? 1 : 2;
+    g_rwSkinPalettes[handle].source = interpolated ? 1 : 2;
 }
 
 // Render jobs, after this frame's flush: the palette the upload hook just
@@ -10839,6 +10887,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwPaletteHandlesLast.clear();
     g_rwSkinPalettes.resize(g_rwModels.size());
     D2_ZONE_BEGIN(zPalettes, "export: skinned palettes");
+    g_rwPaletteUndrawn.clear();
+    g_rwPaletteContextValid = ReadPresentationContext(g_rwPaletteContext);
     for (std::uint32_t handle : g_rwSkinnedHandles) {
         D2RWModel& entry = g_rwModels[handle];
         if (SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
@@ -10846,6 +10896,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             g_rwPaletteHandlesLast.push_back(handle);
         }
     }
+    g_rwPaletteEvaluated += g_rwPaletteUndrawn.size();
+    std::for_each(std::execution::par, g_rwPaletteUndrawn.begin(), g_rwPaletteUndrawn.end(),
+                  [](std::uint32_t handle) { EvaluateUndrawnPalette(handle); });
     D2_ZONE_END(zPalettes);
     const std::uint64_t phaseSkinned = ReadPerformanceCounter();
     D2_ZONE_END(zSkinned);
@@ -10952,16 +11005,10 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<double>(g_rwStats.rigidVisited) /
                         static_cast<double>(g_rwStats.builds),
                     t[4] * toMs, t[5] * toMs);
-                Log("RenderWorldExport palettes: last second %llu evaluated, %llu reused, "
-                    "%llu left to the upload hook; uploads equal to the export %llu, "
-                    "different %llu (since start).",
+                Log("RenderWorldExport palettes: last second %llu evaluated off screen "
+                    "(parallel), %llu left to the upload hook.",
                     static_cast<unsigned long long>(g_rwPaletteEvaluated),
-                    static_cast<unsigned long long>(g_rwPaletteReused),
-                    static_cast<unsigned long long>(g_rwPaletteHooked),
-                    static_cast<unsigned long long>(
-                        g_rwPaletteUploadMatches.load(std::memory_order_relaxed)),
-                    static_cast<unsigned long long>(
-                        g_rwPaletteUploadMismatches.load(std::memory_order_relaxed)));
+                    static_cast<unsigned long long>(g_rwPaletteHooked));
             }
             std::array<std::uint64_t, 8> classes{};
             for (std::uint32_t handle = 0; handle < g_rwSnapshot.handleCount; ++handle) {
@@ -11186,7 +11233,6 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             }
             g_rwStats = {};
             g_rwPaletteEvaluated = 0;
-            g_rwPaletteReused = 0;
             g_rwPaletteHooked = 0;
             g_rwStats.lastLog = buildEnd;
         }
