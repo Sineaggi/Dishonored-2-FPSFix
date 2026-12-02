@@ -7482,7 +7482,7 @@ std::uintptr_t AlignUp(std::uintptr_t value, std::uintptr_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
-void* AllocateRelayNear(std::uintptr_t callsite) {
+void* AllocateExecutableInRange(std::uintptr_t lowest, std::uintptr_t highest) {
     SYSTEM_INFO systemInfo{};
     GetSystemInfo(&systemInfo);
     const std::uintptr_t allocationGranularity = systemInfo.dwAllocationGranularity;
@@ -7490,9 +7490,8 @@ void* AllocateRelayNear(std::uintptr_t callsite) {
         reinterpret_cast<std::uintptr_t>(systemInfo.lpMinimumApplicationAddress);
     const std::uintptr_t systemMaximum =
         reinterpret_cast<std::uintptr_t>(systemInfo.lpMaximumApplicationAddress);
-    const std::uintptr_t reach = 0x70000000ULL;
-    const std::uintptr_t minimum = std::max(systemMinimum, callsite > reach ? callsite - reach : 0);
-    const std::uintptr_t maximum = std::min(systemMaximum, callsite + reach);
+    const std::uintptr_t minimum = std::max(systemMinimum, lowest);
+    const std::uintptr_t maximum = std::min(systemMaximum, highest);
 
     std::uintptr_t cursor = minimum;
     while (cursor < maximum) {
@@ -7520,6 +7519,22 @@ void* AllocateRelayNear(std::uintptr_t callsite) {
         cursor = regionEnd;
     }
     return nullptr;
+}
+
+void* AllocateRelayNear(std::uintptr_t callsite) {
+    const std::uintptr_t reach = 0x70000000ULL;
+    return AllocateExecutableInRange(callsite > reach ? callsite - reach : 0, callsite + reach);
+}
+
+// SizeOfImage of the main executable (0 if the headers do not parse).
+std::uintptr_t ExecutableImageSize() {
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_executableBase);
+    if (dos == nullptr || dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return 0;
+    }
+    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS64*>(
+        g_executableBase + static_cast<std::uintptr_t>(dos->e_lfanew));
+    return headers->Signature == IMAGE_NT_SIGNATURE ? headers->OptionalHeader.SizeOfImage : 0;
 }
 
 void WriteAbsoluteIndirectJump(unsigned char* destination, const void* target) {
@@ -10255,58 +10270,130 @@ bool InstallStaticDrawOwnerHook() {
         Log("Static draw-owner hook not installed: 0x2A23B1 does not match this build.");
         return false;
     }
-    auto* stub = static_cast<unsigned char*>(
-        AllocateRelayNear(reinterpret_cast<std::uintptr_t>(site)));
-    if (stub == nullptr) {
-        Log("Static draw-owner hook not installed: no memory near the site.");
+    // The stub makes the D3D call itself, so it is a real frame on the
+    // stack while D3D, ReShade and Luma run: it must have unwind data or any
+    // exception dispatch or stack walk from inside the draw (a C++ throw that
+    // a caller above would catch, a back trace) unwinds through garbage and
+    // ends in terminate. So it gets a RUNTIME_FUNCTION in a dynamic function
+    // table based at the executable's image base: its own one-code prologue
+    // (sub rsp,50h), chained to the RUNTIME_FUNCTION that covers the site in
+    // 0x2A1BE0, so unwinding continues exactly as from the original call. The
+    // stub must lie above the image base (RVAs are unsigned 32-bit) and
+    // within rel32 of the site.
+    DWORD64 siteImageBase = 0;
+    PRUNTIME_FUNCTION siteFunction = RtlLookupFunctionEntry(
+        reinterpret_cast<DWORD64>(site), &siteImageBase, nullptr);
+    if (siteFunction == nullptr || siteImageBase != g_executableBase) {
+        Log("Static draw-owner hook not installed: no unwind entry for 0x2A23B1.");
         return false;
     }
-    // At the site rsp is 16-aligned (just before a call). Four pushes and a
-    // 0x20 shadow keep it aligned for our calls.
-    const unsigned char code[] = {
-        0x50,                                // push rax
-        0x52,                                // push rdx
-        0x41, 0x50,                          // push r8
-        0x41, 0x51,                          // push r9
-        0x48, 0x83, 0xEC, 0x20,              // sub rsp,20h
-        0x48, 0x89, 0xE9,                    // mov rcx,rbp
-        0x4C, 0x89, 0xE2,                    // mov rdx,r12 (vertex buffers array)
-        0x4D, 0x89, 0xF0,                    // mov r8,r14  (strides array)
-        0x49, 0x89, 0xF1,                    // mov r9,rsi  (offsets array)
-        0xFF, 0x15, 0, 0, 0, 0,              // call [rip+setOwner]      (patched)
-        0x48, 0x83, 0xC4, 0x20,              // add rsp,20h
-        0x41, 0x59,                          // pop r9
-        0x41, 0x58,                          // pop r8
-        0x5A,                                // pop rdx
-        0x58,                                // pop rax
-        0x48, 0x8B, 0xCF,                    // mov rcx,rdi
-        0xFF, 0x90, 0xA0, 0x00, 0x00, 0x00,  // call [rax+0A0h]  (DrawIndexedInstanced)
-        0x48, 0x83, 0xEC, 0x20,              // sub rsp,20h
-        0xFF, 0x15, 0, 0, 0, 0,              // call [rip+clearOwner]    (patched)
-        0x48, 0x83, 0xC4, 0x20,              // add rsp,20h
-        0xFF, 0x25, 0, 0, 0, 0,              // jmp [rip+0]
-        0, 0, 0, 0, 0, 0, 0, 0,              // -> site + 9
+    const std::uintptr_t imageSize = ExecutableImageSize();
+    if (imageSize == 0) {
+        return false;
+    }
+    auto* stub = static_cast<unsigned char*>(AllocateExecutableInRange(
+        g_executableBase + imageSize,
+        reinterpret_cast<std::uintptr_t>(site) + 0x70000000ULL));
+    if (stub == nullptr) {
+        Log("Static draw-owner hook not installed: no memory above the image near the site.");
+        return false;
+    }
+    // Frame: rsp = S (16-aligned, the site's rsp) - 50h for the whole body.
+    // [rsp+00h..1Fh] shadow, [rsp+20h]/[rsp+28h] the draw's stack args
+    // (copied from [S+20h]/[S+28h]), [rsp+30h..4Fh] saved rax/rdx/r8/r9.
+    std::vector<unsigned char> code;
+    auto emit = [&code](std::initializer_list<unsigned char> bytes) {
+        code.insert(code.end(), bytes);
     };
-    std::size_t length = sizeof(code);
-    memcpy(stub, code, length);
-    const std::size_t setCall = 22;     // offset of the first FF 15
-    const std::size_t clearCall = 51;   // offset of the second FF 15
-    const std::size_t jumpTarget = 67;  // the 8-byte address after FF 25 00000000
-    static_assert(sizeof(code) == 75, "stub layout");
-    const std::uintptr_t back = reinterpret_cast<std::uintptr_t>(site) + sizeof(kSteamStaticDrawSiteBytes);
-    memcpy(stub + jumpTarget, &back, sizeof(back));
-    // Function pointers stored after the code; rip-relative from each call.
-    const std::size_t setSlot = 80;
-    const std::size_t clearSlot = 88;
+    emit({0x48, 0x83, 0xEC, 0x50});              // sub rsp,50h          (prologue)
+    const std::size_t prologueSize = code.size();
+    emit({0x48, 0x89, 0x44, 0x24, 0x30});        // mov [rsp+30h],rax
+    emit({0x48, 0x89, 0x54, 0x24, 0x38});        // mov [rsp+38h],rdx
+    emit({0x4C, 0x89, 0x44, 0x24, 0x40});        // mov [rsp+40h],r8
+    emit({0x4C, 0x89, 0x4C, 0x24, 0x48});        // mov [rsp+48h],r9
+    emit({0x48, 0x89, 0xE9});                    // mov rcx,rbp
+    emit({0x4C, 0x89, 0xE2});                    // mov rdx,r12 (vertex buffers array)
+    emit({0x4D, 0x89, 0xF0});                    // mov r8,r14  (strides array)
+    emit({0x49, 0x89, 0xF1});                    // mov r9,rsi  (offsets array)
+    const std::size_t setCall = code.size();
+    emit({0xFF, 0x15, 0, 0, 0, 0});              // call [rip+setOwner]
+    emit({0x48, 0x8B, 0x44, 0x24, 0x70});        // mov rax,[rsp+70h]  ([S+20h])
+    emit({0x48, 0x89, 0x44, 0x24, 0x20});        // mov [rsp+20h],rax
+    emit({0x48, 0x8B, 0x44, 0x24, 0x78});        // mov rax,[rsp+78h]  ([S+28h])
+    emit({0x48, 0x89, 0x44, 0x24, 0x28});        // mov [rsp+28h],rax
+    emit({0x48, 0x8B, 0x44, 0x24, 0x30});        // mov rax,[rsp+30h]
+    emit({0x48, 0x8B, 0x54, 0x24, 0x38});        // mov rdx,[rsp+38h]
+    emit({0x4C, 0x8B, 0x44, 0x24, 0x40});        // mov r8,[rsp+40h]
+    emit({0x4C, 0x8B, 0x4C, 0x24, 0x48});        // mov r9,[rsp+48h]
+    emit({0x48, 0x8B, 0xCF});                    // mov rcx,rdi
+    emit({0xFF, 0x90, 0xA0, 0x00, 0x00, 0x00});  // call [rax+0A0h]  (DrawIndexedInstanced)
+    const std::size_t clearCall = code.size();
+    emit({0xFF, 0x15, 0, 0, 0, 0});              // call [rip+clearOwner]
+    emit({0x48, 0x83, 0xC4, 0x50});              // add rsp,50h
+    // A nop keeps "add rsp; jmp" from reading as an epilogue to the unwinder
+    // (the return from clearOwner lands on the add): there is no return
+    // address at [S], so an epilogue unwind would be wrong; with the nop the
+    // prologue code applies, which is right up to the add.
+    emit({0x90});                                // nop
+    const std::size_t backJump = code.size();
+    emit({0xFF, 0x25, 0, 0, 0, 0});              // jmp [rip+backSlot]
+    const std::size_t codeSize = code.size();
+    const std::size_t setSlot = AlignUp(codeSize, 8);
+    const std::size_t clearSlot = setSlot + 8;
+    const std::size_t backSlot = clearSlot + 8;
+    const std::size_t unwindOffset = backSlot + 8;  // UNWIND_INFO: DWORD aligned
+    const auto ripDisp = [](std::size_t slot, std::size_t instruction) {
+        return static_cast<std::int32_t>(slot - (instruction + 6));
+    };
+    const std::int32_t setDisp = ripDisp(setSlot, setCall);
+    const std::int32_t clearDisp = ripDisp(clearSlot, clearCall);
+    const std::int32_t backDisp = ripDisp(backSlot, backJump);
+    memcpy(code.data() + setCall + 2, &setDisp, sizeof(setDisp));
+    memcpy(code.data() + clearCall + 2, &clearDisp, sizeof(clearDisp));
+    memcpy(code.data() + backJump + 2, &backDisp, sizeof(backDisp));
+    memcpy(stub, code.data(), codeSize);
     const std::uintptr_t setAddress = reinterpret_cast<std::uintptr_t>(&SetStaticDrawOwner);
     const std::uintptr_t clearAddress = reinterpret_cast<std::uintptr_t>(&ClearStaticDrawOwner);
+    const std::uintptr_t back = reinterpret_cast<std::uintptr_t>(site) + sizeof(kSteamStaticDrawSiteBytes);
     memcpy(stub + setSlot, &setAddress, sizeof(setAddress));
     memcpy(stub + clearSlot, &clearAddress, sizeof(clearAddress));
-    const std::int32_t setDisp = static_cast<std::int32_t>(setSlot - (setCall + 6));
-    const std::int32_t clearDisp = static_cast<std::int32_t>(clearSlot - (clearCall + 6));
-    memcpy(stub + setCall + 2, &setDisp, sizeof(setDisp));
-    memcpy(stub + clearCall + 2, &clearDisp, sizeof(clearDisp));
-    FlushInstructionCache(GetCurrentProcess(), stub, 0x100);
+    memcpy(stub + backSlot, &back, sizeof(back));
+
+    // UNWIND_INFO v1, UNW_FLAG_CHAININFO, one code (UWOP_ALLOC_SMALL 50h at
+    // the end of the prologue), padded to an even code count, then the
+    // chained RUNTIME_FUNCTION (the site's, RVAs relative to the image base).
+    unsigned char* unwind = stub + unwindOffset;
+    unwind[0] = static_cast<unsigned char>(1 | (UNW_FLAG_CHAININFO << 3));
+    unwind[1] = static_cast<unsigned char>(prologueSize);
+    unwind[2] = 1;  // CountOfCodes
+    unwind[3] = 0;  // no frame register
+    unwind[4] = static_cast<unsigned char>(prologueSize);  // CodeOffset
+    unwind[5] = static_cast<unsigned char>(2 | (((0x50 / 8) - 1) << 4));  // UWOP_ALLOC_SMALL
+    unwind[6] = 0;  // padding slot
+    unwind[7] = 0;
+    memcpy(unwind + 8, siteFunction, sizeof(RUNTIME_FUNCTION));
+    const std::size_t tableOffset = unwindOffset + 8 + sizeof(RUNTIME_FUNCTION);
+    auto* table = reinterpret_cast<RUNTIME_FUNCTION*>(stub + tableOffset);
+    const std::uintptr_t stubRva = reinterpret_cast<std::uintptr_t>(stub) - g_executableBase;
+    table->BeginAddress = static_cast<DWORD>(stubRva);
+    table->EndAddress = static_cast<DWORD>(stubRva + codeSize);
+    table->UnwindData = static_cast<DWORD>(stubRva + unwindOffset);
+    FlushInstructionCache(GetCurrentProcess(), stub, 0x200);
+    if (!RtlAddFunctionTable(table, 1, g_executableBase)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        Log("Static draw-owner hook not installed: RtlAddFunctionTable failed.");
+        return false;
+    }
+    // Verify the unwinder resolves the stub to our entry before patching.
+    DWORD64 checkBase = 0;
+    if (RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(stub + prologueSize + 1), &checkBase,
+                               nullptr) != table ||
+        checkBase != g_executableBase) {
+        RtlDeleteFunctionTable(table);
+        VirtualFree(stub, 0, MEM_RELEASE);
+        Log("Static draw-owner hook not installed: the stub's unwind entry did not resolve.");
+        return false;
+    }
 
     unsigned char patch[sizeof(kSteamStaticDrawSiteBytes)];
     memset(patch, 0x90, sizeof(patch));
@@ -10328,8 +10415,7 @@ bool InstallStaticDrawOwnerHook() {
     FlushInstructionCache(GetCurrentProcess(), site, sizeof(patch));
     DWORD ignored = 0;
     VirtualProtect(site, sizeof(patch), oldProtection, &ignored);
-    (void)length;
-    Log("Installed the static draw-owner hook at RVA 0x2A23B1.");
+    Log("Installed the static draw-owner hook at RVA 0x2A23B1 (stub has unwind data).");
     return true;
 }
 
