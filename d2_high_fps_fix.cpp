@@ -5394,6 +5394,8 @@ void HookRenderModelGpuCopyBody(
     }
 }
 
+void CompareUploadWithExport(const void* renderModel, std::uint64_t outputChecksum);
+
 bool SkinnedPoseUploaded(std::uint64_t result) {
     return g_layout->skinnedPoseUploadReturnsByte ? (result & 0xFFU) != 0
                                                   : result != 0;
