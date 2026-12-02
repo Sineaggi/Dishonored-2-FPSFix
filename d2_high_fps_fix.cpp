@@ -18,6 +18,7 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -5457,6 +5458,7 @@ std::uint64_t HookSkinnedPoseUploadBody(
 
         if (SkinnedPoseUploaded(result)) {
             RecordSkeletalUpload(prepared);
+            CompareUploadWithExport(renderModel, prepared.outputChecksum);
             if (forced) {
                 g_skeletalDiagnostics.forcedUploads.fetch_add(
                     1, std::memory_order_relaxed);
@@ -9515,7 +9517,24 @@ struct D2RWSnapshot {
     const struct D2RWViewParms* viewParms;   // seqlocked, see D2RW_GetViewParms
     // Extension 2 (bit 1): per model, the inputs 0x340410 uses to build MV/MVP.
     const struct D2RWModelDraw* modelDraw;   // parallel to models
+    // Extension 3 (bit 2): per skinned model, the joint palette the pose
+    // upload (0x25F930) would send this frame, drawn or not.
+    const struct D2RWSkinPalette* skinPalettes;  // parallel to models
 };
+// rows: paddedJointCount idJointMat (12 floats each: the 3x4 matrix
+// row-major, translation at [3], [7], [11]), as at +0x1FF8. Produced at the
+// flush for every alive skinned model with the same PrepareSkeletalPose
+// evaluation and presentation context the upload hook uses; jointCpu when
+// interpolation does not apply. Valid until the next build.
+struct D2RWSkinPalette {
+    const float* rows;           // null: no palette (not skinned, or rejected)
+    std::uint32_t jointCount;    // +0x1FE0
+    std::uint32_t paddedJointCount;  // (jointCount + 7) & ~7
+    std::uint32_t frameIndex;    // D2RWSnapshot::frameIndex
+    std::uint8_t source;         // 1 interpolated, 2 jointCpu
+    std::uint8_t reserved[3];
+};
+static_assert(sizeof(D2RWSkinPalette) == 24, "D2RWSkinPalette layout");
 // Per model, read when it is added or moves (render-model fields; 0x340410):
 // mv = V(view+0x7450) x world, mvp = P(view+0x7390) x mv, float SSE, row-major
 // rows ((a.y*B1 + a.x*B0) + a.z*B2) + a.w*B3 (0x10AD80), unless drawFlags
@@ -9835,6 +9854,72 @@ void NoteModelDraw(std::uint32_t handle, const unsigned char* bytes) {
     draw.projScale = ReadAt<float>(bytes, 0x18B4);
     memcpy(draw.origin, bytes + 0x1860, sizeof(draw.origin));
 }
+// Skinned palettes (extension bit 2). Flush thread only, except the
+// checksums, which the upload hook compares against (render jobs run after
+// the flush and finish before the next one).
+std::vector<D2RWSkinPalette> g_rwSkinPalettes;
+std::vector<std::uint32_t> g_rwPaletteHandlesLast;
+std::vector<d2_pose::JointMatrix> g_rwPalettePool;
+std::vector<std::size_t> g_rwPaletteOffsets;  // per handle, into the pool
+std::unique_ptr<std::atomic<std::uint64_t>[]> g_rwPaletteChecksums;  // per handle
+std::atomic<std::uint64_t> g_rwPaletteUploadMatches{0};
+std::atomic<std::uint64_t> g_rwPaletteUploadMismatches{0};
+std::array<d2_pose::JointMatrix, kMaximumJointCount> g_rwPaletteScratch;
+
+bool SkeletalExportInterpolationEnabled() {
+    return RuntimeSkeletalInterpolationEnabled() &&
+           (g_interpolateWorldSkeletons || g_interpolateFirstPersonSkeletons ||
+            g_interpolateCinematicSkeletons) &&
+           g_skinnedPoseUploadTrampoline != nullptr;
+}
+
+
+void BuildSkinPalette(std::uint32_t handle, void* model) {
+    const auto* bytes = static_cast<const unsigned char*>(model);
+    const std::uint32_t jointCount = ReadAt<std::uint32_t>(bytes, kSkinnedTrueJointCountOffset);
+    const std::uint32_t padded =
+        ReadAt<std::uint32_t>(bytes, kSkinnedPosePaddedCountOffset) & 0x00FFFFFFU;
+    const auto* cpu = ReadAt<const d2_pose::JointMatrix*>(bytes, kSkinnedPoseCpuListOffset);
+    if (cpu == nullptr || jointCount == 0 || jointCount > kMaximumJointCount ||
+        padded != ((jointCount + 7U) & ~7U) || padded > kMaximumJointCount) {
+        return;
+    }
+    SkeletalPreparedUpload prepared{};
+    const bool interpolated = SkeletalExportInterpolationEnabled() &&
+                              PrepareSkeletalPose(model, g_rwPaletteScratch, prepared);
+    const d2_pose::JointMatrix* source = interpolated ? g_rwPaletteScratch.data() : cpu;
+    const std::size_t offset = g_rwPalettePool.size();
+    g_rwPalettePool.insert(g_rwPalettePool.end(), source, source + padded);
+    g_rwPaletteOffsets[handle] = offset;
+    D2RWSkinPalette& out = g_rwSkinPalettes[handle];
+    out.jointCount = jointCount;
+    out.paddedJointCount = padded;
+    out.frameIndex = g_rwSnapshot.frameIndex;
+    out.source = interpolated ? 1 : 2;
+    if (g_rwPaletteChecksums) {
+        g_rwPaletteChecksums[handle].store(
+            interpolated ? HashJointPalette(source, jointCount) : 0,
+            std::memory_order_relaxed);
+    }
+}
+
+// Upload hook: does the palette it just sent equal the one exported at the
+// flush? Counts only; logged with the export stats.
+void CompareUploadWithExport(const void* renderModel, std::uint64_t outputChecksum) {
+    if (!g_rwPaletteChecksums || renderModel == nullptr) {
+        return;
+    }
+    std::uint16_t handle = 0;
+    memcpy(&handle, static_cast<const unsigned char*>(renderModel) + kRenderModelHandleOffset,
+           sizeof(handle));
+    const std::uint64_t exported = g_rwPaletteChecksums[handle].load(std::memory_order_relaxed);
+    if (exported == 0) {
+        return;
+    }
+    (exported == outputChecksum ? g_rwPaletteUploadMatches : g_rwPaletteUploadMismatches)
+        .fetch_add(1, std::memory_order_relaxed);
+}
+
 void RefreshModelTimes(std::uint32_t /*handleCount*/) {
     g_rwModelTimes.resize(g_rwModels.size());
     g_rwModelDraw.resize(g_rwModels.size());
@@ -9875,6 +9960,9 @@ void ClearRenderWorldExport() {
     g_rwGeometryChanged.clear();
     g_rwModelTimes.clear();
     g_rwModelDraw.clear();
+    g_rwSkinPalettes.clear();
+    g_rwPalettePool.clear();
+    g_rwPaletteOffsets.clear();
 }
 
 // Flush thread: freed models' slots are marked so the next snapshot reports
@@ -10618,6 +10706,32 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             }
         }
     }
+    // Palettes the pose upload would send this frame (extension bit 2).
+    if (!g_rwPaletteChecksums) {
+        g_rwPaletteChecksums.reset(new std::atomic<std::uint64_t>[kRenderWorldExportMaxHandles]());
+    }
+    for (std::uint32_t handle : g_rwPaletteHandlesLast) {
+        if (handle < kRenderWorldExportMaxHandles) {
+            g_rwPaletteChecksums[handle].store(0, std::memory_order_relaxed);
+        }
+    }
+    g_rwPaletteHandlesLast.clear();
+    g_rwSkinPalettes.assign(g_rwModels.size(), D2RWSkinPalette{});
+    g_rwPaletteOffsets.assign(g_rwModels.size(), 0);
+    g_rwPalettePool.clear();
+    for (std::uint32_t handle : g_rwSkinnedHandles) {
+        D2RWModel& entry = g_rwModels[handle];
+        if (SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
+            BuildSkinPalette(handle, entry.model);
+            g_rwPaletteHandlesLast.push_back(handle);
+        }
+    }
+    for (std::uint32_t handle : g_rwPaletteHandlesLast) {
+        D2RWSkinPalette& out = g_rwSkinPalettes[handle];
+        if (out.paddedJointCount != 0) {
+            out.rows = g_rwPalettePool[g_rwPaletteOffsets[handle]].values;
+        }
+    }
     const std::uint64_t phaseSkinned = ReadPerformanceCounter();
     D2_ZONE_END(zSkinned);
     D2_ZONE_BEGIN(zRigid, "export: rigid");
@@ -10653,9 +10767,11 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwSnapshot.vertexDecls = kD2VertexDecls;
     g_rwSnapshot.vertexDeclCount = static_cast<std::uint32_t>(std::size(kD2VertexDecls));
     RefreshModelTimes(handleCount);
-    g_rwSnapshot.extensions = 3;
+    g_rwSnapshot.extensions = 7;
     g_rwSnapshot.modelTimes = g_rwModelTimes.data();
     g_rwSnapshot.modelDraw = g_rwModelDraw.data();
+    g_rwSkinPalettes.resize(g_rwModels.size());  // removed tail: no palette
+    g_rwSnapshot.skinPalettes = g_rwSkinPalettes.data();
     g_rwSnapshot.viewParms = &g_viewParms;
     MemoryBarrier();
     g_rwSnapshot.sequence = g_rwSnapshot.sequence + 1;  // even: stable
@@ -10721,6 +10837,13 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<double>(g_rwStats.rigidVisited) /
                         static_cast<double>(g_rwStats.builds),
                     t[4] * toMs, t[5] * toMs);
+                Log("RenderWorldExport palettes: %zu joints exported, uploads equal to the "
+                    "export %llu, different %llu (since start).",
+                    g_rwPalettePool.size(),
+                    static_cast<unsigned long long>(
+                        g_rwPaletteUploadMatches.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(
+                        g_rwPaletteUploadMismatches.load(std::memory_order_relaxed)));
             }
             std::array<std::uint64_t, 8> classes{};
             for (std::uint32_t handle = 0; handle < g_rwSnapshot.handleCount; ++handle) {
