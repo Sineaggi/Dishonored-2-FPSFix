@@ -10340,6 +10340,7 @@ void NoteRenderWorldMoved(const SourceWorldView& view, void* model, std::uint16_
     }
     const auto* bytes = static_cast<const unsigned char*>(model);
     NoteModelDraw(handle, bytes);
+    NoteModelTime(handle, bytes);
     if ((entry.flags & kRwMoved) != 0) {
         // A later flush of the same world in this frame (merged into one
         // snapshot) may have re-blended it: keep world equal to what the cull
@@ -10620,21 +10621,10 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     const std::uint64_t phaseSkinned = ReadPerformanceCounter();
     D2_ZONE_END(zSkinned);
     D2_ZONE_BEGIN(zRigid, "export: rigid");
-    // Rigid models: a surface list can be replaced without the model moving.
-    for (std::uint32_t handle = 0; handle < handleCount && handle < g_rwModels.size(); ++handle) {
-        D2RWModel& entry = g_rwModels[handle];
-        if ((entry.flags & (kRwAlive | kRwSkinned)) != kRwAlive ||
-            (entry.flags & kRwGeometryChanged) != 0 || g_layout != &kSteamLayout ||
-            !SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
-            continue;
-        }
-        ++g_rwStats.rigidVisited;
-        NoteModelTime(handle, static_cast<const unsigned char*>(entry.model));
-        if (RefreshModelSurfaces(entry, static_cast<const unsigned char*>(entry.model), handle)) {
-            entry.flags |= kRwGeometryChanged;
-            g_rwGeometryChanged.push_back(handle);
-        }
-    }
+    // Rigid models need no per-build pass: their surface list pointer (+0x1C00)
+    // changes after creation only in the variant switch 0x268B10, which ends
+    // with MarkDirty, so the moves pass above re-reads it (static read of all
+    // +0x1C00 writers; skinned lists are walked above).
     const std::uint64_t phaseRigid = ReadPerformanceCounter();
     D2_ZONE_END(zRigid);
     D2_ZONE_BEGIN(zPublish, "export: compact+publish");
