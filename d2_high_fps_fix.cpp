@@ -10185,7 +10185,6 @@ void EvaluateUndrawnPalette(std::uint32_t handle) {
     const auto* cpu = static_cast<const d2_pose::JointMatrix*>(slot.cpu);
     const std::uint32_t joints = slot.jointCount;
     const std::size_t padded = slot.padded;
-    memcpy(slot.rows.data(), cpu, padded * sizeof(d2_pose::JointMatrix));
     bool interpolated = false;
     if (g_rwPaletteContextValid && slot.worldModel && g_interpolateWorldSkeletons &&
         RuntimeSkeletalInterpolationEnabled()) {
@@ -10201,7 +10200,7 @@ void EvaluateUndrawnPalette(std::uint32_t handle) {
             const double interval = context.simulationTime - slot.histCurTime;
             const bool changed =
                 memcmp(slot.histCur.data(), cpu, joints * sizeof(d2_pose::JointMatrix)) != 0;
-            bool rigid = true;
+            bool rigid = changed;  // only a changed pose can start a pair
             for (std::uint32_t index = 0; rigid && index < joints; ++index) {
                 rigid = d2_pose::IsRigid(cpu[index]);
             }
@@ -10230,10 +10229,16 @@ void EvaluateUndrawnPalette(std::uint32_t handle) {
                 slot.histPrev.data(), slot.histCur.data(), joints, alpha, slot.rows.data(),
                 false);
             if (!interpolated) {
-                memcpy(slot.rows.data(), cpu, padded * sizeof(d2_pose::JointMatrix));
                 slot.histPair = false;
             }
         }
+    }
+    // Interpolation wrote joints [0, joints); the padding (and every row when
+    // not interpolating) is the CPU pose, as the upload would send it.
+    const std::size_t fromCpu = interpolated ? joints : 0;
+    if (padded > fromCpu) {
+        memcpy(slot.rows.data() + fromCpu, cpu + fromCpu,
+               (padded - fromCpu) * sizeof(d2_pose::JointMatrix));
     }
     slot.state = interpolated ? 1 : 2;
     g_rwSkinPalettes[handle].source = interpolated ? 1 : 2;
