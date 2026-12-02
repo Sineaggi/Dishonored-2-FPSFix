@@ -9140,9 +9140,10 @@ void HandleSourceWorldChange(void* world) {
 // alive or removed flag are empty slots.
 // ---------------------------------------------------------------------------
 
-// 2: modelClass (was pad) and the classes past static and skinned. A reader
-// asking for 1 gets the same snapshot; the layout did not change.
-constexpr std::uint32_t kRenderWorldExportVersion = 2;
+// 2: modelClass (was pad) and the classes past static and skinned.
+// 3: per-model render geometry (surfaces, streams, vertex declarations) and
+//    skinning (joint buffers, LOD, visible meshes); D2RWModel grew to 208 bytes.
+constexpr std::uint32_t kRenderWorldExportVersion = 3;
 
 // D2RWModel::modelClass. All of these keep their world matrix at +0x20 and
 // share Commit, so world[] means the same thing for each (Steam vtables, see
@@ -9204,8 +9205,129 @@ struct D2RWModel {
     std::uint64_t assetId;
     float world[16];
     float prevWorld[16];
+    // Version 3. Geometry: surfaces [firstSurface, +surfaceCount) of the
+    // snapshot's surfaces[]. Skinned models only from jointBuffer on.
+    std::uint32_t firstSurface;
+    std::uint32_t surfaceCount;
+    void* jointBuffer[2];  // ID3D11Buffer*, idJointMat (3x4 float, 48 B) each
+    const void* jointCpu;  // CPU copy of the current joints (idJointMat array)
+    std::uint32_t jointCount;
+    std::uint8_t currentJointBuffer;   // index into jointBuffer, this frame
+    std::uint8_t previousJointBuffer;  // last frame's
+    std::uint8_t reserved2[2];
+    std::int32_t lodIndex;          // m_currentLodIndex
+    std::int32_t visibleMeshCount;  // m_numVisibleMeshes
+    const std::int32_t* visibleMeshIndices;  // m_originalMeshIndex[64]
 };
-static_assert(sizeof(D2RWModel) == 152, "D2RWModel layout");
+static_assert(sizeof(D2RWModel) == 208, "D2RWModel layout");
+
+// One surface of a render model, as the game draws it (0x2BB720): bind
+// indexBuffer at offset 0 with indexFormat, DrawIndexed(indexCount,
+// startIndex, 0); vertex streams [firstStream, +streamCount) of the
+// snapshot's streams[] go to IA slots 0..n-1. indexBuffer null: not indexed.
+struct D2RWSurface {
+    const void* material;     // idMaterial*, the same key as D2RWStaticDraw.material
+    const char* materialName;
+    void* indexBuffer;        // ID3D11Buffer*
+    std::uint32_t indexFormat;  // DXGI 57 R16_UINT / 42 R32_UINT
+    std::uint32_t startIndex;
+    std::uint32_t indexCount;
+    std::uint32_t vertexCount;
+    std::uint32_t topology;   // D3D11_PRIMITIVE_TOPOLOGY
+    std::uint32_t declId;     // into the snapshot's vertex declarations, 0xFFFFFFFF unknown
+    std::uint32_t firstStream;
+    std::uint32_t streamCount;
+    std::uint32_t jointOffset;  // skinned: first joint of this surface (mtxOffset)
+    std::uint32_t materialFlags;  // material bytes +0x48..+0x4B
+};
+static_assert(sizeof(D2RWSurface) == 64, "D2RWSurface layout");
+
+struct D2RWStream {
+    void* buffer;  // ID3D11Buffer*
+    std::uint32_t byteOffset;
+    std::uint32_t stride;
+};
+
+// The engine's 13 vertex declarations (0x2D0DC0); the id is u16 at decl+0x12.
+struct D2RWVertexElement {
+    const char* semantic;  // "VERTEX_POSITION", "VERTEX_SKININDICES", ...
+    std::uint8_t semanticIndex;
+    std::uint8_t byteOffset;
+    std::uint8_t inputSlot;
+    std::uint8_t reserved;
+    std::uint32_t dxgiFormat;
+};
+struct D2RWVertexDecl {
+    std::uint32_t elementCount;
+    std::uint32_t reserved;
+    const D2RWVertexElement* elements;
+};
+
+#define D2RW_E(sem, idx, fmt, off, slot) {sem, idx, off, slot, 0, fmt}
+constexpr D2RWVertexElement kD2Decl0[] = {D2RW_E("VERTEX_POSITION", 0, 16, 0, 0)};
+constexpr D2RWVertexElement kD2Decl1[] = {
+    D2RW_E("VERTEX_POSITION", 0, 6, 0, 0), D2RW_E("VERTEX_TEXCOORD", 0, 34, 12, 0),
+    D2RW_E("VERTEX_TEXCOORD", 1, 34, 16, 0), D2RW_E("VERTEX_NORMAL", 0, 31, 20, 0),
+    D2RW_E("VERTEX_TANGENT", 0, 31, 24, 0), D2RW_E("VERTEX_COLOR", 0, 28, 28, 0)};
+constexpr D2RWVertexElement kD2Decl2[] = {
+    D2RW_E("VERTEX_POSITION", 0, 6, 0, 0), D2RW_E("VERTEX_TEXCOORD", 0, 34, 0, 1),
+    D2RW_E("VERTEX_TEXCOORD", 1, 34, 4, 1), D2RW_E("VERTEX_NORMAL", 0, 31, 8, 1),
+    D2RW_E("VERTEX_TANGENT", 0, 31, 12, 1), D2RW_E("VERTEX_COLOR", 0, 28, 16, 1)};
+constexpr D2RWVertexElement kD2Decl3[] = {
+    D2RW_E("VERTEX_POSITION", 0, 6, 0, 0), D2RW_E("VERTEX_TEXCOORD", 0, 34, 12, 0),
+    D2RW_E("VERTEX_TEXCOORD", 1, 34, 16, 0), D2RW_E("VERTEX_NORMAL", 0, 31, 20, 0),
+    D2RW_E("VERTEX_TANGENT", 0, 31, 24, 0), D2RW_E("VERTEX_COLOR", 0, 28, 28, 0),
+    D2RW_E("VERTEX_TEXCOORD", 3, 28, 32, 0)};
+constexpr D2RWVertexElement kD2Decl4[] = {
+    D2RW_E("VERTEX_POSITION", 0, 6, 0, 0), D2RW_E("VERTEX_TEXCOORD", 0, 34, 12, 0),
+    D2RW_E("VERTEX_TEXCOORD", 1, 34, 12, 0), D2RW_E("VERTEX_TEXCOORD", 4, 10, 12, 0),
+    D2RW_E("VERTEX_NORMAL", 0, 31, 20, 0), D2RW_E("VERTEX_TANGENT", 0, 31, 24, 0),
+    D2RW_E("VERTEX_COLOR", 0, 28, 28, 0), D2RW_E("VERTEX_TEXCOORD", 5, 10, 32, 0)};
+constexpr D2RWVertexElement kD2Decl5[] = {
+    D2RW_E("VERTEX_POSITION", 0, 6, 0, 0), D2RW_E("VERTEX_TEXCOORD", 0, 34, 12, 0),
+    D2RW_E("VERTEX_TEXCOORD", 1, 34, 16, 0), D2RW_E("VERTEX_NORMAL", 0, 31, 20, 0),
+    D2RW_E("VERTEX_TANGENT", 0, 31, 24, 0), D2RW_E("VERTEX_SKINWEIGHTS", 0, 28, 28, 0),
+    D2RW_E("VERTEX_SKININDICES", 0, 30, 32, 0)};
+constexpr D2RWVertexElement kD2Decl6[] = {
+    D2RW_E("VERTEX_POSITION", 0, 6, 0, 0), D2RW_E("VERTEX_TEXCOORD", 0, 34, 0, 1),
+    D2RW_E("VERTEX_TEXCOORD", 1, 34, 4, 1), D2RW_E("VERTEX_NORMAL", 0, 31, 0, 2),
+    D2RW_E("VERTEX_TANGENT", 0, 31, 0, 3), D2RW_E("VERTEX_SKINWEIGHTS", 0, 28, 0, 4),
+    D2RW_E("VERTEX_SKININDICES", 0, 30, 4, 4)};
+constexpr D2RWVertexElement kD2Decl7[] = {
+    D2RW_E("VERTEX_POSITION", 0, 6, 0, 0), D2RW_E("VERTEX_TEXCOORD", 0, 34, 12, 0),
+    D2RW_E("VERTEX_TEXCOORD", 1, 34, 16, 0), D2RW_E("VERTEX_NORMAL", 0, 31, 20, 0),
+    D2RW_E("VERTEX_TANGENT", 0, 31, 24, 0), D2RW_E("VERTEX_SKINWEIGHTS", 0, 28, 28, 0),
+    D2RW_E("VERTEX_SKINWEIGHTS", 1, 28, 32, 0), D2RW_E("VERTEX_SKININDICES", 0, 30, 36, 0),
+    D2RW_E("VERTEX_SKININDICES", 1, 30, 40, 0)};
+constexpr D2RWVertexElement kD2Decl8[] = {
+    D2RW_E("VERTEX_POSITION", 0, 6, 0, 0), D2RW_E("VERTEX_TEXCOORD", 0, 34, 0, 1),
+    D2RW_E("VERTEX_TEXCOORD", 1, 34, 4, 1), D2RW_E("VERTEX_NORMAL", 0, 31, 0, 2),
+    D2RW_E("VERTEX_TANGENT", 0, 31, 0, 3), D2RW_E("VERTEX_SKINWEIGHTS", 0, 28, 0, 4),
+    D2RW_E("VERTEX_SKINWEIGHTS", 1, 28, 4, 4), D2RW_E("VERTEX_SKININDICES", 0, 30, 8, 4),
+    D2RW_E("VERTEX_SKININDICES", 1, 30, 12, 4)};
+constexpr D2RWVertexElement kD2Decl9[] = {
+    D2RW_E("VERTEX_POSITION", 0, 6, 0, 0), D2RW_E("VERTEX_POSITION", 1, 6, 0, 1),
+    D2RW_E("VERTEX_TEXCOORD", 0, 34, 0, 2), D2RW_E("VERTEX_TEXCOORD", 1, 34, 4, 2),
+    D2RW_E("VERTEX_NORMAL", 0, 31, 0, 3), D2RW_E("VERTEX_TANGENT", 0, 31, 0, 4)};
+constexpr D2RWVertexElement kD2Decl10[] = {
+    D2RW_E("VERTEX_POSITION", 0, 6, 0, 0), D2RW_E("VERTEX_NORMAL", 0, 6, 12, 0)};
+constexpr D2RWVertexElement kD2Decl11[] = {
+    D2RW_E("VERTEX_POSITION", 0, 6, 0, 0), D2RW_E("VERTEX_TEXCOORD", 0, 16, 12, 0),
+    D2RW_E("VERTEX_NORMAL", 0, 31, 20, 0), D2RW_E("VERTEX_COLOR", 0, 28, 24, 0)};
+constexpr D2RWVertexElement kD2Decl12[] = {
+    D2RW_E("VERTEX_POSITION", 0, 6, 0, 0), D2RW_E("VERTEX_TEXCOORD", 0, 34, 12, 0),
+    D2RW_E("VERTEX_TEXCOORD", 1, 34, 16, 0), D2RW_E("VERTEX_COLOR", 0, 31, 20, 0),
+    D2RW_E("VERTEX_NORMAL", 0, 31, 24, 0), D2RW_E("VERTEX_TANGENT", 0, 31, 28, 0),
+    D2RW_E("VERTEX_SKINWEIGHTS", 0, 28, 32, 0), D2RW_E("VERTEX_SKININDICES", 0, 30, 36, 0),
+    D2RW_E("VERTEX_SKINWEIGHTS", 1, 28, 40, 0), D2RW_E("VERTEX_SKININDICES", 1, 30, 44, 0),
+    D2RW_E("VERTEX_TEXCOORD", 4, 10, 48, 0), D2RW_E("VERTEX_TEXCOORD", 5, 10, 56, 0)};
+#undef D2RW_E
+#define D2RW_D(table) {static_cast<std::uint32_t>(std::size(table)), 0, table}
+constexpr D2RWVertexDecl kD2VertexDecls[] = {
+    D2RW_D(kD2Decl0), D2RW_D(kD2Decl1), D2RW_D(kD2Decl2), D2RW_D(kD2Decl3), D2RW_D(kD2Decl4),
+    D2RW_D(kD2Decl5), D2RW_D(kD2Decl6), D2RW_D(kD2Decl7), D2RW_D(kD2Decl8), D2RW_D(kD2Decl9),
+    D2RW_D(kD2Decl10), D2RW_D(kD2Decl11), D2RW_D(kD2Decl12)};
+#undef D2RW_D
 
 struct D2RWSnapshot {
     std::uint32_t version;
@@ -9223,11 +9345,25 @@ struct D2RWSnapshot {
     std::uint32_t handleCount;
     volatile std::uint32_t sequence;
     void* world;
+    // Version 3.
+    const D2RWSurface* surfaces;
+    const D2RWStream* streams;
+    const D2RWVertexDecl* vertexDecls;  // indexed by D2RWSurface::declId
+    std::uint32_t surfaceCount;
+    std::uint32_t streamCount;
+    std::uint32_t vertexDeclCount;
+    std::uint32_t reserved;
 };
 
 std::atomic<bool> g_renderWorldExportRequested{false};
 D2RWSnapshot g_rwSnapshot{};
 std::vector<D2RWModel> g_rwModels;
+// Appended when a model is added (or its surface list changes); a model's
+// old slice stays unused until the level changes and everything restarts.
+std::vector<D2RWSurface> g_rwSurfaces;
+std::vector<D2RWStream> g_rwStreams;
+std::vector<const void*> g_rwSurfaceListSeen;  // per handle: the surface array read
+std::vector<std::uint32_t> g_rwSkinnedHandles;
 std::vector<std::uint32_t> g_rwAdded;
 std::vector<std::uint32_t> g_rwRemoved;
 std::vector<std::uint32_t> g_rwMoved;
@@ -9269,6 +9405,10 @@ void ClearRenderWorldExport() {
     g_rwRemoved.clear();
     g_rwMoved.clear();
     g_rwPolled.clear();
+    g_rwSurfaces.clear();
+    g_rwStreams.clear();
+    g_rwSurfaceListSeen.clear();
+    g_rwSkinnedHandles.clear();
 }
 
 // Flush thread: freed models' slots are marked so the next snapshot reports
@@ -9282,6 +9422,102 @@ void ForgetRenderWorldExportModels(const std::vector<void*>& freedSorted) {
 }
 
 void BuildStaticWorldExport(void* world);
+const void* StaticWorldInstanceBuffer();
+
+template <typename T>
+T ReadAt(const unsigned char* base, std::size_t offset) {
+    T value{};
+    memcpy(&value, base + offset, sizeof(value));
+    return value;
+}
+
+// --- per-model geometry (version 3; layouts: render-world-coverage.md pass 10)
+std::uint32_t ReadMaterialFlags(const unsigned char* material) {
+    return material != nullptr ? ReadAt<std::uint32_t>(material, 0x48) : 0;
+}
+const char* ReadMaterialName(const unsigned char* material) {
+    return material != nullptr ? ReadAt<const char*>(material, 0x8) : nullptr;
+}
+// A 0x20-byte buffer view: +0 arkBuffer* (its +0 is the ID3D11Buffer*),
+// +0x10 byte offset, +0x18 stride (u32 reads of size_t fields).
+void* ReadViewBuffer(const unsigned char* view) {
+    const auto* buffer = view != nullptr ? ReadAt<const unsigned char*>(view, 0) : nullptr;
+    return buffer != nullptr ? ReadAt<void*>(buffer, 0) : nullptr;
+}
+
+// Returns the surface array pointer read, so a later change can be noticed.
+const void* AppendModelSurfaces(D2RWModel& entry, const unsigned char* model) {
+    entry.firstSurface = static_cast<std::uint32_t>(g_rwSurfaces.size());
+    entry.surfaceCount = 0;
+    const auto* list = ReadAt<const unsigned char*>(model, 0x1C00);
+    if (list == nullptr) {
+        return nullptr;
+    }
+    const auto* surfaces = ReadAt<const unsigned char*>(list, 0);
+    const std::uint32_t count = ReadAt<std::uint32_t>(list, 8) & 0xFFFFFF;
+    if (surfaces == nullptr) {
+        return nullptr;
+    }
+    const auto* topologies = reinterpret_cast<const std::uint32_t*>(g_executableBase + 0x1B14D08);
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const unsigned char* surface = surfaces + static_cast<std::size_t>(index) * 0x80;
+        const auto* geometry = ReadAt<const unsigned char*>(surface, 0x30);
+        if (geometry == nullptr) {
+            continue;
+        }
+        D2RWSurface out{};
+        const auto* material = ReadAt<const unsigned char*>(surface, 0x0);
+        out.material = material;
+        out.materialName = ReadMaterialName(material);
+        out.materialFlags = ReadMaterialFlags(material);
+        out.vertexCount = ReadAt<std::uint32_t>(geometry, 0x38);
+        const std::uint32_t topologyIndex = ReadAt<std::uint32_t>(geometry, 0x98);
+        out.topology = topologyIndex < 5 ? topologies[topologyIndex] : 0;
+        const auto* decl = ReadAt<const unsigned char*>(geometry, 0x90);
+        const std::uint16_t declId = decl != nullptr ? ReadAt<std::uint16_t>(decl, 0x12) : 0xFFFF;
+        out.declId = declId < std::size(kD2VertexDecls) ? declId : 0xFFFFFFFFu;
+        out.jointOffset = ReadAt<std::uint32_t>(surface, 0x58);
+        const auto* indexView = ReadAt<const unsigned char*>(geometry, 0x298);
+        if (indexView != nullptr) {
+            const bool wide = geometry[0x9C] == 4;
+            const std::uint32_t indexSize = wide ? 4 : 2;
+            out.indexBuffer = ReadViewBuffer(indexView);
+            out.indexFormat = wide ? 42u : 57u;
+            out.startIndex = ReadAt<std::uint32_t>(indexView, 0x10) / indexSize +
+                             ReadAt<std::uint32_t>(surface, 0x5C);
+            out.indexCount = ReadAt<std::uint32_t>(surface, 0x60);
+            if (out.indexCount == 0) {
+                out.indexCount = ReadAt<std::uint32_t>(geometry, 0x34);
+            }
+        }
+        const auto* views = ReadAt<const unsigned char*>(geometry, 0xA0);
+        const std::uint32_t streams = views != nullptr ? geometry[0xA8] : 0;
+        out.firstStream = static_cast<std::uint32_t>(g_rwStreams.size());
+        out.streamCount = streams;
+        for (std::uint32_t stream = 0; stream < streams; ++stream) {
+            const unsigned char* view = views + static_cast<std::size_t>(stream) * 0x20;
+            g_rwStreams.push_back({ReadViewBuffer(view), ReadAt<std::uint32_t>(view, 0x10),
+                                   ReadAt<std::uint32_t>(view, 0x18)});
+        }
+        g_rwSurfaces.push_back(out);
+        ++entry.surfaceCount;
+    }
+    return surfaces;
+}
+
+// Skinned state that changes per frame: which joint buffer is current, LOD
+// and the visible meshes (arkSkinnedRenderModel).
+void ReadSkinnedState(D2RWModel& entry, const unsigned char* model) {
+    entry.jointBuffer[0] = ReadAt<void*>(model, 0x2008);
+    entry.jointBuffer[1] = ReadAt<void*>(model, 0x2008 + 0x38);
+    entry.jointCpu = ReadAt<const void*>(model, 0x1FF8);
+    entry.jointCount = ReadAt<std::uint32_t>(model, 0x2000) & 0xFFFFFF;
+    entry.currentJointBuffer = model[0x1FB2];
+    entry.previousJointBuffer = model[0x1FB3];
+    entry.lodIndex = ReadAt<std::int32_t>(model, 0x1FB8);
+    entry.visibleMeshCount = ReadAt<std::int32_t>(model, 0x1F40);
+    entry.visibleMeshIndices = reinterpret_cast<const std::int32_t*>(model + 0x1E40);
+}
 
 // Fills an entry from a model the live list holds right now.
 bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
@@ -9326,6 +9562,16 @@ bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
     if (SourceModelIsFirstPerson(model)) {
         entry.flags |= kRwFirstPerson;
     }
+    if (g_layout == &kSteamLayout) {
+        if (handle >= g_rwSurfaceListSeen.size()) {
+            g_rwSurfaceListSeen.resize(static_cast<std::size_t>(handle) + 1, nullptr);
+        }
+        g_rwSurfaceListSeen[handle] = AppendModelSurfaces(entry, bytes);
+        if (skinned) {
+            ReadSkinnedState(entry, bytes);
+            g_rwSkinnedHandles.push_back(handle);
+        }
+    }
     return true;
 }
 
@@ -9346,6 +9592,13 @@ void NoteRenderWorldMoved(const SourceWorldView& view, void* model, std::uint16_
     }
     entry.lod = bytes[0x1C10];
     entry.visibility = ReadRenderModelVisibility(bytes);
+    if (g_layout == &kSteamLayout && handle < g_rwSurfaceListSeen.size()) {
+        const auto* list = ReadAt<const unsigned char*>(bytes, 0x1C00);
+        const void* surfaces = list != nullptr ? ReadAt<const void*>(list, 0) : nullptr;
+        if (surfaces != g_rwSurfaceListSeen[handle]) {
+            g_rwSurfaceListSeen[handle] = AppendModelSurfaces(entry, bytes);
+        }
+    }
     if (memcmp(world, entry.world, sizeof(world)) == 0) {
         return;
     }
@@ -9516,6 +9769,21 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         NoteRenderWorldMoved(view, g_rwModels[handle].model,
                              static_cast<std::uint16_t>(handle));
     }
+    // Skinned: joint buffer index, LOD and visible meshes change every frame.
+    g_rwSkinnedHandles.erase(
+        std::remove_if(g_rwSkinnedHandles.begin(), g_rwSkinnedHandles.end(),
+                       [](std::uint32_t handle) {
+                           return handle >= g_rwModels.size() ||
+                                  (g_rwModels[handle].flags & kRwAlive) == 0 ||
+                                  g_rwModels[handle].modelClass != kRwClassSkinned;
+                       }),
+        g_rwSkinnedHandles.end());
+    for (std::uint32_t handle : g_rwSkinnedHandles) {
+        D2RWModel& entry = g_rwModels[handle];
+        if (SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
+            ReadSkinnedState(entry, static_cast<const unsigned char*>(entry.model));
+        }
+    }
 
     for (const D2RWModel& entry : removedTail) {
         g_rwRemoved.push_back(static_cast<std::uint32_t>(g_rwModels.size()));
@@ -9533,6 +9801,12 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwSnapshot.removed = g_rwRemoved.data();
     g_rwSnapshot.movedCount = static_cast<std::uint32_t>(g_rwMoved.size());
     g_rwSnapshot.moved = g_rwMoved.data();
+    g_rwSnapshot.surfaces = g_rwSurfaces.data();
+    g_rwSnapshot.surfaceCount = static_cast<std::uint32_t>(g_rwSurfaces.size());
+    g_rwSnapshot.streams = g_rwStreams.data();
+    g_rwSnapshot.streamCount = static_cast<std::uint32_t>(g_rwStreams.size());
+    g_rwSnapshot.vertexDecls = kD2VertexDecls;
+    g_rwSnapshot.vertexDeclCount = static_cast<std::uint32_t>(std::size(kD2VertexDecls));
     MemoryBarrier();
     g_rwSnapshot.sequence = g_rwSnapshot.sequence + 1;  // even: stable
     BuildStaticWorldExport(world);
@@ -9591,6 +9865,50 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                 static_cast<unsigned long long>(classes[4]),
                 static_cast<unsigned long long>(classes[5]),
                 static_cast<unsigned long long>(classes[6]));
+            {
+                std::uint32_t unknownDecl = 0;
+                std::uint32_t notIndexed = 0;
+                std::uint32_t bufferMismatch = 0;
+                const void* instanceBuffer = StaticWorldInstanceBuffer();
+                const void* bufferVtable = instanceBuffer != nullptr
+                    ? *static_cast<void* const*>(instanceBuffer)
+                    : nullptr;
+                const auto vtableOf = [](const void* object) {
+                    return object != nullptr ? *static_cast<void* const*>(object) : nullptr;
+                };
+                for (const D2RWSurface& surface : g_rwSurfaces) {
+                    unknownDecl += surface.declId == 0xFFFFFFFFu;
+                    notIndexed += surface.indexBuffer == nullptr;
+                    if (bufferVtable != nullptr && surface.indexBuffer != nullptr &&
+                        vtableOf(surface.indexBuffer) != bufferVtable) {
+                        ++bufferMismatch;
+                    }
+                }
+                for (const D2RWStream& stream : g_rwStreams) {
+                    if (bufferVtable != nullptr && stream.buffer != nullptr &&
+                        vtableOf(stream.buffer) != bufferVtable) {
+                        ++bufferMismatch;
+                    }
+                }
+                Log("RenderWorldExport geometry: %zu surfaces, %zu streams, %zu skinned; "
+                    "unknown decl %u, not indexed %u, buffers not ID3D11Buffer %u%s.",
+                    g_rwSurfaces.size(), g_rwStreams.size(), g_rwSkinnedHandles.size(),
+                    unknownDecl, notIndexed, bufferMismatch,
+                    bufferVtable == nullptr ? " (no static world to compare)" : "");
+                for (std::uint32_t handle : g_rwSkinnedHandles) {
+                    const D2RWModel& entry = g_rwModels[handle];
+                    Log("RenderWorldExport skinned sample: handle %u surfaces %u joints %u "
+                        "current %u lod %d visible %d first surface decl %u joint offset %u "
+                        "material %s.", handle, entry.surfaceCount, entry.jointCount,
+                        entry.currentJointBuffer, entry.lodIndex, entry.visibleMeshCount,
+                        entry.surfaceCount != 0 ? g_rwSurfaces[entry.firstSurface].declId : 0,
+                        entry.surfaceCount != 0 ? g_rwSurfaces[entry.firstSurface].jointOffset : 0,
+                        entry.surfaceCount != 0 && g_rwSurfaces[entry.firstSurface].materialName
+                            ? g_rwSurfaces[entry.firstSurface].materialName
+                            : "-");
+                    break;
+                }
+            }
             g_rwStats = {};
             g_rwStats.lastLog = buildEnd;
         }
@@ -9670,17 +9988,11 @@ constexpr std::size_t kWorldStaticModelOffset = 0x20518;
 
 std::atomic<bool> g_staticWorldRequested{false};
 D2RWStaticWorld g_staticWorld{};
+const void* StaticWorldInstanceBuffer() { return g_staticWorld.instanceBuffer; }
 std::vector<D2RWStaticDraw> g_staticDraws;
 std::vector<D2RWStaticStream> g_staticStreams;
 void* g_staticWorldModelSeen = nullptr;
 std::uint32_t g_staticWorldGenerationSeen = 0;
-
-template <typename T>
-T ReadAt(const unsigned char* base, std::size_t offset) {
-    T value{};
-    memcpy(&value, base + offset, sizeof(value));
-    return value;
-}
 
 // Flush thread, after the snapshot is built for the game's own world.
 void BuildStaticWorldExport(void* world) {
@@ -9852,8 +10164,7 @@ const D2RWStaticWorld* GetStaticWorld(std::uint32_t wantVersion) {
 }
 
 const D2RWSnapshot* GetRenderWorldSnapshot(std::uint32_t wantVersion) {
-    if ((wantVersion != 1 && wantVersion != kRenderWorldExportVersion) ||
-        !g_renderWorldExportEnabled ||
+    if (wantVersion != kRenderWorldExportVersion || !g_renderWorldExportEnabled ||
         !g_sourceLevelInstalled) {
         return nullptr;
     }
@@ -14029,6 +14340,12 @@ extern "C" __declspec(dllexport) const void* D2RW_GetSnapshot(std::uint32_t want
 
 extern "C" __declspec(dllexport) const void* D2RW_GetStaticWorld(std::uint32_t wantVersion) {
     return GetStaticWorld(wantVersion);
+}
+
+// idMaterial* (from D2RWSurface or D2RWStaticDraw) -> its decl name, e.g. for
+// keying materials. Valid while the material is loaded.
+extern "C" __declspec(dllexport) const char* D2RW_MaterialName(const void* material) {
+    return ReadMaterialName(static_cast<const unsigned char*>(material));
 }
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
