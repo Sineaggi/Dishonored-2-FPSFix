@@ -10021,6 +10021,64 @@ void ClearDrawOwner() {
     t_drawOwnerSet = false;
 }
 
+// Model surface draws: 0x319900(rcx draw-state cache, rdx, r8 drawSurface,
+// r9, four stack args: byte, pointer, flags, float; void) records exactly one
+// draw (one 0x2BB550 call, no loop, no re-entry), so the owner is set for the
+// whole call and cleared after. Stack args are forwarded as raw 8-byte slots.
+constexpr std::uintptr_t kSteamModelSurfaceDrawRva = 0x319900;
+constexpr unsigned char kSteamModelSurfaceDrawBytes[19] = {
+    0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+    0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00};
+using ModelSurfaceDrawFn = void(__fastcall*)(void*, void*, void*, void*, std::uint64_t,
+                                            std::uint64_t, std::uint64_t, std::uint64_t);
+ModelSurfaceDrawFn g_originalModelSurfaceDraw = nullptr;
+
+extern "C" void __fastcall HookModelSurfaceDraw(void* state, void* b, void* drawSurface, void* d,
+                                                std::uint64_t e, std::uint64_t f,
+                                                std::uint64_t g, std::uint64_t h) {
+    if (drawSurface != nullptr) {
+        SetModelDrawOwner(drawSurface);
+    }
+    g_originalModelSurfaceDraw(state, b, drawSurface, d, e, f, g, h);
+    ClearDrawOwner();
+}
+
+bool InstallModelSurfaceDrawHook() {
+    if (g_layout != &kSteamLayout) {
+        return false;
+    }
+    auto* entry = reinterpret_cast<unsigned char*>(g_executableBase + kSteamModelSurfaceDrawRva);
+    if (memcmp(entry, kSteamModelSurfaceDrawBytes, sizeof(kSteamModelSurfaceDrawBytes)) != 0) {
+        Log("Draw-owner hook not installed: 0x319900 does not match this build.");
+        return false;
+    }
+    auto* trampoline = static_cast<unsigned char*>(
+        VirtualAlloc(nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    if (trampoline == nullptr) {
+        return false;
+    }
+    // 19 bytes: seven pushes and sub rsp,90h; nothing RIP-relative.
+    memcpy(trampoline, entry, sizeof(kSteamModelSurfaceDrawBytes));
+    WriteAbsoluteIndirectJump(trampoline + sizeof(kSteamModelSurfaceDrawBytes),
+                              entry + sizeof(kSteamModelSurfaceDrawBytes));
+    FlushInstructionCache(GetCurrentProcess(), trampoline, 0x40);
+    unsigned char patch[sizeof(kSteamModelSurfaceDrawBytes)];
+    memset(patch, 0x90, sizeof(patch));
+    WriteAbsoluteIndirectJump(patch, reinterpret_cast<const void*>(&HookModelSurfaceDraw));
+    DWORD oldProtection = 0;
+    if (!VirtualProtect(entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProtection)) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return false;
+    }
+    g_originalModelSurfaceDraw = reinterpret_cast<ModelSurfaceDrawFn>(trampoline);
+    memcpy(entry, patch, sizeof(patch));
+    FlushInstructionCache(GetCurrentProcess(), entry, sizeof(patch));
+    DWORD ignored = 0;
+    VirtualProtect(entry, sizeof(patch), oldProtection, &ignored);
+    Log("Installed the draw-owner hook at RVA 0x319900.");
+    return true;
+}
+
 const char* ParmName(std::uint32_t index) {
     const auto* declTable = ReadAt<const unsigned char*>(
         reinterpret_cast<const unsigned char*>(g_executableBase), 0x32F3538);
@@ -11450,6 +11508,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_drawnStamped.load()),
                     static_cast<unsigned long long>(g_drawnStampedMain.load()),
                     static_cast<unsigned long long>(g_drawnRewritten.load()));
+                Log("RenderWorldExport draw owners (since start): model surface draws "
+                    "tagged %llu.",
+                    static_cast<unsigned long long>(g_drawOwnerSets.load()));
                 Log("RenderWorldExport draw matrices (since start): 0x319BB0 builds %llu, "
                     "main view %llu (last other view %p, main %p), same model again in "
                     "a frame %llu, calls from other sites %llu.",
@@ -16155,6 +16216,7 @@ DWORD WINAPI InstallThread(void*) {
         if (g_renderWorldExportEnabled) {
             InstallViewParmSetupHook();
             InstallModelMatricesHook();
+            InstallModelSurfaceDrawHook();
         }
         if (g_overlay) {
             InstallDevGuiTextLogHook();
