@@ -9741,30 +9741,33 @@ void InstallInstanceSlotHooks() {
     Log("Instance slot map installed (5 copy loops).");
 }
 
-// Diagnostic (RenderWorldExportLog), flush thread. The renderer may be
-// filling the table meanwhile, so the numbers are approximate.
+// Diagnostic (RenderWorldExportLog), flush thread. The engine's counter is
+// usually 0 here (the flush runs between its per-frame reset and the sort
+// pass), so the whole table is scanned: entries stay until a slot is reused,
+// and the highest recorded slot shows last frames' size. Approximate: the
+// renderer may be filling the table meanwhile.
 void LogInstanceSlotStats() {
     if (g_instanceSlotTable == nullptr) {
         return;
     }
-    const std::uint32_t count =
-        std::min<std::uint32_t>(static_cast<std::uint32_t>(*g_instanceSlots.count),
-                                kInstanceSlotCapacity);
     std::uint32_t recorded = 0;
     std::uint32_t inSnapshot = 0;
-    for (std::uint32_t slot = 0; slot < count; ++slot) {
+    std::uint32_t highest = 0;
+    for (std::uint32_t slot = 0; slot < kInstanceSlotCapacity; ++slot) {
         const D2RWInstanceSlot entry = g_instanceSlotTable[slot];
         if (entry.model == nullptr || entry.handle == 0xFFFFFFFFu) {
             continue;
         }
         ++recorded;
+        highest = slot + 1;
         if (entry.handle < g_rwSnapshot.handleCount &&
             g_rwModels[entry.handle].model == entry.model &&
             (g_rwModels[entry.handle].flags & kRwAlive) != 0) {
             ++inSnapshot;
         }
     }
-    Log("Instance slots: count %u, recorded %u, of which in the snapshot %u.", count, recorded,
+    Log("Instance slots: counter now %u, recorded %u (highest slot %u), of which in the "
+        "snapshot %u.", static_cast<std::uint32_t>(*g_instanceSlots.count), recorded, highest,
         inSnapshot);
 }
 
