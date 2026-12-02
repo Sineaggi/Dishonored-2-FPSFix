@@ -10039,7 +10039,7 @@ struct RenderWorldExportStats {
     std::uint64_t lastLog = 0;
     std::uint64_t lodChanges = 0;
     // Build phases: slot diff, moves, skinned, rigid, publish, static world.
-    std::array<std::uint64_t, 6> phaseTicks{};
+    std::array<std::uint64_t, 9> phaseTicks{};  // [6..8]: skinned walk, palette prep, parallel eval
     std::uint64_t rigidVisited = 0;
 };
 RenderWorldExportStats g_rwStats;
@@ -11131,6 +11131,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                                   g_rwModels[handle].modelClass != kRwClassSkinned;
                        }),
         g_rwSkinnedHandles.end());
+    const std::uint64_t skinWalkStart = ReadPerformanceCounter();
     D2_ZONE_BEGIN(zSkinWalk, "export: skinned walk");
     // Always on: one skipped model per build is walked anyway (round robin),
     // and refreshed if the skip rule ever missed a change. With
@@ -11190,6 +11191,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         }
     }
     D2_ZONE_END(zSkinWalk);
+    const std::uint64_t skinWalkEnd = ReadPerformanceCounter();
     // Palettes the pose upload would send this frame (extension bit 2).
     if (!g_rwPaletteChecksums) {
         g_rwPaletteChecksums.reset(new std::atomic<std::uint64_t>[kRenderWorldExportMaxHandles]());
@@ -11215,6 +11217,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         }
     }
     g_rwPaletteEvaluated += g_rwPaletteUndrawn.size();
+    const std::uint64_t paletteParallelStart = ReadPerformanceCounter();
     std::for_each(std::execution::par, g_rwPaletteUndrawn.begin(), g_rwPaletteUndrawn.end(),
                   [](std::uint32_t handle) { EvaluateUndrawnPalette(handle); });
     D2_ZONE_END(zPalettes);
@@ -11274,6 +11277,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwStats.phaseTicks[3] += phaseRigid - phaseSkinned;
     g_rwStats.phaseTicks[4] += phasePublish - phaseRigid;
     g_rwStats.phaseTicks[5] += buildEnd - phasePublish;
+    g_rwStats.phaseTicks[6] += skinWalkEnd - skinWalkStart;
+    g_rwStats.phaseTicks[7] += paletteParallelStart - skinWalkEnd;
+    g_rwStats.phaseTicks[8] += phaseSkinned - paletteParallelStart;
     ++g_rwStats.builds;
     g_rwStats.ticks += buildEnd - buildStart;
     g_rwStats.added += g_rwAdded.size() >= addedBefore ? g_rwAdded.size() - addedBefore : 0;
@@ -11323,6 +11329,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<double>(g_rwStats.rigidVisited) /
                         static_cast<double>(g_rwStats.builds),
                     t[4] * toMs, t[5] * toMs);
+                Log("RenderWorldExport skinned split (ms/build): state+walk %.3f, palette "
+                    "prep (serial) %.3f, off-screen evaluation (parallel) %.3f.",
+                    t[6] * toMs, t[7] * toMs, t[8] * toMs);
                 Log("RenderWorldExport palettes: last second %llu evaluated off screen "
                     "(parallel), %llu left to the upload hook; skinned walks %llu, "
                     "skipped (not committed, cloth unchanged) %llu; skip checks %llu, "
