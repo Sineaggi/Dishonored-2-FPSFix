@@ -23,6 +23,19 @@
 #include <vector>
 
 #include "frame_cap.h"
+
+// Optional Tracy zones (build-msvc.cmd with TRACY_DIR set; never in releases).
+// D2_ZONE_BEGIN/END bracket straight-line phases; D2_FRAME marks one flush.
+#ifdef D2FIX_TRACY
+#include <tracy/TracyC.h>
+#define D2_ZONE_BEGIN(ctx, name) TracyCZoneN(ctx, name, 1)
+#define D2_ZONE_END(ctx) TracyCZoneEnd(ctx)
+#define D2_FRAME(name) TracyCFrameMarkNamed(name)
+#else
+#define D2_ZONE_BEGIN(ctx, name) ((void)0)
+#define D2_ZONE_END(ctx) ((void)0)
+#define D2_FRAME(name) ((void)0)
+#endif
 #include "joint_pose_interpolation.h"
 
 // Exported to other mods; see D2RW_MaterialTextures.
@@ -9555,6 +9568,7 @@ extern "C" std::uint64_t __fastcall HookViewParmSetup(void* context, void* viewD
     if (reinterpret_cast<std::uintptr_t>(_ReturnAddress()) ==
             g_executableBase + kSteamMainViewSetupReturnRva &&
         viewDef != nullptr) {
+        D2_ZONE_BEGIN(zView, "view parms copy");
         const auto* bytes = static_cast<const unsigned char*>(viewDef);
         const unsigned char* view = bytes + 0x39D0;
         D2RWViewParms& out = g_viewParms;
@@ -9582,6 +9596,7 @@ extern "C" std::uint64_t __fastcall HookViewParmSetup(void* context, void* viewD
         out.sequence = out.sequence + 1;  // even: stable
         ++g_viewSetups;
         ++g_viewSetupsSinceFlush;
+        D2_ZONE_END(zView);
     }
     return g_originalViewParmSetup(context, viewDef, c, d);
 }
@@ -10375,6 +10390,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         return;
     }
     const std::uint64_t buildStart = ReadPerformanceCounter();
+    D2_ZONE_BEGIN(zSlots, "export: slots");
     std::size_t addedBefore = g_rwAdded.size();
     std::size_t movedBefore = g_rwMoved.size();
     const std::uint32_t handleCount = std::min(view.modelCount, kRenderWorldExportMaxHandles);
@@ -10488,6 +10504,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         }
     }
     const std::uint64_t phaseSlots = ReadPerformanceCounter();
+    D2_ZONE_END(zSlots);
+    D2_ZONE_BEGIN(zMoves, "export: moves");
     // Moves: models dirtied this tick, their linked models, and every model
     // the source-level layer rewrites each frame.
     for (const SourceDirtyModel& entry : dirty) {
@@ -10525,6 +10543,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                              static_cast<std::uint16_t>(handle));
     }
     const std::uint64_t phaseMoves = ReadPerformanceCounter();
+    D2_ZONE_END(zMoves);
+    D2_ZONE_BEGIN(zSkinned, "export: skinned");
     // Skinned: joint buffer index, LOD and visible meshes change every frame.
     g_rwSkinnedHandles.erase(
         std::remove_if(g_rwSkinnedHandles.begin(), g_rwSkinnedHandles.end(),
@@ -10548,6 +10568,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         }
     }
     const std::uint64_t phaseSkinned = ReadPerformanceCounter();
+    D2_ZONE_END(zSkinned);
+    D2_ZONE_BEGIN(zRigid, "export: rigid");
     // Rigid models: a surface list can be replaced without the model moving.
     for (std::uint32_t handle = 0; handle < handleCount && handle < g_rwModels.size(); ++handle) {
         D2RWModel& entry = g_rwModels[handle];
@@ -10564,6 +10586,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         }
     }
     const std::uint64_t phaseRigid = ReadPerformanceCounter();
+    D2_ZONE_END(zRigid);
+    D2_ZONE_BEGIN(zPublish, "export: compact+publish");
     CompactRenderWorldGeometry(handleCount);
 
     for (const D2RWModel& entry : removedTail) {
@@ -10595,7 +10619,10 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     MemoryBarrier();
     g_rwSnapshot.sequence = g_rwSnapshot.sequence + 1;  // even: stable
     const std::uint64_t phasePublish = ReadPerformanceCounter();
+    D2_ZONE_END(zPublish);
+    D2_ZONE_BEGIN(zStatic, "export: static world");
     BuildStaticWorldExport(world);
+    D2_ZONE_END(zStatic);
 
     const std::uint64_t buildEnd = ReadPerformanceCounter();
     g_rwStats.phaseTicks[0] += phaseSlots - buildStart;
@@ -11187,14 +11214,18 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
         g_sourceFlushInProgress.store(false, std::memory_order_release);
         return;
     }
+    D2_FRAME("FPS-fix flush");
+    D2_ZONE_BEGIN(zFlush, "FPS-fix flush hook");
     const std::uint64_t start = ReadPerformanceCounter();
     g_sourceFlushThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
     PresentationContext context{};
     const bool hasContext = ReadPresentationContext(context);
 
+    D2_ZONE_BEGIN(zEngine, "engine render-world flush");
     const std::uint64_t engineStart = ReadPerformanceCounter();
     g_originalRenderWorldFlush(world, argument);
     const std::uint64_t engineEnd = ReadPerformanceCounter();
+    D2_ZONE_END(zEngine);
     const bool worldFreed = PurgeFreedModels();
     if (hasContext) {
         g_sourceLastFlushSerial.store(context.serial, std::memory_order_release);
@@ -11217,9 +11248,13 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
     CollectSourceDirtyModels(world, g_sourceDirtyScratch, overflowed);
     g_sourceCounters.uniqueDirty += g_sourceDirtyScratch.size();
     if (g_sourceLevelWrites) {
+        D2_ZONE_BEGIN(zTracks, "source-level tracks");
         ProcessSourceLevelTracks(world, context, hasContext, g_sourceDirtyScratch);
+        D2_ZONE_END(zTracks);
     }
+    D2_ZONE_BEGIN(zExport, "render-world export");
     BuildRenderWorldExport(world, worldRestarted, context, hasContext, g_sourceDirtyScratch);
+    D2_ZONE_END(zExport);
     g_sourceDirtyScratch.clear();
 
     const std::uint64_t end = ReadPerformanceCounter();
@@ -11234,6 +11269,7 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
     MaybeLogSourceLevelDiagnostics(hasContext ? context.serial
                                               : g_presentationSerial.load(
                                                     std::memory_order_acquire));
+    D2_ZONE_END(zFlush);
     // Covers the engine flush and the matrix writes that follow it.
     g_sourceFlushInProgress.store(false, std::memory_order_release);
 }
