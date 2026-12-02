@@ -9192,6 +9192,7 @@ enum : std::uint8_t {
     kRwFirstPerson = 0x10,
     kRwSkinned = 0x20,
     kRwAssemblyPart = 0x40,
+    kRwGeometryChanged = 0x80,  // surfaces re-read this frame (new slice)
 };
 
 struct D2RWModel {
@@ -9362,7 +9363,20 @@ std::vector<D2RWModel> g_rwModels;
 // old slice stays unused until the level changes and everything restarts.
 std::vector<D2RWSurface> g_rwSurfaces;
 std::vector<D2RWStream> g_rwStreams;
-std::vector<const void*> g_rwSurfaceListSeen;  // per handle: the surface array read
+// Per handle: what the surface list looked like when last read. Skinned
+// models rebuild the list in place for the current LOD and visible body parts
+// (0x25ED30, 0x25E4D0), so the data pointer alone does not show a change.
+struct RwSurfaceSignature {
+    const void* data = nullptr;
+    std::uint32_t count = 0;
+    std::int32_t lod = 0;
+    std::uint64_t contents = 0;  // skinned: hash of geometry, ranges, joint offsets
+    bool operator==(const RwSurfaceSignature&) const = default;
+};
+std::vector<RwSurfaceSignature> g_rwSurfaceListSeen;
+std::vector<std::uint32_t> g_rwGeometryChanged;
+std::uint64_t g_rwSurfaceRereads = 0;
+std::uint64_t g_rwCompactions = 0;
 std::vector<std::uint32_t> g_rwSkinnedHandles;
 std::vector<std::uint32_t> g_rwAdded;
 std::vector<std::uint32_t> g_rwRemoved;
@@ -9409,6 +9423,7 @@ void ClearRenderWorldExport() {
     g_rwStreams.clear();
     g_rwSurfaceListSeen.clear();
     g_rwSkinnedHandles.clear();
+    g_rwGeometryChanged.clear();
 }
 
 // Flush thread: freed models' slots are marked so the next snapshot reports
@@ -9519,6 +9534,53 @@ void ReadSkinnedState(D2RWModel& entry, const unsigned char* model) {
     entry.visibleMeshIndices = reinterpret_cast<const std::int32_t*>(model + 0x1E40);
 }
 
+RwSurfaceSignature ReadSurfaceSignature(const unsigned char* model, bool skinned) {
+    RwSurfaceSignature signature{};
+    const auto* list = ReadAt<const unsigned char*>(model, 0x1C00);
+    if (list != nullptr) {
+        signature.data = ReadAt<const void*>(list, 0);
+        signature.count = ReadAt<std::uint32_t>(list, 8) & 0xFFFFFF;
+    }
+    if (skinned) {
+        // The engine also fills entries after the count is set (0x25E4D0
+        // writes +0x30, +0x40, +0x58), so hash what the export reads.
+        signature.lod = ReadAt<std::int32_t>(model, 0x1FB8);
+        std::uint64_t hash = 1469598103934665603ull;
+        const auto mix = [&hash](std::uint64_t value) {
+            hash = (hash ^ value) * 1099511628211ull;
+        };
+        const auto* data = static_cast<const unsigned char*>(signature.data);
+        for (std::uint32_t index = 0; data != nullptr && index < signature.count && index < 256; ++index) {
+            const unsigned char* surface = data + static_cast<std::size_t>(index) * 0x80;
+            mix(reinterpret_cast<std::uintptr_t>(ReadAt<const void*>(surface, 0x00)));
+            mix(reinterpret_cast<std::uintptr_t>(ReadAt<const void*>(surface, 0x30)));
+            mix(reinterpret_cast<std::uintptr_t>(ReadAt<const void*>(surface, 0x40)));
+            mix(ReadAt<std::uint32_t>(surface, 0x58));
+            mix(ReadAt<std::uint32_t>(surface, 0x5C));
+            mix(ReadAt<std::uint32_t>(surface, 0x60));
+        }
+        signature.contents = hash;
+    }
+    return signature;
+}
+
+// Re-reads a model's surfaces into a new slice when its list changed.
+// Returns true when it did.
+bool RefreshModelSurfaces(D2RWModel& entry, const unsigned char* model, std::uint32_t handle) {
+    if (handle >= g_rwSurfaceListSeen.size()) {
+        g_rwSurfaceListSeen.resize(static_cast<std::size_t>(handle) + 1);
+    }
+    const RwSurfaceSignature signature =
+        ReadSurfaceSignature(model, entry.modelClass == kRwClassSkinned);
+    if (signature == g_rwSurfaceListSeen[handle]) {
+        return false;
+    }
+    g_rwSurfaceListSeen[handle] = signature;
+    AppendModelSurfaces(entry, model);
+    ++g_rwSurfaceRereads;
+    return true;
+}
+
 // Fills an entry from a model the live list holds right now.
 bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
     std::uintptr_t vtable = 0;
@@ -9564,9 +9626,10 @@ bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
     }
     if (g_layout == &kSteamLayout) {
         if (handle >= g_rwSurfaceListSeen.size()) {
-            g_rwSurfaceListSeen.resize(static_cast<std::size_t>(handle) + 1, nullptr);
+            g_rwSurfaceListSeen.resize(static_cast<std::size_t>(handle) + 1);
         }
-        g_rwSurfaceListSeen[handle] = AppendModelSurfaces(entry, bytes);
+        g_rwSurfaceListSeen[handle] = {};
+        RefreshModelSurfaces(entry, bytes, handle);
         if (skinned) {
             ReadSkinnedState(entry, bytes);
             g_rwSkinnedHandles.push_back(handle);
@@ -9592,12 +9655,10 @@ void NoteRenderWorldMoved(const SourceWorldView& view, void* model, std::uint16_
     }
     entry.lod = bytes[0x1C10];
     entry.visibility = ReadRenderModelVisibility(bytes);
-    if (g_layout == &kSteamLayout && handle < g_rwSurfaceListSeen.size()) {
-        const auto* list = ReadAt<const unsigned char*>(bytes, 0x1C00);
-        const void* surfaces = list != nullptr ? ReadAt<const void*>(list, 0) : nullptr;
-        if (surfaces != g_rwSurfaceListSeen[handle]) {
-            g_rwSurfaceListSeen[handle] = AppendModelSurfaces(entry, bytes);
-        }
+    if (g_layout == &kSteamLayout && (entry.flags & kRwGeometryChanged) == 0 &&
+        RefreshModelSurfaces(entry, bytes, handle)) {
+        entry.flags |= kRwGeometryChanged;
+        g_rwGeometryChanged.push_back(handle);
     }
     if (memcmp(world, entry.world, sizeof(world)) == 0) {
         return;
@@ -9611,6 +9672,46 @@ void NoteRenderWorldMoved(const SourceWorldView& view, void* model, std::uint16_
         entry.flags &= static_cast<std::uint8_t>(~kRwFirstPerson);
     }
     g_rwMoved.push_back(handle);
+}
+
+// Re-read slices leave old ones behind; once the arrays are mostly garbage,
+// copy the live slices into fresh arrays. Removed entries lose their slices.
+void CompactRenderWorldGeometry(std::uint32_t handleCount) {
+    std::size_t liveSurfaces = 0;
+    for (std::uint32_t handle = 0; handle < handleCount && handle < g_rwModels.size(); ++handle) {
+        if ((g_rwModels[handle].flags & kRwAlive) != 0) {
+            liveSurfaces += g_rwModels[handle].surfaceCount;
+        }
+    }
+    if (g_rwSurfaces.size() < 4096 || g_rwSurfaces.size() < liveSurfaces * 2) {
+        return;
+    }
+    std::vector<D2RWSurface> surfaces;
+    std::vector<D2RWStream> streams;
+    surfaces.reserve(liveSurfaces + liveSurfaces / 4);
+    streams.reserve(g_rwStreams.size() / 2);
+    for (std::size_t index = 0; index < g_rwModels.size(); ++index) {
+        D2RWModel& entry = g_rwModels[index];
+        if (index >= handleCount || (entry.flags & kRwAlive) == 0) {
+            entry.firstSurface = 0;
+            entry.surfaceCount = 0;
+            continue;
+        }
+        const std::uint32_t first = static_cast<std::uint32_t>(surfaces.size());
+        for (std::uint32_t surface = 0; surface < entry.surfaceCount; ++surface) {
+            D2RWSurface copy = g_rwSurfaces[entry.firstSurface + surface];
+            const std::uint32_t firstStream = static_cast<std::uint32_t>(streams.size());
+            for (std::uint32_t stream = 0; stream < copy.streamCount; ++stream) {
+                streams.push_back(g_rwStreams[copy.firstStream + stream]);
+            }
+            copy.firstStream = firstStream;
+            surfaces.push_back(copy);
+        }
+        entry.firstSurface = first;
+    }
+    g_rwSurfaces.swap(surfaces);
+    g_rwStreams.swap(streams);
+    ++g_rwCompactions;
 }
 
 // Flush thread, after the engine flush and the source-level writes.
@@ -9652,6 +9753,12 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         g_rwAdded.clear();
         g_rwRemoved.clear();
         g_rwMoved.clear();
+        for (std::uint32_t index : g_rwGeometryChanged) {
+            if (index < g_rwModels.size()) {
+                g_rwModels[index].flags &= static_cast<std::uint8_t>(~kRwGeometryChanged);
+            }
+        }
+        g_rwGeometryChanged.clear();
         g_rwSnapshot.flags = 0;
         ++g_rwSnapshot.frameIndex;
         // The log counts only what this flush adds to the lists.
@@ -9781,9 +9888,16 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     for (std::uint32_t handle : g_rwSkinnedHandles) {
         D2RWModel& entry = g_rwModels[handle];
         if (SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
-            ReadSkinnedState(entry, static_cast<const unsigned char*>(entry.model));
+            const auto* bytes = static_cast<const unsigned char*>(entry.model);
+            ReadSkinnedState(entry, bytes);
+            if ((entry.flags & kRwGeometryChanged) == 0 &&
+                RefreshModelSurfaces(entry, bytes, handle)) {
+                entry.flags |= kRwGeometryChanged;
+                g_rwGeometryChanged.push_back(handle);
+            }
         }
     }
+    CompactRenderWorldGeometry(handleCount);
 
     for (const D2RWModel& entry : removedTail) {
         g_rwRemoved.push_back(static_cast<std::uint32_t>(g_rwModels.size()));
@@ -9890,9 +10004,17 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                         ++bufferMismatch;
                     }
                 }
-                Log("RenderWorldExport geometry: %zu surfaces, %zu streams, %zu skinned; "
+                std::uint32_t skinnedEmpty = 0;
+                for (std::uint32_t handle : g_rwSkinnedHandles) {
+                    const D2RWModel& entry = g_rwModels[handle];
+                    skinnedEmpty += (entry.flags & kRwAlive) != 0 && entry.surfaceCount == 0;
+                }
+                Log("RenderWorldExport geometry: %zu surfaces, %zu streams, %zu skinned "
+                    "(%u alive with 0 surfaces), re-reads %llu, compactions %llu; "
                     "unknown decl %u, not indexed %u, buffers not ID3D11Buffer %u%s.",
                     g_rwSurfaces.size(), g_rwStreams.size(), g_rwSkinnedHandles.size(),
+                    skinnedEmpty, static_cast<unsigned long long>(g_rwSurfaceRereads),
+                    static_cast<unsigned long long>(g_rwCompactions),
                     unknownDecl, notIndexed, bufferMismatch,
                     bufferVtable == nullptr ? " (no static world to compare)" : "");
                 for (std::uint32_t handle : g_rwSkinnedHandles) {
