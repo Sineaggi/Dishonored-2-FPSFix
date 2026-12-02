@@ -542,6 +542,7 @@ std::atomic<std::uint64_t> g_abSourceFlushTicks{0};
 std::atomic<std::uint64_t> g_abSourceFlushOriginalTicks{0};
 std::atomic<std::uint64_t> g_abSourceWrites{0};
 bool SourceLevelWritesSelected();
+void ReadTestLoadSettings();
 bool SourceHandsSelected();
 void ObserveSourceLevelRendererCall();
 bool g_logTimeScale = false;
@@ -1178,6 +1179,7 @@ void LoadConfiguration() {
     g_renderWorldExportEnabled = GetPrivateProfileIntW(
         L"Interpolation", L"RenderWorldExport", 1, path) != 0;
     g_cameraCutLog = GetPrivateProfileIntW(L"Diagnostics", L"CameraCutLog", 0, path) != 0;
+    ReadTestLoadSettings();
     g_renderWorldExportLog = g_renderWorldExportEnabled && GetPrivateProfileIntW(
         L"Interpolation", L"RenderWorldExportLog", 0, path) != 0;
     g_sourceLevelHands = g_sourceLevelWrites &&
@@ -9088,11 +9090,70 @@ constexpr std::uintptr_t kSteamCmdAppendTextRva = 0xFEC70;
 constexpr std::size_t kCmdAppendTextSlot = 0x48;
 SRWLOCK g_loadRequestLock = SRWLOCK_INIT;
 std::vector<std::int32_t> g_loadRequests;
+// [Diagnostics] TestLoadSlots=8,8,46 and TestLoadIntervalSeconds=45: a test
+// run loads each slot in turn, one interval after the previous request (the
+// first one interval after the first flush). Load only.
+std::vector<std::int32_t> g_testLoadSlots;
+std::size_t g_testLoadNext = 0;
+double g_testLoadIntervalSeconds = 45.0;
+LARGE_INTEGER g_testLoadLast{};
+
+void ReadTestLoadSettings() {
+    wchar_t path[MAX_PATH]{};
+    BuildSiblingPath(path, MAX_PATH, L"d2-high-fps-fix.ini");
+    wchar_t list[256]{};
+    GetPrivateProfileStringW(L"Diagnostics", L"TestLoadSlots", L"", list, 256, path);
+    for (wchar_t* cursor = list; *cursor != L'\0';) {
+        wchar_t* end = nullptr;
+        const long slot = wcstol(cursor, &end, 10);
+        if (end == cursor) {
+            ++cursor;
+            continue;
+        }
+        if (slot >= 0) {
+            g_testLoadSlots.push_back(static_cast<std::int32_t>(slot));
+        }
+        cursor = end;
+    }
+    g_testLoadIntervalSeconds = std::max<UINT>(
+        5, GetPrivateProfileIntW(L"Diagnostics", L"TestLoadIntervalSeconds", 45, path));
+    if (!g_testLoadSlots.empty()) {
+        Log("TestLoadSlots: %zu load(s), one every %.0f s.", g_testLoadSlots.size(),
+            g_testLoadIntervalSeconds);
+    }
+}
+
+void QueueDueTestLoad() {
+    if (g_testLoadNext >= g_testLoadSlots.size()) {
+        return;
+    }
+    LARGE_INTEGER now{};
+    LARGE_INTEGER frequency{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    if (g_testLoadLast.QuadPart == 0) {
+        g_testLoadLast = now;
+        return;
+    }
+    const double elapsed = static_cast<double>(now.QuadPart - g_testLoadLast.QuadPart) /
+                           static_cast<double>(frequency.QuadPart);
+    if (elapsed < g_testLoadIntervalSeconds) {
+        return;
+    }
+    g_testLoadLast = now;
+    const std::int32_t slot = g_testLoadSlots[g_testLoadNext++];
+    Log("TestLoadSlots: requesting slot %d (%zu of %zu).", slot, g_testLoadNext,
+        g_testLoadSlots.size());
+    AcquireSRWLockExclusive(&g_loadRequestLock);
+    g_loadRequests.push_back(slot);
+    ReleaseSRWLockExclusive(&g_loadRequestLock);
+}
 
 void AppendQueuedLoadCommands() {
     if (g_layout != &kSteamLayout) {
         return;
     }
+    QueueDueTestLoad();
     std::vector<std::int32_t> requests;
     AcquireSRWLockExclusive(&g_loadRequestLock);
     requests.swap(g_loadRequests);
