@@ -9748,7 +9748,8 @@ void LogInstanceSlotStats() {
         return;
     }
     const std::uint32_t count =
-        std::min<std::uint32_t>(*g_instanceSlots.count, kInstanceSlotCapacity);
+        std::min<std::uint32_t>(static_cast<std::uint32_t>(*g_instanceSlots.count),
+                                kInstanceSlotCapacity);
     std::uint32_t recorded = 0;
     std::uint32_t inSnapshot = 0;
     for (std::uint32_t slot = 0; slot < count; ++slot) {
