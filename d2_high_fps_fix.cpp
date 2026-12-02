@@ -9726,6 +9726,13 @@ void BuildStaticWorldExport(void* world) {
                 next.splineBuffer, next.windBuffer,
                 viewsAsRead ? "" : "; ERROR: the view at +0xF8 does not lead to the arkBuffer at +0xC0");
             if (g_renderWorldExportLog) {
+                // All four should share the ID3D11Buffer vtable.
+                const auto vtableOf = [](const void* object) {
+                    return object != nullptr ? *static_cast<void* const*>(object) : nullptr;
+                };
+                Log("StaticWorldExport vtables: instance %p index %p spline %p wind %p.",
+                    vtableOf(next.instanceBuffer), vtableOf(next.instanceIndexBuffer),
+                    vtableOf(next.splineBuffer), vtableOf(next.windBuffer));
                 for (std::size_t index = 0; index < g_staticDraws.size() && index < 4; ++index) {
                     const D2RWStaticDraw& draw = g_staticDraws[index];
                     Log("StaticWorldExport draw %zu: %08X %08X surface %u flag %08X material %p.",
