@@ -9959,6 +9959,68 @@ bool InstallModelMatricesHook() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Draw ownership at the source. Every model and static-world draw is
+// recorded on a render job thread into that job's deferred context, in
+// order, and a D3D11 hook's draw callback runs synchronously inside the
+// DrawIndexed* call on that same thread. So the plugin sets a thread-local
+// owner just before the engine records a surface's draw and clears it after;
+// D2RW_CurrentDrawOwner, called from the draw callback, returns exactly the
+// draw's owner, with no matrix matching. (re-corpus notes/dyn-model-gather.md,
+// draw path 0x319900 -> 0x2BB550 -> 0x2BB470 -> 0x2BB720)
+// ---------------------------------------------------------------------------
+struct D2RWDrawOwner {
+    std::uint32_t version;        // 1
+    std::uint32_t kind;           // 1 render model surface, 2 static world batch
+    const void* model;            // render model (kind 1) or arkStaticWorldModel (kind 2)
+    const void* drawSurface;      // kind 1: the engine's drawSurface (+8 model, +0x10 geometry)
+    std::uint32_t handle;         // kind 1: model handle (+0x1C18), D2RWModel index
+    std::uint32_t flushSerial;    // newest flush serial when the draw was recorded
+    std::uint32_t viewSerial;     // kind 1: main-view serial its matrices were built for, else 0
+    std::uint32_t entry;          // kind 2: draw entry index (model+0x228 table)
+    std::uint32_t firstInstance;  // kind 2: StartInstanceLocation of the batch
+    std::uint32_t instanceCount;  // kind 2
+};
+static_assert(sizeof(D2RWDrawOwner) == 48, "D2RWDrawOwner layout");
+
+thread_local D2RWDrawOwner t_drawOwner{};
+thread_local bool t_drawOwnerSet = false;
+std::atomic<std::uint64_t> g_drawOwnerSets{0};
+
+void SetModelDrawOwner(const void* drawSurface) {
+    const void* model = ReadAt<const void*>(static_cast<const unsigned char*>(drawSurface), 8);
+    D2RWDrawOwner& owner = t_drawOwner;
+    owner.version = 1;
+    owner.kind = 1;
+    owner.model = model;
+    owner.drawSurface = drawSurface;
+    owner.handle = 0;
+    owner.viewSerial = 0;
+    if (model != nullptr) {
+        std::uint16_t handle = 0;
+        memcpy(&handle, static_cast<const unsigned char*>(model) + kRenderModelHandleOffset,
+               sizeof(handle));
+        owner.handle = handle;
+        if (g_drawnStamps) {
+            const DrawnStamp& stamp = g_drawnStamps[handle];
+            if (stamp.model.load(std::memory_order_relaxed) == model &&
+                stamp.mainView.load(std::memory_order_relaxed) != 0) {
+                owner.viewSerial = stamp.viewSerial.load(std::memory_order_relaxed);
+            }
+        }
+    }
+    owner.flushSerial = g_drawSerial.load(std::memory_order_relaxed);
+    owner.entry = 0;
+    owner.firstInstance = 0;
+    owner.instanceCount = 0;
+    t_drawOwnerSet = true;
+    g_drawOwnerSets.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ClearDrawOwner() {
+    t_drawOwnerSet = false;
+}
+
 const char* ParmName(std::uint32_t index) {
     const auto* declTable = ReadAt<const unsigned char*>(
         reinterpret_cast<const unsigned char*>(g_executableBase), 0x32F3538);
@@ -16240,6 +16302,18 @@ extern "C" __declspec(dllexport) bool D2RW_ReadDrawMatrices(const void* model, f
     }
     entry.lock.store(0, std::memory_order_release);
     return found;
+}
+
+// Call from a D3D11 draw callback (DrawIndexed*, on the context the draw is
+// recorded into, same thread): the engine object that owns this draw, or
+// false when the plugin has no owner for it (not a model or static-world
+// surface draw). The answer is valid only during that call.
+extern "C" __declspec(dllexport) bool D2RW_CurrentDrawOwner(D2RWDrawOwner* out) {
+    if (out == nullptr || !t_drawOwnerSet) {
+        return false;
+    }
+    *out = t_drawOwner;
+    return true;
 }
 
 // A global parameter index (D2RWViewParms::envIndex, material blocks) -> its
