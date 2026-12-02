@@ -9506,13 +9506,31 @@ struct D2RWSnapshot {
     std::uint32_t surfaceCount;
     std::uint32_t streamCount;
     std::uint32_t vertexDeclCount;
-    // Bit 0: the fields below are present (served for GetSnapshot(3) and (4);
-    // version stays 3 so version-3 readers keep working).
+    // Bit 0: modelTimes/viewParms present, bit 1: modelDraw present (served
+    // for GetSnapshot(3) and (4); version stays 3 so version-3 readers keep
+    // working; check each bit before reading the field).
     std::uint32_t extensions;
     // Extension 1 (wind/time inputs).
     const struct D2RWModelTime* modelTimes;  // parallel to models
     const struct D2RWViewParms* viewParms;   // seqlocked, see D2RW_GetViewParms
+    // Extension 2 (bit 1): per model, the inputs 0x340410 uses to build MV/MVP.
+    const struct D2RWModelDraw* modelDraw;   // parallel to models
 };
+// Per model, read when it is added or moves (render-model fields; 0x340410):
+// mv = V(view+0x7450) x world, mvp = P(view+0x7390) x mv, float SSE, row-major
+// rows ((a.y*B1 + a.x*B0) + a.z*B2) + a.w*B3 (0x10AD80), unless drawFlags
+// selects another path: 0x40 identity, 0x80 screen/GUI, 0x20 camera-relative
+// (translation = view camPos - origin). drawFlags2 bit 0 = billboard
+// (0x340970). projScale != 1 with view noProjRebuild == 0: P is rebuilt per
+// model from the view FOV x projScale (0x1098E0).
+struct D2RWModelDraw {
+    std::uint8_t drawFlags;    // model +0x18BC
+    std::uint8_t drawFlags2;   // model +0x18BD
+    std::uint8_t reserved[2];
+    float projScale;           // model +0x18B4
+    float origin[3];           // model +0x1860
+};
+static_assert(sizeof(D2RWModelDraw) == 20, "D2RWModelDraw layout");
 // Per model: the time its shaders see (localTime x = absTime[timeScale] +
 // timeOffset, y = deltaTime[timeScale]; 0x319560).
 struct D2RWModelTime {
@@ -9536,6 +9554,16 @@ struct D2RWViewParms {
     float globalWind[4];           // exe+0x31AF678 (static wind records; never written, zero)
     std::uint16_t envIndex[640];   // global parameter index (decl = D2RW_ParmName)
     float envValue[640][4];
+    // Version 2: the main view's matrices (viewDef offsets, row-major floats
+    // as 0x10AD80 multiplies them) and the per-model projection inputs.
+    float viewMatrix[16];          // viewDef +0x7450 (V)
+    float projectionMatrix[16];    // viewDef +0x7390 (P)
+    float viewProjection[16];      // viewDef +0x7510 (the cb's VP)
+    float prevViewProjection[16];  // viewDef +0x7590
+    float cameraPosition[3];       // viewDef +0x3A78
+    float fov[2];                  // viewDef +0x3A6C, +0x3A70
+    std::uint8_t noProjRebuild;    // viewDef +0x3A66 (nonzero: no per-model P)
+    std::uint8_t reserved[3];
 };
 
 // ---------------------------------------------------------------------------
@@ -9554,7 +9582,7 @@ constexpr unsigned char kSteamViewParmSetupBytes[14] = {
 using ViewParmSetupFn = std::uint64_t(__fastcall*)(void*, void*, void*, void*);
 ViewParmSetupFn g_originalViewParmSetup = nullptr;
 
-D2RWViewParms g_viewParms{1};
+D2RWViewParms g_viewParms{2};
 std::uint64_t g_viewFlushSerial = 0;  // main thread: render-world flushes so far
 std::uint64_t g_viewSetups = 0;
 std::uint64_t g_viewSetupsPerFlushMax = 0;
@@ -9592,6 +9620,13 @@ extern "C" std::uint64_t __fastcall HookViewParmSetup(void* context, void* viewD
         memcpy(out.envIndex, indices, count * sizeof(std::uint16_t));
         memcpy(out.envValue, values, count * 16u);
         out.envCount = count;
+        memcpy(out.viewMatrix, bytes + 0x7450, sizeof(out.viewMatrix));
+        memcpy(out.projectionMatrix, bytes + 0x7390, sizeof(out.projectionMatrix));
+        memcpy(out.viewProjection, bytes + 0x7510, sizeof(out.viewProjection));
+        memcpy(out.prevViewProjection, bytes + 0x7590, sizeof(out.prevViewProjection));
+        memcpy(out.cameraPosition, bytes + 0x3A78, sizeof(out.cameraPosition));
+        memcpy(out.fov, bytes + 0x3A6C, sizeof(out.fov));
+        out.noProjRebuild = bytes[0x3A66];
         MemoryBarrier();
         out.sequence = out.sequence + 1;  // even: stable
         ++g_viewSetups;
@@ -9789,8 +9824,20 @@ void NoteModelTime(std::uint32_t handle, const unsigned char* bytes) {
     time.timeOffset = ReadAt<float>(bytes, 0x1C2C);
     time.timeScale = static_cast<std::uint8_t>((bytes[0x1C31] >> 4) & 7);
 }
+std::vector<D2RWModelDraw> g_rwModelDraw;
+void NoteModelDraw(std::uint32_t handle, const unsigned char* bytes) {
+    if (handle >= g_rwModelDraw.size()) {
+        g_rwModelDraw.resize(static_cast<std::size_t>(handle) + 1);
+    }
+    D2RWModelDraw& draw = g_rwModelDraw[handle];
+    draw.drawFlags = bytes[0x18BC];
+    draw.drawFlags2 = bytes[0x18BD];
+    draw.projScale = ReadAt<float>(bytes, 0x18B4);
+    memcpy(draw.origin, bytes + 0x1860, sizeof(draw.origin));
+}
 void RefreshModelTimes(std::uint32_t /*handleCount*/) {
     g_rwModelTimes.resize(g_rwModels.size());
+    g_rwModelDraw.resize(g_rwModels.size());
 }
 
 // Every buffer in g_rwSurfaces/g_rwStreams holds one reference, taken when
@@ -9827,6 +9874,7 @@ void ClearRenderWorldExport() {
     g_rwSkinnedHandles.clear();
     g_rwGeometryChanged.clear();
     g_rwModelTimes.clear();
+    g_rwModelDraw.clear();
 }
 
 // Flush thread: freed models' slots are marked so the next snapshot reports
@@ -10271,6 +10319,7 @@ bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
         }
         g_rwSurfaceListSeen[handle] = {};
         NoteModelTime(handle, bytes);
+        NoteModelDraw(handle, bytes);
         RefreshModelSurfaces(entry, bytes, handle);
         if (skinned) {
             ReadSkinnedState(entry, bytes);
@@ -10290,6 +10339,7 @@ void NoteRenderWorldMoved(const SourceWorldView& view, void* model, std::uint16_
         return;
     }
     const auto* bytes = static_cast<const unsigned char*>(model);
+    NoteModelDraw(handle, bytes);
     if ((entry.flags & kRwMoved) != 0) {
         // A later flush of the same world in this frame (merged into one
         // snapshot) may have re-blended it: keep world equal to what the cull
@@ -10613,8 +10663,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwSnapshot.vertexDecls = kD2VertexDecls;
     g_rwSnapshot.vertexDeclCount = static_cast<std::uint32_t>(std::size(kD2VertexDecls));
     RefreshModelTimes(handleCount);
-    g_rwSnapshot.extensions = 1;
+    g_rwSnapshot.extensions = 3;
     g_rwSnapshot.modelTimes = g_rwModelTimes.data();
+    g_rwSnapshot.modelDraw = g_rwModelDraw.data();
     g_rwSnapshot.viewParms = &g_viewParms;
     MemoryBarrier();
     g_rwSnapshot.sequence = g_rwSnapshot.sequence + 1;  // even: stable
@@ -15409,7 +15460,9 @@ extern "C" __declspec(dllexport) bool D2RW_MaterialParm(const void* materialPoin
 // The main view's time and environment parameters (D2RWViewParms, version 1),
 // updated once per frame on the main thread; read it with its seqlock.
 extern "C" __declspec(dllexport) const void* D2RW_GetViewParms(std::uint32_t wantVersion) {
-    return wantVersion == 1 && g_layout == &kSteamLayout && g_viewParms.sequence != 0
+    // Version 2 only appends fields, so a version-1 reader gets the same object.
+    return (wantVersion == 1 || wantVersion == 2) && g_layout == &kSteamLayout &&
+                   g_viewParms.sequence != 0
         ? &g_viewParms : nullptr;
 }
 
