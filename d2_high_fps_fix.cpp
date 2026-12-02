@@ -10468,6 +10468,8 @@ std::vector<const void*> g_rwSkinWalkModel;        // per handle: model last wal
 std::vector<std::uint64_t> g_rwSkinClothHash;      // per handle
 std::uint64_t g_rwSkinWalks = 0;
 std::uint64_t g_rwSkinWalkSkips = 0;
+std::uint64_t g_rwSkinSkipChecks = 0;      // RenderWorldExportLog: skipped models re-walked
+std::uint64_t g_rwSkinSkipMismatches = 0;  // ... whose signature had changed (should stay 0)
 
 std::uint64_t ClothPointerHashUnguarded(const unsigned char* model) {
     const std::int32_t lod = ReadAt<std::int32_t>(model, 0x1FB8);
@@ -10952,6 +10954,16 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                 } else if (g_skinnedReadFaulted) {
                     g_rwSkinWalkModel[handle] = nullptr;  // walk again next build
                 }
+            } else if (g_renderWorldExportLog && (g_rwSnapshot.frameIndex & 63) == 0 &&
+                       (entry.flags & kRwGeometryChanged) == 0 &&
+                       handle < g_rwSurfaceListSeen.size()) {
+                // Proof of the skip rule: the walk it saved would have found
+                // the same surfaces.
+                ++g_rwSkinSkipChecks;
+                const RwSurfaceSignature check = ReadSurfaceSignature(bytes, true);
+                if (!g_skinnedReadFaulted && !(check == g_rwSurfaceListSeen[handle])) {
+                    ++g_rwSkinSkipMismatches;
+                }
             }
         }
     }
@@ -11091,11 +11103,14 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     t[4] * toMs, t[5] * toMs);
                 Log("RenderWorldExport palettes: last second %llu evaluated off screen "
                     "(parallel), %llu left to the upload hook; skinned walks %llu, "
-                    "skipped (not committed, cloth unchanged) %llu.",
+                    "skipped (not committed, cloth unchanged) %llu; skip checks %llu, "
+                    "mismatches %llu (since start).",
                     static_cast<unsigned long long>(g_rwPaletteEvaluated),
                     static_cast<unsigned long long>(g_rwPaletteHooked),
                     static_cast<unsigned long long>(g_rwSkinWalks),
-                    static_cast<unsigned long long>(g_rwSkinWalkSkips));
+                    static_cast<unsigned long long>(g_rwSkinWalkSkips),
+                    static_cast<unsigned long long>(g_rwSkinSkipChecks),
+                    static_cast<unsigned long long>(g_rwSkinSkipMismatches));
             }
             std::array<std::uint64_t, 8> classes{};
             for (std::uint32_t handle = 0; handle < g_rwSnapshot.handleCount; ++handle) {
