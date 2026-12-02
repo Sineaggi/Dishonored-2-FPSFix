@@ -15851,6 +15851,35 @@ extern "C" __declspec(dllexport) const void* D2RW_GetViewParms(std::uint32_t wan
         ? &g_viewParms : nullptr;
 }
 
+namespace {
+bool ReadDrawnMatricesUnguarded(const unsigned char* model, float* out) {
+    memcpy(out + 0, model + kRenderModelViewMatrixOffset, 64);
+    memcpy(out + 16, model + kRenderModelMvpMatrixOffset, 64);
+    memcpy(out + 32, model + kRenderModelPreviousViewMatrixOffset, 64);
+    memcpy(out + 48, model + kRenderModelPreviousMvpMatrixOffset, 64);
+    return true;
+}
+}  // namespace
+
+// The matrices the cull job (0x31AD30 -> 0x31B7D0, via 0x340410) last wrote
+// into a render model, i.e. exactly what the GPU copy 0x319560 hands the
+// shader for normal views: out64[0..15] view x model (+0x120), [16..31] MVP
+// (+0x1A0), [32..47] previous view x model (+0x160), [48..63] previous MVP
+// (+0x1E0), in the same layout as D2RWModel::world. One slot per model: the last view to
+// cull it this frame wins, and nothing tags which view that was. Call it on
+// the render thread after the cull jobs (e.g. at a draw), with a model
+// pointer from the current snapshot. Faulting reads return false.
+extern "C" __declspec(dllexport) bool D2RW_ReadDrawnMatrices(const void* model, float* out64) {
+    if (model == nullptr || out64 == nullptr || g_layout != &kSteamLayout) {
+        return false;
+    }
+    __try {
+        return ReadDrawnMatricesUnguarded(static_cast<const unsigned char*>(model), out64);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 // A global parameter index (D2RWViewParms::envIndex, material blocks) -> its
 // name, e.g. "env/atm/fog/windspeed"; null if unknown.
 extern "C" __declspec(dllexport) const char* D2RW_ParmName(std::uint32_t index) {
