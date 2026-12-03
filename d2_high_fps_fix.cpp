@@ -11527,6 +11527,130 @@ std::uint64_t __fastcall HookShadowProbe(std::uint64_t a, std::uint64_t b, std::
     return probe.original(a, b, c, d, e, f, g, h, i, j, k, l);
 }
 
+
+// [Diagnostics] ShadowDrawTrace=1: SDSM probe. The shadow-split writer
+// (Steam 0x330630 / GOG 0x3C4FD0) clamps every cascade far end to its xmm2
+// argument, a max shadow distance computed by its caller (Steam 0x332900 /
+// GOG 0x3C6200) from a 64x64 depth grid (entry 0xE38F1647 in [job+0xE0],
+// samples at data+4+8k) when the SDSM flag (Steam 0x32F8C18 / GOG 0x359AF58)
+// is set; -1 means no clamp. Logged once a second: max distance stats, grid
+// min/max/valid, camera ([view+0x7450] 3x4), and once a raw grid row.
+using SplitWriterFn = std::uint64_t(__fastcall*)(void*, void*, float, std::uint64_t);
+using SdsmScanFn = std::uint64_t(__fastcall*)(void*, std::uint64_t, std::uint64_t, std::uint64_t);
+SplitWriterFn g_originalSplitWriter = nullptr;
+SdsmScanFn g_originalSdsmScan = nullptr;
+std::atomic<std::uint64_t> g_sdsmCalls{0};
+std::atomic<std::uint64_t> g_sdsmNoClamp{0};
+float g_sdsmMin = 1e30f, g_sdsmMax = -1e30f, g_sdsmLast = 0.0f;
+std::uint64_t g_sdsmWindowCalls = 0;
+ULONGLONG g_sdsmLogTick = 0;
+bool g_sdsmRowLogged = false;
+void* g_sdsmLastJob = nullptr;
+
+struct GridStats {
+    int ok = 0;
+    float minA = 0, maxA = 0, minB = 0, maxB = 0;
+    std::uint32_t validA = 0, validB = 0;
+    float row[16] = {};
+    float camera[12] = {};
+    std::int32_t flag = 0;
+};
+int ReadSdsmGrid(const unsigned char* job, GridStats& s) {
+    __try {
+        const std::uintptr_t flagRva = ByBuild(0x32F8C18, 0x359AF58);
+        memcpy(&s.flag, reinterpret_cast<const void*>(g_executableBase + flagRva), sizeof(s.flag));
+        const unsigned char* view = ReadAt<const unsigned char*>(job, 0x70);
+        memcpy(s.camera, view + 0x7450, sizeof(s.camera));
+        const std::uint32_t count = ReadAt<std::uint32_t>(job, 0xE8) & 0xFFFFFF;
+        const unsigned char* list = ReadAt<const unsigned char*>(job, 0xE0);
+        const unsigned char* data = nullptr;
+        for (std::uint32_t i = 0; i < count && data == nullptr; ++i) {
+            const unsigned char* entry = ReadAt<const unsigned char*>(list + 0x10 * i, 0);
+            if (ReadAt<std::uint32_t>(entry, 8) == 0xE38F1647u) {
+                data = ReadAt<const unsigned char*>(entry, 0x10);
+            }
+        }
+        if (data == nullptr) {
+            return 0;
+        }
+        s.minA = s.minB = 1e30f;
+        s.maxA = s.maxB = -1e30f;
+        for (int k = 0; k < 4096; ++k) {
+            float a = 0, b = 0;
+            memcpy(&a, data + 4 + 8 * k, 4);
+            memcpy(&b, data + 8 * k, 4);
+            if (a == a && a > 0.0f && a < 1e30f) { ++s.validA; s.minA = std::min(s.minA, a); s.maxA = std::max(s.maxA, a); }
+            if (b == b && b > 0.0f && b < 1e30f) { ++s.validB; s.minB = std::min(s.minB, b); s.maxB = std::max(s.maxB, b); }
+        }
+        for (int k = 0; k < 16; ++k) {
+            memcpy(&s.row[k], data + 4 + 8 * (32 * 64 + 4 * k), 4);  // row 32, every 4th column
+        }
+        s.ok = 1;
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+std::uint64_t __fastcall HookSplitWriter(void* out, void* view, float maxDistance, std::uint64_t flag) {
+    g_sdsmCalls.fetch_add(1, std::memory_order_relaxed);
+    if (maxDistance < 0.0f) {
+        g_sdsmNoClamp.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_sdsmMin = std::min(g_sdsmMin, maxDistance);
+        g_sdsmMax = std::max(g_sdsmMax, maxDistance);
+    }
+    g_sdsmLast = maxDistance;
+    ++g_sdsmWindowCalls;
+    const ULONGLONG now = GetTickCount64();
+    if (now - g_sdsmLogTick >= 1000 && g_sdsmLastJob != nullptr) {
+        g_sdsmLogTick = now;
+        GridStats s{};
+        ReadSdsmGrid(static_cast<const unsigned char*>(g_sdsmLastJob), s);
+        Log("SDSM: max distance last %g, window min %g max %g (%llu calls), since start %llu calls / %llu "
+            "unclamped (-1); flag %d; grid %s: .y valid %u min %g max %g, .x valid %u min %g max %g; "
+            "camera [%g %g %g %g | %g %g %g %g | %g %g %g %g].",
+            static_cast<double>(maxDistance), static_cast<double>(g_sdsmMin), static_cast<double>(g_sdsmMax),
+            static_cast<unsigned long long>(g_sdsmWindowCalls),
+            static_cast<unsigned long long>(g_sdsmCalls.load()), static_cast<unsigned long long>(g_sdsmNoClamp.load()),
+            s.flag, s.ok ? "read" : "not found/faulted", s.validA, static_cast<double>(s.minA),
+            static_cast<double>(s.maxA), s.validB, static_cast<double>(s.minB), static_cast<double>(s.maxB),
+            s.camera[0], s.camera[1], s.camera[2], s.camera[3], s.camera[4], s.camera[5], s.camera[6],
+            s.camera[7], s.camera[8], s.camera[9], s.camera[10], s.camera[11]);
+        if (s.ok && !g_sdsmRowLogged && maxDistance >= 0.0f) {
+            g_sdsmRowLogged = true;
+            Log("SDSM grid row 32 (.y, every 4th column): %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g %g",
+                s.row[0], s.row[1], s.row[2], s.row[3], s.row[4], s.row[5], s.row[6], s.row[7], s.row[8],
+                s.row[9], s.row[10], s.row[11], s.row[12], s.row[13], s.row[14], s.row[15]);
+        }
+        g_sdsmMin = 1e30f;
+        g_sdsmMax = -1e30f;
+        g_sdsmWindowCalls = 0;
+    }
+    return g_originalSplitWriter(out, view, maxDistance, flag);
+}
+
+std::uint64_t __fastcall HookSdsmScan(void* job, std::uint64_t b, std::uint64_t c, std::uint64_t d) {
+    g_sdsmLastJob = job;
+    return g_originalSdsmScan(job, b, c, d);
+}
+
+void InstallSdsmProbe() {
+    static const unsigned char kSplit[18] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x48, 0x08, 0x56, 0x57,
+                                             0x41, 0x56, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00};
+    static const unsigned char kScan[15] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
+                                            0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18};
+    const std::uintptr_t split = ByBuild(0x330630, 0x3C4FD0);
+    const std::uintptr_t scan = ByBuild(0x332900, 0x3C6200);
+    if (split == 0 || scan == 0) {
+        return;
+    }
+    InstallInlineHook(scan, kScan, sizeof(kScan), reinterpret_cast<const void*>(&HookSdsmScan),
+                      reinterpret_cast<void**>(&g_originalSdsmScan), "SDSM scan probe");
+    InstallInlineHook(split, kSplit, sizeof(kSplit), reinterpret_cast<const void*>(&HookSplitWriter),
+                      reinterpret_cast<void**>(&g_originalSplitWriter), "shadow split writer probe");
+}
+
 void InstallShadowProbes() {
     struct Site {
         const char* name;
@@ -12071,6 +12195,7 @@ void InstallShadowDrawTraceHooks() {
                      reinterpret_cast<void**>(&g_originalShadowDraw), "shadow draw trace");
     InstallShadowProbes();
     InstallCasterBranchCounters();
+    InstallSdsmProbe();
 }
 
 void InstallShadowOwnerHooks() {
