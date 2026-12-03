@@ -475,6 +475,7 @@ FirstPersonRunResult RunFirstPersonAttachment(double fps, double tickScale, bool
     int samples = 0;
     Matrix4 lastPresented{};
     bool lastApplied = false;
+    PresentDelayState delayState{};
     for (int frame = 0; frame < kFrames; ++frame) {
         clock.Advance(frame == 0 ? 0.0 : frameSeconds, 1.0, tickScale);
         const double gameTime = clock.simulation * tickScale;
@@ -498,6 +499,7 @@ FirstPersonRunResult RunFirstPersonAttachment(double fps, double tickScale, bool
         context.scaledTime = clock.scaled;
         context.simulationTime = clock.simulation;
         context.intervalScale = 1.0 / std::min(1.0, tickScale);
+        UpdatePresentDelay(delayState, context);
         WorldMatrixCorrection correction{};
         const bool applied =
             BuildFirstPersonCorrection(model, 0xABCDEF, state, context, correction);

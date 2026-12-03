@@ -547,6 +547,7 @@ bool InstallInlineHook(std::uintptr_t rva, const unsigned char* expected, std::s
 void TryInstallOverlayPresentHook();
 void UpdateForcedBloodEffect();
 void UpdateSlowMotionKey();
+void ReleaseSlowMotionBeforeWorldFree();
 void SyncFpsFixCvars();
 struct Transform;
 void NoteCameraOrigins(const Transform& raw, const Transform& output);
@@ -779,9 +780,27 @@ struct PresentationContext {
     double simulationTime = 0.0;
     // Stretches the sample-interval limits while slow motion lengthens ticks.
     double intervalScale = 1.0;
+    // Slow motion only: how far presentation trails scaledTime, so the
+    // presented time never passes the newest tick (see UpdatePresentDelay).
+    double presentDelay = 0.0;
     std::uint64_t serial = 0;
     bool valid = false;
 };
+
+// The newest tick's time leads or trails scaledTime depending on how the frame
+// rounds its tick count (by up to half a tick either way when it rounds to
+// nearest, up to a whole tick behind when it floors). Presenting at
+// scaledTime - (the largest lead seen over the last eight ticks) stays inside
+// the newest pair at every frame, whichever rounding the game uses; eight
+// ticks cover the frame/tick beat when a tick spans only one or two frames.
+struct PresentDelayState {
+    static constexpr int kTicks = 8;
+    bool active = false;
+    double tickTime = 0.0;
+    int newest = 0;
+    double leads[kTicks]{};
+};
+PresentDelayState g_presentDelayState;
 
 SRWLOCK g_presentationContextLock = SRWLOCK_INIT;
 PresentationContext g_presentationContext;
@@ -791,7 +810,8 @@ void PublishPresentationContext();
 bool ReadPresentationContext(PresentationContext& context);
 double SampleIntervalScale();
 bool PresentBehindActive(double intervalScale);
-double PresentBehindAlpha(double scaledTime, double previousTime, double currentTime);
+double PresentBehindAlpha(double presentTime, double previousTime, double currentTime);
+void UpdatePresentDelay(PresentDelayState& state, PresentationContext& context);
 void NoteSlowMotionHandsOutput(const void* model, const void* palette, std::uint32_t joints,
                                double alpha);
 bool RuntimeTransformInterpolationEnabled();
@@ -3133,7 +3153,7 @@ bool BuildWorldTransformCorrection(const void* renderModel,
         track->currentTime + kNativeSimulationStep * context.intervalScale);
     const double alpha =
         PresentBehindActive(context.intervalScale)
-            ? PresentBehindAlpha(context.scaledTime, track->previousTime, track->currentTime)
+            ? PresentBehindAlpha(context.scaledTime - context.presentDelay, track->previousTime, track->currentTime)
             : (targetTime - track->previousTime) / interval;
     Matrix4 target{};
     if (!InterpolateWorldMatrices(track->previous, track->current, alpha,
@@ -3359,7 +3379,7 @@ bool EvaluateFirstPersonAttachment(const void* renderModel, std::uintptr_t vtabl
 
     const double alpha =
         PresentBehindActive(context.intervalScale)
-            ? PresentBehindAlpha(context.scaledTime, track->previousTime, track->currentTime)
+            ? PresentBehindAlpha(context.scaledTime - context.presentDelay, track->previousTime, track->currentTime)
             : Clamp((context.scaledTime - track->previousTime) / interval, kMinimumAlpha,
                     kMaximumAlpha);
     Matrix4 presentedLocal{};
@@ -4973,7 +4993,7 @@ bool PrepareSkeletalPose(
         pairInterval <= kMaximumSkeletalStateInterval * context.intervalScale) {
         const double alpha =
             PresentBehindActive(context.intervalScale)
-                ? PresentBehindAlpha(context.scaledTime, track->previousTime,
+                ? PresentBehindAlpha(context.scaledTime - context.presentDelay, track->previousTime,
                                      track->simulationTime)
                 : Clamp((context.scaledTime - track->previousTime) / pairInterval,
                         kMinimumAlpha, kMaximumAlpha);
@@ -5962,6 +5982,9 @@ void PublishPresentationContext() {
         context.intervalScale = SampleIntervalScale();
         context.valid = std::isfinite(context.scaledTime) &&
                         std::isfinite(context.simulationTime);
+        if (context.valid) {
+            UpdatePresentDelay(g_presentDelayState, context);
+        }
     }
 
     AcquireSRWLockExclusive(&g_presentationContextLock);
@@ -6242,7 +6265,7 @@ double SampleIntervalScale() {
 // extrapolating a whole long tick ahead: skeletons overshoot (alpha up to 2) and
 // snap back when the next pose arrives, and world models, whose extrapolation
 // is capped at one native tick, freeze and step. While slow motion holds
-// (intervalScale > 1) the pair is presented one interval behind instead: pure
+// (intervalScale > 1) presentation trails the newest tick instead: pure
 // interpolation, continuous across pair changes. Ctrl+SlowMotionKey compares.
 std::atomic<bool> g_slowMotionPresentBehind{true};
 
@@ -6334,12 +6357,41 @@ bool PresentBehindActive(double intervalScale) {
            g_slowMotionPresentBehind.load(std::memory_order_relaxed);
 }
 
-double PresentBehindAlpha(double scaledTime, double previousTime, double currentTime) {
+double PresentBehindAlpha(double presentTime, double previousTime, double currentTime) {
     const double interval = currentTime - previousTime;
     if (!(interval > kTimeEpsilon)) {
         return 1.0;
     }
-    return Clamp((scaledTime - interval - previousTime) / interval, 0.0, 1.0);
+    return Clamp((presentTime - previousTime) / interval, 0.0, 1.0);
+}
+
+void UpdatePresentDelay(PresentDelayState& state, PresentationContext& context) {
+    if (!(context.intervalScale > 1.0 + 1.0e-6)) {
+        state.active = false;
+        context.presentDelay = 0.0;
+        return;
+    }
+    const double lead = context.scaledTime - context.simulationTime;
+    if (!state.active) {
+        state.active = true;
+        state.tickTime = context.simulationTime;
+        state.newest = 0;
+        for (double& value : state.leads) {
+            value = lead;
+        }
+    } else if (context.simulationTime != state.tickTime) {
+        state.tickTime = context.simulationTime;
+        state.newest = (state.newest + 1) % PresentDelayState::kTicks;
+        state.leads[state.newest] = lead;
+    } else {
+        state.leads[state.newest] = std::max(state.leads[state.newest], lead);
+    }
+    double largest = state.leads[0];
+    for (double value : state.leads) {
+        largest = std::max(largest, value);
+    }
+    context.presentDelay =
+        Clamp(largest, 0.0, kNativeSimulationStep * context.intervalScale);
 }
 
 bool TimeScaleChanged(float logged, float current) {
@@ -8801,7 +8853,7 @@ void UpdateSourceTrack(SourceTrack& track, const PresentationContext& context,
                                             track.currentTime + kNativeSimulationStep);
             const double alpha =
                 PresentBehindActive(context.intervalScale)
-                    ? PresentBehindAlpha(context.scaledTime, track.previousTime,
+                    ? PresentBehindAlpha(context.scaledTime - context.presentDelay, track.previousTime,
                                          track.currentTime)
                     : (targetTime - track.previousTime) / interval;
             Matrix4 target{};
@@ -16732,6 +16784,7 @@ void NoteWorldFreed(void* world, const char* what) {
 }
 
 extern "C" void* __fastcall HookFreeWorld(void* world) {
+    ReleaseSlowMotionBeforeWorldFree();
     NoteWorldFreed(world, "FreeWorld");
     return g_originalFreeWorld(world);
 }
@@ -17088,12 +17141,40 @@ bool g_slowMotionKeyWasDown = false;
 bool g_slowMotionRequested = false;
 std::uint32_t g_slowMotionRequestId = 0;
 const void* g_slowMotionGameLocal = nullptr;
+DWORD g_slowMotionThread = 0;
 
 unsigned char* ReadGameLocal() {
     unsigned char* gameLocal = nullptr;
     memcpy(&gameLocal, reinterpret_cast<const void*>(g_executableBase + kSteamGameLocalPointerRva),
            sizeof(gameLocal));
     return gameLocal;
+}
+
+// Pops our request, as the wheel does whenever it closes. The game never tears
+// a level down with the wheel's bend active, and a level ended with ours still
+// pushed crashed at unload (2026-12-03, v49), so ours is popped as soon as the
+// game stops allowing bends (menus, loads) and before a render world is freed.
+void ReleaseSlowMotionRequest(const char* why) {
+    if (!g_slowMotionRequested || GetCurrentThreadId() != g_slowMotionThread) {
+        return;
+    }
+    unsigned char* gameLocal = ReadGameLocal();
+    g_slowMotionRequested = false;
+    if (gameLocal == nullptr || gameLocal != g_slowMotionGameLocal) {
+        Log("SlowMotionKey: the game changed; request %u dropped with it.",
+            g_slowMotionRequestId);
+        return;
+    }
+    reinterpret_cast<TimeScalePopFn>(g_executableBase + kSteamTimeScalePopRva)(
+        gameLocal + kGameLocalTimeScaleManagerOffset, g_slowMotionRequestId,
+        g_slowMotionEaseOut);
+    Log("SlowMotionKey: released time bend %u (%s).", g_slowMotionRequestId, why);
+}
+
+void ReleaseSlowMotionBeforeWorldFree() {
+    if (g_slowMotionRequested) {
+        ReleaseSlowMotionRequest("a render world is being freed");
+    }
 }
 
 void UpdateSlowMotionKey() {
@@ -17103,9 +17184,13 @@ void UpdateSlowMotionKey() {
     unsigned char* gameLocal = ReadGameLocal();
     if (g_slowMotionRequested && gameLocal != g_slowMotionGameLocal) {
         // A load replaced the game (and its manager): our request went with it.
-        g_slowMotionRequested = false;
-        Log("SlowMotionKey: the game changed; request %u dropped with it.",
-            g_slowMotionRequestId);
+        ReleaseSlowMotionRequest("game changed");
+    }
+    if (g_slowMotionRequested &&
+        !reinterpret_cast<BendTimeAllowedFn>(g_executableBase + kSteamBendTimeAllowedRva)(
+            gameLocal + kGameLocalLogicStateOffset)) {
+        ReleaseSlowMotionRequest("the game stopped allowing time bends");
+        PlayToggleCue(ToggleCue::Off);
     }
     const bool down = (GetAsyncKeyState(g_slowMotionKey) & 0x8000) != 0;
     const bool pressed = down && !g_slowMotionKeyWasDown;
@@ -17151,6 +17236,7 @@ void UpdateSlowMotionKey() {
     g_slowMotionRequestId = id;
     g_slowMotionRequested = true;
     g_slowMotionGameLocal = gameLocal;
+    g_slowMotionThread = GetCurrentThreadId();
     PlayToggleCue(ToggleCue::On);
     Log("SlowMotionKey: time bend %u on (world %.3f, unbent %.3f, ease-in %.2f s, thread %lu).",
         id, g_slowMotionWorldScale, g_slowMotionUnbentScale, g_slowMotionEaseIn,
