@@ -12428,6 +12428,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     }
                     std::uint32_t resolved = 0, defaults = 0, alphaTest = 0, noSrv = 0, noResource = 0;
                     std::uint32_t noImage = 0, noFormat = 0, srvNoResource = 0;
+                    std::uint32_t formatChecked = 0, formatMismatch = 0;
                     for (const void* material : materials) {
                         D2RWMaterialTextures textures{};
                         if (D2RW_MaterialTextures(material, &textures)) {
@@ -12438,6 +12439,17 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                                         textures.albedoViewFormat == 0;
                             srvNoResource += textures.albedoSRV != nullptr &&
                                              textures.albedoResource == nullptr;
+                            if (textures.albedoSRV != nullptr) {
+                                // The exported format must equal the one the
+                                // game created its SRV with.
+                                D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+                                static_cast<ID3D11ShaderResourceView*>(textures.albedoSRV)
+                                    ->GetDesc(&desc);
+                                ++formatChecked;
+                                formatMismatch +=
+                                    static_cast<std::uint32_t>(desc.Format) !=
+                                    textures.albedoViewFormat;
+                            }
                         }
                         defaults += (textures.flags & D2RW_MATERIAL_DEFAULT_VALUE) != 0;
                         alphaTest += (textures.flags & D2RW_MATERIAL_ALPHA_TEST) != 0;
@@ -12445,9 +12457,10 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     }
                     Log("RenderWorldExport materials: %zu distinct, albedo view %u (default value %u), "
                         "SRV not yet created %u, not resident %u (with a stale SRV %u), no image %u, "
-                        "resident without a view format %u, alpha test %u.",
+                        "resident without a view format %u, view format checked against the game's "
+                        "SRV %u (mismatch %u), alpha test %u.",
                         materials.size(), resolved, defaults, noSrv, noResource, srvNoResource,
-                        noImage, noFormat, alphaTest);
+                        noImage, noFormat, formatChecked, formatMismatch, alphaTest);
                     // Which texture parameters the game actually binds: per
                     // parameter name, materials holding it and how many of
                     // those views have an SRV (built only for parameters the
