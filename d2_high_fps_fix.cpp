@@ -11256,6 +11256,76 @@ int ReadCasterListCount(std::uint64_t list, std::uint32_t& count) {
     }
 }
 
+// Once a second (rigid caster loop only): the cull inputs. arg5 is the matrix
+// the cull reads ([rcx..rcx+0x30] with rcx = arg5), arg6 the float that picks
+// the variant (0x1560A0 when arg6 < 0, else 0x155E20 / Steam 0x109E40 / 0x10A0D0),
+// record 0 +0x10 the bounds pointer (min +0, max +0x10), +8 the transform pointer.
+struct CullDump {
+    float matrix[16];
+    float bounds[8];
+    float transform[16];
+    std::uint64_t boundsPointer;
+    std::uint64_t transformPointer;
+};
+int ReadCullDump(std::uint64_t matrix, std::uint64_t list, CullDump& out) {
+    __try {
+        memcpy(out.matrix, reinterpret_cast<const void*>(matrix), sizeof(out.matrix));
+        const auto records = ReadAt<std::uint64_t>(reinterpret_cast<const unsigned char*>(list), 0);
+        out.transformPointer = ReadAt<std::uint64_t>(reinterpret_cast<const unsigned char*>(records), 8);
+        out.boundsPointer = ReadAt<std::uint64_t>(reinterpret_cast<const unsigned char*>(records), 0x10);
+        memcpy(out.bounds, reinterpret_cast<const void*>(out.boundsPointer), sizeof(out.bounds));
+        memcpy(out.transform, reinterpret_cast<const void*>(out.transformPointer), sizeof(out.transform));
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+std::atomic<ULONGLONG> g_cullDumpTick{0};
+std::atomic<std::uint64_t> g_cullVariantNegative{0};  // arg6 < 0: 0x1560A0 / 0x109E40
+std::atomic<std::uint64_t> g_cullVariantOther{0};
+void FormatFloats(char* out, std::size_t size, const float* values, std::size_t count) {
+    std::size_t used = 0;
+    out[0] = 0;
+    for (std::size_t i = 0; i < count && used < size; ++i) {
+        const int n = snprintf(out + used, size - used, i % 4 == 3 && i + 1 < count ? "%g | " : "%g ",
+                               static_cast<double>(values[i]));
+        if (n < 0) {
+            break;
+        }
+        used += static_cast<std::size_t>(n);
+    }
+}
+void DumpCullInputs(std::uint64_t list, std::uint64_t matrix, std::uint64_t arg6) {
+    float scale = 0.0f;
+    const std::uint32_t bits = static_cast<std::uint32_t>(arg6);
+    memcpy(&scale, &bits, sizeof(scale));
+    const bool negative = 0.0f > scale;
+    (negative ? g_cullVariantNegative : g_cullVariantOther).fetch_add(1, std::memory_order_relaxed);
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG last = g_cullDumpTick.load(std::memory_order_relaxed);
+    if (now - last < 1000 || !g_cullDumpTick.compare_exchange_strong(last, now)) {
+        return;
+    }
+    CullDump dump{};
+    if (ReadCullDump(matrix, list, dump) == 0) {
+        Log("ShadowDrawTrace cull inputs: read faulted (arg5 %p, list %p).",
+            reinterpret_cast<void*>(matrix), reinterpret_cast<void*>(list));
+        return;
+    }
+    char m[512], b[256], x[512];
+    FormatFloats(m, sizeof(m), dump.matrix, 16);
+    FormatFloats(b, sizeof(b), dump.bounds, 8);
+    FormatFloats(x, sizeof(x), dump.transform, 16);
+    Log("ShadowDrawTrace cull inputs: arg5 %p matrix [%s]; arg6 %g (0x%08X), variant %s "
+        "(since start: arg6<0 %llu, else %llu); record0 bounds %p [%s]; transform %p [%s].",
+        reinterpret_cast<void*>(matrix), m, static_cast<double>(scale), bits,
+        negative ? "arg6<0 (0x1560A0/0x109E40)" : "else (0x155E20/0x10A0D0)",
+        static_cast<unsigned long long>(g_cullVariantNegative.load()),
+        static_cast<unsigned long long>(g_cullVariantOther.load()),
+        reinterpret_cast<void*>(dump.boundsPointer), b,
+        reinterpret_cast<void*>(dump.transformPointer), x);
+}
+
 template <int N>
 std::uint64_t __fastcall HookShadowProbe(std::uint64_t a, std::uint64_t b, std::uint64_t c,
                                          std::uint64_t d, std::uint64_t e, std::uint64_t f,
@@ -11273,6 +11343,9 @@ std::uint64_t __fastcall HookShadowProbe(std::uint64_t a, std::uint64_t b, std::
                 .fetch_add(1, std::memory_order_relaxed);
         } else {
             probe.records.fetch_add(count, std::memory_order_relaxed);
+            if (N == 2) {
+                DumpCullInputs(c, e, f);
+            }
         }
     }
     return probe.original(a, b, c, d, e, f, g, h, i, j, k, l);
