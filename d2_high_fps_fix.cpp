@@ -11212,6 +11212,7 @@ void LogShadowDrawCallers() {
         line.c_str(), static_cast<unsigned long long>(g_shadowDrawCallersOverflow.load()));
 }
 
+
 extern "C" std::uint64_t __fastcall HookShadowJob(void* job, std::uint64_t dynamic) {
     std::uint16_t view = 0;
     std::uint16_t index = 0;
@@ -11253,6 +11254,26 @@ int NoteShadowOwnerFault(int which, std::uint32_t code, const void* input) {
         g_shadowOwnerFirstFaultInput[which].store(input, std::memory_order_relaxed);
     }
     return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void LogShadowOwnerEntries() {
+    Log("RenderWorldExport shadow owner entries (since start): casters %llu (faults "
+        "%llu, first 0x%08X at %p), static %llu = sun %llu / local %llu %llu %llu "
+        "(faults %llu, first 0x%08X at %p); dynamic jobs %llu; model surface draws "
+        "inside shadow jobs %llu.",
+        static_cast<unsigned long long>(g_shadowOwnerCalls[0].load()),
+        static_cast<unsigned long long>(g_shadowOwnerFaults[0].load()),
+        g_shadowOwnerFirstFault[0].load(), g_shadowOwnerFirstFaultInput[0].load(),
+        static_cast<unsigned long long>(g_shadowOwnerCalls[1].load()),
+        static_cast<unsigned long long>(g_shadowStaticPassCalls[3].load()),
+        static_cast<unsigned long long>(g_shadowStaticPassCalls[4].load()),
+        static_cast<unsigned long long>(g_shadowStaticPassCalls[5].load()),
+        static_cast<unsigned long long>(g_shadowStaticPassCalls[6].load()),
+        static_cast<unsigned long long>(g_shadowOwnerFaults[1].load()),
+        g_shadowOwnerFirstFault[1].load(), g_shadowOwnerFirstFaultInput[1].load(),
+        static_cast<unsigned long long>(g_shadowJobsDynamic.load()),
+        static_cast<unsigned long long>(g_modelDrawsInShadowJobs.load()));
+    LogShadowDrawCallers();
 }
 
 void SetShadowView(D2RWDrawOwner& owner) {
@@ -13187,23 +13208,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_shadowOwnerNoView.load()),
                     static_cast<unsigned long long>(g_shadowOwnerNoModel.load()),
                     static_cast<unsigned long long>(g_shadowOwnerNoIds.load()));
-                Log("RenderWorldExport shadow owner entries (since start): casters %llu (faults "
-                    "%llu, first 0x%08X at %p), static %llu = sun %llu / local %llu %llu %llu "
-                    "(faults %llu, first 0x%08X at %p); dynamic jobs %llu; model surface draws "
-                    "inside shadow jobs %llu.",
-                    static_cast<unsigned long long>(g_shadowOwnerCalls[0].load()),
-                    static_cast<unsigned long long>(g_shadowOwnerFaults[0].load()),
-                    g_shadowOwnerFirstFault[0].load(), g_shadowOwnerFirstFaultInput[0].load(),
-                    static_cast<unsigned long long>(g_shadowOwnerCalls[1].load()),
-                    static_cast<unsigned long long>(g_shadowStaticPassCalls[3].load()),
-                    static_cast<unsigned long long>(g_shadowStaticPassCalls[4].load()),
-                    static_cast<unsigned long long>(g_shadowStaticPassCalls[5].load()),
-                    static_cast<unsigned long long>(g_shadowStaticPassCalls[6].load()),
-                    static_cast<unsigned long long>(g_shadowOwnerFaults[1].load()),
-                    g_shadowOwnerFirstFault[1].load(), g_shadowOwnerFirstFaultInput[1].load(),
-                    static_cast<unsigned long long>(g_shadowJobsDynamic.load()),
-                    static_cast<unsigned long long>(g_modelDrawsInShadowJobs.load()));
-                LogShadowDrawCallers();
+                LogShadowOwnerEntries();
                 Log("RenderWorldExport pass tasks (since start): SSAO %llu, SCREENSHADOWS %llu, "
                     "RENDER_WATER %llu.",
                     static_cast<unsigned long long>(g_passCalls[1].load()),
@@ -13836,6 +13841,14 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
     if (g_flushHookOnly) {
         g_originalRenderWorldFlush(world, argument);
         g_sourceFlushInProgress.store(false, std::memory_order_release);
+        // The export's own summary is skipped here; keep the shadow owner and
+        // trace counters visible (once a second) for diagnostics.
+        static ULONGLONG lastShadowLog = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (g_renderWorldExportLog && now - lastShadowLog >= 1000) {
+            lastShadowLog = now;
+            LogShadowOwnerEntries();
+        }
         return;
     }
     D2_FRAME("FPS-fix flush");
