@@ -10768,6 +10768,106 @@ void InstallShadowOwnerHooks() {
     InstallShadowStaticSite("static local 0x2A4850", 0x2A5369, 6);
 }
 
+// ---------------------------------------------------------------------------
+// Current render pass (re-corpus notes/render-pass-tasks.md). The
+// ARK_RENDERPASS task functions are registered in 0x34FE00 and called by the
+// job runner (0x2C5D50/0x2C5F60, call [job+0D8h]) with rcx = job; they
+// record the pass synchronously on the calling thread into the job's
+// deferred context. view = [job+0x70] (the viewDef 0x3586A0 sees). A C++
+// wrapper per task sets a thread-local pass for the call.
+// ---------------------------------------------------------------------------
+struct D2RWPass {
+    std::uint32_t version;      // 1
+    std::uint32_t passId;       // 1 SSAO, 2 SCREENSHADOWS, 3 RENDER_WATER
+    std::uint64_t viewSerial;   // main-view serial of [job+0x70], 0 if not a main view
+    const void* view;           // [job+0x70]
+    std::uint32_t flushSerial;  // newest flush serial when the pass started (as in D2RWDrawOwner)
+    std::uint32_t reserved;
+};
+static_assert(sizeof(D2RWPass) == 32, "D2RWPass layout");
+thread_local D2RWPass t_pass{};
+thread_local bool t_passSet = false;
+std::atomic<std::uint64_t> g_passCalls[4]{};
+
+using PassTaskFn = std::uint64_t(__fastcall*)(void*);
+PassTaskFn g_originalPassTask[4] = {};
+
+template <std::uint32_t PassId>
+std::uint64_t __fastcall HookPassTask(void* job) {
+    D2RWPass pass{};
+    pass.version = 1;
+    pass.passId = PassId;
+    pass.flushSerial = g_drawSerial.load(std::memory_order_relaxed);
+    __try {
+        pass.view = ReadAt<const void*>(static_cast<const unsigned char*>(job), 0x70);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        pass.view = nullptr;
+    }
+    std::uint32_t serial = 0;
+    if (pass.view != nullptr && MainViewSerial(pass.view, serial)) {
+        pass.viewSerial = serial;
+    }
+    t_pass = pass;
+    t_passSet = true;
+    g_passCalls[PassId].fetch_add(1, std::memory_order_relaxed);
+    const std::uint64_t result = g_originalPassTask[PassId](job);
+    t_passSet = false;
+    return result;
+}
+
+// Like InstallInlineHook, but the entry gets a 5-byte jmp rel32 to a near
+// relay (absolute jmp to the hook), so only `length` >= 5 bytes (whole
+// prologue instructions) are replayed in the trampoline.
+bool InstallInlineHookNear(std::uintptr_t rva, const unsigned char* expected, std::size_t length,
+                           const void* hook, void** original, const char* description) {
+    auto* entry = reinterpret_cast<unsigned char*>(g_executableBase + rva);
+    if (length < 5 || length > kMaximumHookLength || memcmp(entry, expected, length) != 0) {
+        Log("%s hook bytes do not match; not installed.", description);
+        return false;
+    }
+    unsigned char* trampoline = AllocateHookTrampoline();
+    auto* relay = static_cast<unsigned char*>(AllocateRelayNear(reinterpret_cast<std::uintptr_t>(entry)));
+    if (trampoline == nullptr || relay == nullptr) {
+        Log("%s hook not installed: no trampoline or relay memory.", description);
+        return false;
+    }
+    memcpy(trampoline, entry, length);
+    WriteAbsoluteIndirectJump(trampoline + length, entry + length);
+    FlushInstructionCache(GetCurrentProcess(), trampoline, length + kAbsoluteJumpLength);
+    WriteAbsoluteIndirectJump(relay, hook);
+    FlushInstructionCache(GetCurrentProcess(), relay, kAbsoluteJumpLength);
+    RegisterTrampolineUnwind(trampoline, entry, description);
+    *original = trampoline;
+    if (!PatchJumpRel32(entry, length, relay)) {
+        Log("%s hook not installed: entry patch failed.", description);
+        return false;
+    }
+    Log("Installed the %s hook at RVA 0x%llX.", description, static_cast<unsigned long long>(rva));
+    return true;
+}
+
+void InstallPassTaskHooks() {
+    if (g_layout != &kSteamLayout) {
+        return;
+    }
+    // SSAO 0x305BE0: push rbx; push rsi; sub rsp,68h (7 bytes; a rel32 call follows at +10).
+    static const unsigned char ssao[7] = {0x40, 0x53, 0x56, 0x48, 0x83, 0xEC, 0x68};
+    InstallInlineHookNear(0x305BE0, ssao, sizeof(ssao), reinterpret_cast<const void*>(&HookPassTask<1>),
+                          reinterpret_cast<void**>(&g_originalPassTask[1]), "SSAO pass");
+    // SCREENSHADOWS 0x32C7F0: mov rax,rsp; 5 pushes; lea rbp,[rax-1B8h] (19 bytes).
+    static const unsigned char screenShadows[19] = {0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41,
+                                                    0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D,
+                                                    0xA8, 0x48, 0xFE, 0xFF, 0xFF};
+    InstallInlineHook(0x32C7F0, screenShadows, sizeof(screenShadows),
+                      reinterpret_cast<const void*>(&HookPassTask<2>),
+                      reinterpret_cast<void**>(&g_originalPassTask[2]), "SCREENSHADOWS pass");
+    // RENDER_WATER 0x3045A0: push rbx; push rbp; push rdi; sub rsp,110h; mov rdi,rcx (14 bytes).
+    static const unsigned char water[14] = {0x40, 0x53, 0x55, 0x57, 0x48, 0x81, 0xEC,
+                                            0x10, 0x01, 0x00, 0x00, 0x48, 0x8B, 0xF9};
+    InstallInlineHook(0x3045A0, water, sizeof(water), reinterpret_cast<const void*>(&HookPassTask<3>),
+                      reinterpret_cast<void**>(&g_originalPassTask[3]), "RENDER_WATER pass");
+}
+
 const char* ParmName(std::uint32_t index) {
     const auto* declTable = ReadAt<const unsigned char*>(
         reinterpret_cast<const unsigned char*>(g_executableBase), 0x32F3538);
@@ -12216,6 +12316,11 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_shadowOwnerNoView.load()),
                     static_cast<unsigned long long>(g_shadowOwnerNoModel.load()),
                     static_cast<unsigned long long>(g_shadowOwnerNoIds.load()));
+                Log("RenderWorldExport pass tasks (since start): SSAO %llu, SCREENSHADOWS %llu, "
+                    "RENDER_WATER %llu.",
+                    static_cast<unsigned long long>(g_passCalls[1].load()),
+                    static_cast<unsigned long long>(g_passCalls[2].load()),
+                    static_cast<unsigned long long>(g_passCalls[3].load()));
                 Log("RenderWorldExport draw matrices (since start): 0x319BB0 builds %llu, "
                     "main view %llu (last other view %p, main %p), same model again in "
                     "a frame %llu, calls from other sites %llu.",
@@ -16923,6 +17028,7 @@ DWORD WINAPI InstallThread(void*) {
             InstallModelSurfaceDrawHook();
             InstallStaticDrawOwnerHooks();
             InstallShadowOwnerHooks();
+            InstallPassTaskHooks();
         }
         if (g_overlay) {
             InstallDevGuiTextLogHook();
@@ -17091,6 +17197,16 @@ extern "C" __declspec(dllexport) bool D2RW_CurrentDrawOwnerEx(void* out, std::ui
         return false;
     }
     memcpy(out, &t_drawOwner, std::min<std::size_t>(size, sizeof(D2RWDrawOwner)));
+    return true;
+}
+
+// The render pass the calling thread is recording (D2RWPass, version 1);
+// copies min(size, 32). False outside a hooked pass task.
+extern "C" __declspec(dllexport) bool D2RW_CurrentPass(void* out, std::uint32_t size) {
+    if (out == nullptr || size < 8 || !t_passSet) {
+        return false;
+    }
+    memcpy(out, &t_pass, std::min<std::size_t>(size, sizeof(D2RWPass)));
     return true;
 }
 
