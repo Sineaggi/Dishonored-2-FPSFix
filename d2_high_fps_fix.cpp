@@ -4146,6 +4146,9 @@ bool g_teleportLog = false;
 struct TeleportEvent {
     std::atomic<std::uint64_t> serial{0};
     std::atomic<const void*> entity{nullptr};
+    // [entity+0xF0]: the entity's idRenderModel*, which Teleport_r updates and
+    // marks dirty in the same call (re-corpus notes/entity-render-model-link.md).
+    std::atomic<const void*> model{nullptr};
     std::atomic<std::uint32_t> depth{0};
     std::atomic<std::uint32_t> matched{0};  // 1 world, 2 skeleton, 4 camera
 };
@@ -4172,6 +4175,7 @@ std::atomic<int> g_teleportLogLines{0};
 constexpr int kTeleportLogLineLimit = 300;
 
 unsigned long long EntityTypeRva(const void* entity);
+constexpr std::size_t kEntityRenderModelOffset = 0xF0;
 
 // Game thread (Teleport_r entry). One writer per serial.
 void RecordTeleport(const void* entity, int depth) {
@@ -4183,6 +4187,13 @@ void RecordTeleport(const void* entity, int depth) {
     }
     slot.serial.store(0, std::memory_order_release);
     slot.entity.store(entity, std::memory_order_relaxed);
+    const void* model = nullptr;
+    if (IsReadableMemory(static_cast<const unsigned char*>(entity) + kEntityRenderModelOffset,
+                         sizeof(model))) {
+        memcpy(&model, static_cast<const unsigned char*>(entity) + kEntityRenderModelOffset,
+               sizeof(model));
+    }
+    slot.model.store(model, std::memory_order_relaxed);
     slot.depth.store(static_cast<std::uint32_t>(depth), std::memory_order_relaxed);
     slot.matched.store(0, std::memory_order_relaxed);
     slot.serial.store(serial, std::memory_order_release);
@@ -4227,9 +4238,11 @@ void LogTeleportCall(const void* entity, const float* position, int depth,
         static_cast<unsigned long>(GetCurrentThreadId()));
 }
 
-// True when `owner` was teleported after serial `since`; advances `since` to
-// the last published event. `kind` marks matched events (1/2/4).
-bool TeleportedSince(const void* owner, std::uint64_t& since, std::uint32_t kind) {
+// True when `key` was teleported after serial `since`; advances `since` to
+// the last published event. `kind` marks matched events (1 world and 2
+// skeleton match the render model, 4 camera the player entity).
+bool TeleportedSince(const void* key, std::uint64_t& since, std::uint32_t kind) {
+    const bool byModel = kind != 4;
     const std::uint64_t now = g_teleportSerial.load(std::memory_order_acquire);
     if (now == since) {
         return false;
@@ -4251,8 +4264,9 @@ bool TeleportedSince(const void* owner, std::uint64_t& since, std::uint32_t kind
         if (published < serial) {
             break;  // still being written: look again next time
         }
-        if (published == serial && owner != nullptr &&
-            slot.entity.load(std::memory_order_relaxed) == owner) {
+        if (published == serial && key != nullptr &&
+            (byModel ? slot.model.load(std::memory_order_relaxed)
+                     : slot.entity.load(std::memory_order_relaxed)) == key) {
             hit = true;
             slot.matched.fetch_or(kind, std::memory_order_relaxed);
         }
@@ -4825,7 +4839,7 @@ bool PrepareSkeletalPose(
                 track->teleportSince = CurrentTeleportSerial();
             } else {
                 const bool teleported =
-                    TeleportedSince(track->owner, track->teleportSince, 2);
+                    TeleportedSince(renderModel, track->teleportSince, 2);
                 if (paletteRigid && track->hasSnapshot && changed && interval > kTimeEpsilon) {
                     const bool jump = !JointPalettesAreContinuous(
                         track->currentPalette.data(), palette, jointCount);
@@ -8618,7 +8632,7 @@ void UpdateSourceTrack(SourceTrack& track, const PresentationContext& context,
         ++g_sourceCounters.timeResets;
     } else if (context.simulationTime > track.currentTime + kTimeEpsilon) {
         track.pairTeleported =
-            g_teleportLog && TeleportedSince(track.owner, track.teleportSince, 1);
+            g_teleportLog && TeleportedSince(track.model, track.teleportSince, 1);
         track.previous = track.current;
         track.previousTime = track.currentTime;
         if (committed) {
