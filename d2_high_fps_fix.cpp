@@ -510,6 +510,7 @@ bool g_verboseLog = false;
 bool g_stabilizeMouseSensitivity = false;
 bool g_stabilizeFirstPersonHands = false;
 bool g_realTimeTurnPrediction = false;
+bool g_sunCascadeReuseFix = true;  // [Fix] SunCascadeReuseFix (vanilla sun cascade collapse after loads)
 bool g_interpolateWorldTransforms = false;
 bool g_interpolateCinematicTransforms = false;
 bool g_interpolateShadowTransforms = false;
@@ -1290,6 +1291,8 @@ void LoadConfiguration() {
         L"Fix", L"StabilizeFirstPersonHands", 0, path) != 0;
     g_realTimeTurnPrediction = GetPrivateProfileIntW(
         L"Fix", L"RealTimeTurnPrediction", 1, path) != 0;
+    g_sunCascadeReuseFix = GetPrivateProfileIntW(
+        L"Fix", L"SunCascadeReuseFix", 1, path) != 0;
     g_interpolateWorldTransforms = GetPrivateProfileIntW(
         L"Interpolation", L"WorldTransforms", 0, path) != 0;
     g_interpolateCinematicTransforms = GetPrivateProfileIntW(
@@ -18463,6 +18466,65 @@ LONG CALLBACK CrashLogHandler(EXCEPTION_POINTERS* info) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+
+// ---------------------------------------------------------------------------
+// Sun cascade reuse fix ([Fix] SunCascadeReuseFix=1, default on). Vanilla bug
+// (re-corpus notes/sun-split-fars.md): the sun split writer (Steam 0x330630 /
+// GOG 0x3C4FD0, called once per frame by the setup task 0x332900 / 0x3C6200
+// with D = the max shadow distance from the 64x64 coarse depth readback) reuses
+// D := previous fars[N-1] whenever the camera moved < sqrt(0.001) m since the
+// camera it stored on its last call (Steam 0x32F9A80 / GOG 0x359BDC0, three
+// floats). After a load the first readbacks are empty (D = 1), the camera is
+// still, and the reuse iterates 1.68 -> 1.915 -> 2, a fixed point: all four
+// cascade fars sit at 2 m and cascades 1-3 are skipped (no dynamic shadow
+// casters near the camera) until the camera moves 3.16 cm in one frame.
+// Rule: a frame whose readback was empty (D == 1, the sentinel) never seeds
+// the reuse: after the writer returns, the stored camera is set to FLT_MAX,
+// so the next call recomputes from its own D. Valid frames keep the reuse.
+// ---------------------------------------------------------------------------
+constexpr D2Addr kSunSplitWriterAddr = {
+    {0x330630, 0x3C4FD0}, {18, 18},
+    {{0x48, 0x8B, 0xC4, 0x48, 0x89, 0x48, 0x08, 0x56, 0x57, 0x41, 0x56, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00},
+     {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x48, 0x08, 0x56, 0x57, 0x41, 0x56, 0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00}},
+    {18, 18}, {0, 0}, "func (sun split writer; prologue mov rax,rsp / mov [rax+8],rcx / push x3 / sub rsp,0C0h)"};
+std::uintptr_t SunSplitStoredCameraRva() {
+    return ByBuild(0x32F9A80, 0x359BDC0);
+}
+using SunSplitWriterFn = std::uint64_t(__fastcall*)(void*, void*, float, std::uint64_t);
+SunSplitWriterFn g_originalSunSplitWriter = nullptr;
+std::atomic<std::uint64_t> g_sunSplitCalls{0};
+std::atomic<std::uint64_t> g_sunSplitEmptyReadbacks{0};
+// Diagnostics observer (ShadowDrawTrace builds): called after the writer.
+void (*g_sunSplitObserver)(void* out, void* view, float maxDistance, std::uint64_t keep) = nullptr;
+
+std::uint64_t __fastcall HookSunSplitWriter(void* out, void* view, float maxDistance, std::uint64_t keep) {
+    const std::uint64_t result = g_originalSunSplitWriter(out, view, maxDistance, keep);
+    g_sunSplitCalls.fetch_add(1, std::memory_order_relaxed);
+    if (g_sunCascadeReuseFix && maxDistance == 1.0f) {
+        const std::uintptr_t rva = SunSplitStoredCameraRva();
+        if (rva != 0) {
+            auto* camera = reinterpret_cast<float*>(g_executableBase + rva);
+            camera[0] = camera[1] = camera[2] = std::numeric_limits<float>::max();
+            if (g_sunSplitEmptyReadbacks.fetch_add(1, std::memory_order_relaxed) == 0) {
+                Log("SunCascadeReuseFix: empty coarse-depth readback (D = 1); the cascade fars will be "
+                    "recomputed from the first valid readback instead of reused.");
+            }
+        }
+    }
+    if (g_sunSplitObserver != nullptr) {
+        g_sunSplitObserver(out, view, maxDistance, keep);
+    }
+    return result;
+}
+
+bool InstallSunSplitWriterHook() {
+    if (g_originalSunSplitWriter != nullptr) {
+        return true;
+    }
+    return InstallBuildHook(kSunSplitWriterAddr, reinterpret_cast<const void*>(&HookSunSplitWriter),
+                            reinterpret_cast<void**>(&g_originalSunSplitWriter), "sun split writer");
+}
+
 DWORD WINAPI InstallThread(void*) {
     g_executableBase = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     if (!ValidateWorldTransformInterpolationMath()) {
@@ -18526,6 +18588,11 @@ DWORD WINAPI InstallThread(void*) {
             InstallDevGuiCvarSetHook();
         }
         InstallCameraBloodHooks();
+        if (g_sunCascadeReuseFix) {
+            InstallSunSplitWriterHook();
+        } else {
+            Log("SunCascadeReuseFix=0: the vanilla sun cascade reuse is left as is.");
+        }
     }
     return 0;
 }
