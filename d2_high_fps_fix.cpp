@@ -551,6 +551,8 @@ struct Transform;
 void NoteCameraOrigins(const Transform& raw, const Transform& output);
 void NoteCameraCutCopyView(const void* source, const Transform& raw);
 void InstallCameraCutLogHooks();
+void* ReadPlayerEntity();
+extern bool g_teleportLog;
 bool InstallModelLifetimeHooks();
 bool PurgeFreedModels();
 bool ModelFreedSincePurge(const void* model);
@@ -941,6 +943,7 @@ struct SkeletalObservationTrack {
     std::uint64_t lastPresentedChecksum = 0;
     std::array<d2_pose::JointMatrix, kMaximumJointCount> previousPalette{};
     std::array<d2_pose::JointMatrix, kMaximumJointCount> currentPalette{};
+    std::uint64_t teleportSince = 0;  // TeleportLog: last teleport serial checked
 };
 
 struct OwnerlessSkeletalTrack {
@@ -1224,6 +1227,7 @@ void LoadConfiguration() {
     g_renderWorldExportEnabled = GetPrivateProfileIntW(
         L"Interpolation", L"RenderWorldExport", 1, path) != 0;
     g_cameraCutLog = GetPrivateProfileIntW(L"Diagnostics", L"CameraCutLog", 0, path) != 0;
+    g_teleportLog = GetPrivateProfileIntW(L"Diagnostics", L"TeleportLog", 0, path) != 0;
     ReadTestLoadSettings();
     g_renderWorldExportLog = g_renderWorldExportEnabled && GetPrivateProfileIntW(
         L"Interpolation", L"RenderWorldExportLog", 0, path) != 0;
@@ -4100,6 +4104,187 @@ std::uint64_t HashJointPalette(const d2_pose::JointMatrix* palette,
     return hash;
 }
 
+// ---------------------------------------------------------------------------
+// TeleportLog (Diagnostics, log only; hack audit item 10). idEntity::Teleport_r
+// 0x87D200 (recursing over bound children, one call per entity) is recorded in
+// a ring. Each pair the jump thresholds judge is checked against it: was the
+// track's owner teleported between the pair's two samples? Every threshold
+// hit and every teleport the thresholds let through is counted, and the first
+// ones are logged, so the thresholds can be replaced by the engine's own event
+// once every hit is covered. Behaviour is unchanged.
+// ---------------------------------------------------------------------------
+bool g_teleportLog = false;
+
+struct TeleportEvent {
+    std::atomic<std::uint64_t> serial{0};
+    std::atomic<const void*> entity{nullptr};
+    std::atomic<std::uint32_t> depth{0};
+    std::atomic<std::uint32_t> matched{0};  // 1 world, 2 skeleton, 4 camera
+};
+constexpr std::size_t kTeleportRingSize = 1024;
+std::array<TeleportEvent, kTeleportRingSize> g_teleportRing{};
+std::atomic<std::uint64_t> g_teleportSerial{0};
+
+struct TeleportLogCounters {
+    std::atomic<std::uint64_t> teleports{0};
+    std::atomic<std::uint64_t> rootTeleports{0};
+    std::atomic<std::uint64_t> ringOverruns{0};
+    // [0] world, [1] skeleton, [2] camera.
+    std::atomic<std::uint64_t> jumpCovered[3]{};
+    std::atomic<std::uint64_t> jumpUncovered[3]{};
+    std::atomic<std::uint64_t> teleportUnderThreshold[3]{};
+    std::atomic<std::uint64_t> teleportPairs[3]{};
+    // World interval snaps by length in native ticks: <=12, <=60, more.
+    std::atomic<std::uint64_t> intervalSnaps[3]{};
+    std::atomic<std::uint64_t> intervalSnapsTeleported{0};
+    std::atomic<std::uint64_t> unmatchedTeleports{0};
+};
+TeleportLogCounters g_teleportCounters;
+std::atomic<int> g_teleportLogLines{0};
+constexpr int kTeleportLogLineLimit = 300;
+
+// Game thread (Teleport_r entry). One writer per serial.
+void RecordTeleport(const void* entity, int depth) {
+    const std::uint64_t serial = g_teleportSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
+    TeleportEvent& slot = g_teleportRing[serial % kTeleportRingSize];
+    const std::uint64_t evicted = slot.serial.load(std::memory_order_acquire);
+    if (evicted != 0 && slot.matched.load(std::memory_order_relaxed) == 0) {
+        g_teleportCounters.unmatchedTeleports.fetch_add(1, std::memory_order_relaxed);
+    }
+    slot.serial.store(0, std::memory_order_release);
+    slot.entity.store(entity, std::memory_order_relaxed);
+    slot.depth.store(static_cast<std::uint32_t>(depth), std::memory_order_relaxed);
+    slot.matched.store(0, std::memory_order_relaxed);
+    slot.serial.store(serial, std::memory_order_release);
+    g_teleportCounters.teleports.fetch_add(1, std::memory_order_relaxed);
+    if (depth == 0) {
+        g_teleportCounters.rootTeleports.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// True when `owner` was teleported after serial `since`; advances `since` to
+// the last published event. `kind` marks matched events (1/2/4).
+bool TeleportedSince(const void* owner, std::uint64_t& since, std::uint32_t kind) {
+    const std::uint64_t now = g_teleportSerial.load(std::memory_order_acquire);
+    if (now == since) {
+        return false;
+    }
+    if (since > now) {  // never ahead; a fresh track starts at the current serial
+        since = now;
+        return false;
+    }
+    std::uint64_t first = since + 1;
+    if (now - since > kTeleportRingSize) {
+        first = now - kTeleportRingSize + 1;
+        g_teleportCounters.ringOverruns.fetch_add(1, std::memory_order_relaxed);
+    }
+    bool hit = false;
+    std::uint64_t checked = since;
+    for (std::uint64_t serial = first; serial <= now; ++serial) {
+        TeleportEvent& slot = g_teleportRing[serial % kTeleportRingSize];
+        const std::uint64_t published = slot.serial.load(std::memory_order_acquire);
+        if (published < serial) {
+            break;  // still being written: look again next time
+        }
+        if (published == serial && owner != nullptr &&
+            slot.entity.load(std::memory_order_relaxed) == owner) {
+            hit = true;
+            slot.matched.fetch_or(kind, std::memory_order_relaxed);
+        }
+        checked = serial;
+    }
+    since = checked;
+    return hit;
+}
+
+std::uint64_t CurrentTeleportSerial() {
+    return g_teleportSerial.load(std::memory_order_acquire);
+}
+
+unsigned long long EntityTypeRva(const void* entity) {
+    if (entity == nullptr || !IsReadableMemory(entity, sizeof(std::uintptr_t))) {
+        return 0;
+    }
+    std::uintptr_t vtable = 0;
+    memcpy(&vtable, entity, sizeof(vtable));
+    return vtable >= g_executableBase ? static_cast<unsigned long long>(vtable - g_executableBase)
+                                      : 0;
+}
+
+// kind index 0 world, 1 skeleton, 2 camera.
+void NoteTeleportCheck(int kind, const void* owner, const void* model, bool teleported,
+                       bool jump, double distance, double angleDegrees, double scaleRatio) {
+    static const char* const kNames[] = {"world", "skeleton", "camera"};
+    if (teleported) {
+        g_teleportCounters.teleportPairs[kind].fetch_add(1, std::memory_order_relaxed);
+    }
+    const char* verdict = nullptr;
+    if (jump && teleported) {
+        g_teleportCounters.jumpCovered[kind].fetch_add(1, std::memory_order_relaxed);
+        verdict = "threshold hit, covered by Teleport";
+    } else if (jump) {
+        g_teleportCounters.jumpUncovered[kind].fetch_add(1, std::memory_order_relaxed);
+        verdict = "threshold hit, NOT covered";
+    } else if (teleported) {
+        g_teleportCounters.teleportUnderThreshold[kind].fetch_add(1, std::memory_order_relaxed);
+        verdict = "teleported but under the thresholds (blended)";
+    }
+    if (verdict == nullptr ||
+        g_teleportLogLines.fetch_add(1, std::memory_order_relaxed) >= kTeleportLogLineLimit) {
+        return;
+    }
+    Log("TeleportLog %s: %s; owner %p (type RVA 0x%llX) model %p, moved %.2f, turned %.1f deg, "
+        "scale x%.3f, serial %llu.",
+        kNames[kind], verdict, owner, EntityTypeRva(owner), model, distance, angleDegrees,
+        scaleRatio,
+        static_cast<unsigned long long>(g_presentationSerial.load(std::memory_order_relaxed)));
+}
+
+void NoteWorldIntervalSnap(double interval, bool teleported) {
+    const double ticks = interval / kNativeSimulationStep;
+    const int bucket = ticks <= 12.5 ? 0 : ticks <= 60.5 ? 1 : 2;
+    g_teleportCounters.intervalSnaps[bucket].fetch_add(1, std::memory_order_relaxed);
+    if (teleported) {
+        g_teleportCounters.intervalSnapsTeleported.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void MaybeLogTeleportSummary(std::uint64_t serial) {
+    static std::uint64_t lastSerial = 0;
+    static std::uint64_t lastTeleports = ~0ULL;
+    if (!g_teleportLog || serial < lastSerial + 1200) {
+        return;
+    }
+    lastSerial = serial;
+    auto& c = g_teleportCounters;
+    const auto get = [](const std::atomic<std::uint64_t>& value) {
+        return static_cast<unsigned long long>(value.load(std::memory_order_relaxed));
+    };
+    const std::uint64_t teleports = c.teleports.load(std::memory_order_relaxed);
+    const std::uint64_t hits = c.jumpCovered[0] + c.jumpUncovered[0] + c.jumpCovered[1] +
+                               c.jumpUncovered[1] + c.jumpCovered[2] + c.jumpUncovered[2];
+    static std::uint64_t lastHits = ~0ULL;
+    if (teleports == lastTeleports && hits == lastHits) {
+        return;
+    }
+    lastTeleports = teleports;
+    lastHits = hits;
+    Log("TeleportLog summary: %llu teleports (%llu root), unmatched by any model %llu, "
+        "ring overruns %llu. Hits covered/uncovered, teleports under thresholds, teleported "
+        "pairs: world %llu/%llu, %llu, %llu; skeleton %llu/%llu, %llu, %llu; camera "
+        "%llu/%llu, %llu, %llu. World interval snaps (ticks <=12/<=60/more) %llu/%llu/%llu, "
+        "teleported %llu.",
+        get(c.teleports), get(c.rootTeleports), get(c.unmatchedTeleports), get(c.ringOverruns),
+        get(c.jumpCovered[0]), get(c.jumpUncovered[0]), get(c.teleportUnderThreshold[0]),
+        get(c.teleportPairs[0]), get(c.jumpCovered[1]), get(c.jumpUncovered[1]),
+        get(c.teleportUnderThreshold[1]), get(c.teleportPairs[1]), get(c.jumpCovered[2]),
+        get(c.jumpUncovered[2]), get(c.teleportUnderThreshold[2]), get(c.teleportPairs[2]),
+        get(c.intervalSnaps[0]), get(c.intervalSnaps[1]), get(c.intervalSnaps[2]),
+        get(c.intervalSnapsTeleported));
+}
+
+std::uint64_t g_cameraTeleportSince = 0;
+
 bool JointPalettesAreContinuous(const d2_pose::JointMatrix* previous,
                                 const d2_pose::JointMatrix* current,
                                 std::size_t jointCount) {
@@ -4549,6 +4734,24 @@ bool PrepareSkeletalPose(
     if (laterTime) {
         const bool changed = !firstSample && checksum != track->checksum;
         const double interval = context.simulationTime - track->simulationTime;
+        if (g_teleportLog) {
+            if (firstSample) {
+                track->teleportSince = CurrentTeleportSerial();
+            } else {
+                const bool teleported =
+                    TeleportedSince(track->owner, track->teleportSince, 2);
+                if (paletteRigid && track->hasSnapshot && changed &&
+                    interval > kTimeEpsilon &&
+                    interval <= kMaximumSkeletalStateInterval * context.intervalScale) {
+                    const bool jump = !JointPalettesAreContinuous(
+                        track->currentPalette.data(), palette, jointCount);
+                    NoteTeleportCheck(1, track->owner, renderModel, teleported, jump, 0.0, 0.0,
+                                      1.0);
+                } else if (teleported) {
+                    g_teleportCounters.teleportPairs[1].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
 
         if (paletteRigid && !track->hasSnapshot) {
             memcpy(track->currentPalette.data(), palette, paletteBytes);
@@ -6924,6 +7127,18 @@ bool PredictCamera(PredictionState& state, const void* source, double scaledTime
 
     if (simulationTime > state.currentTime + kTimeEpsilon) {
         const double interval = simulationTime - state.currentTime;
+        if (g_teleportLog && &state == &g_prediction) {
+            const bool teleported =
+                TeleportedSince(ReadPlayerEntity(), g_cameraTeleportSince, 4);
+            if (interval <= maximumInterval) {
+                const double distance = PositionDistance(state.current, raw);
+                const double angle = RotationDistanceDegrees(state.current, raw);
+                NoteTeleportCheck(2, ReadPlayerEntity(), source, teleported,
+                                  distance > kMaximumPositionJump ||
+                                      angle > kMaximumRotationJumpDegrees,
+                                  distance, angle, 1.0);
+            }
+        }
         if (interval > maximumInterval ||
             PositionDistance(state.current, raw) > kMaximumPositionJump ||
             RotationDistanceDegrees(state.current, raw) > kMaximumRotationJumpDegrees) {
@@ -7824,6 +8039,10 @@ struct SourceTrack {
     std::array<float, 12> poseBase{};
     std::array<float, 12> poseExpected{};
     int screenMode = 0;
+    // TeleportLog: last teleport serial checked, and whether the owner was
+    // teleported (idEntity::Teleport_r) between the two samples of the pair.
+    std::uint64_t teleportSince = 0;
+    bool pairTeleported = false;
 };
 
 std::array<SourceTrack, kSourceTrackCapacity> g_sourceTracks{};
@@ -8210,6 +8429,9 @@ bool SourcePairBlendable(const SourceTrack& track) {
     const double interval = track.currentTime - track.previousTime;
     if (!(interval > kTimeEpsilon) || interval > kMaximumWorldStateInterval) {
         ++g_sourceCounters.intervalSnaps;
+        if (g_teleportLog && interval > kTimeEpsilon) {
+            NoteWorldIntervalSnap(interval, track.pairTeleported);
+        }
         return false;
     }
     Transform previousTransform{};
@@ -8226,10 +8448,17 @@ bool SourcePairBlendable(const SourceTrack& track) {
         ++g_sourceCounters.nonRigid;
         return false;
     }
-    if (PositionDistance(previousTransform, currentTransform) > kMaximumWorldPositionJump ||
-        RotationDistanceDegrees(previousTransform, currentTransform) >
-            kMaximumWorldRotationJumpDegrees ||
-        currentScale / previousScale > 1.10 || previousScale / currentScale > 1.10) {
+    const double distance = PositionDistance(previousTransform, currentTransform);
+    const double angle = RotationDistanceDegrees(previousTransform, currentTransform);
+    const bool jump = distance > kMaximumWorldPositionJump ||
+                      angle > kMaximumWorldRotationJumpDegrees ||
+                      currentScale / previousScale > 1.10 ||
+                      previousScale / currentScale > 1.10;
+    if (g_teleportLog && !track.hands) {
+        NoteTeleportCheck(0, track.owner, track.model, track.pairTeleported, jump, distance,
+                          angle, currentScale / previousScale);
+    }
+    if (jump) {
         ++g_sourceCounters.jumpSnaps;
         return false;
     }
@@ -8255,6 +8484,8 @@ void UpdateSourceTrack(SourceTrack& track, const PresentationContext& context,
         track.currentTime = context.simulationTime;
         track.hasPair = false;
         track.idleTicks = 0;
+        track.teleportSince = CurrentTeleportSerial();
+        track.pairTeleported = false;
         return;
     }
 
@@ -8271,6 +8502,8 @@ void UpdateSourceTrack(SourceTrack& track, const PresentationContext& context,
         track.hasPair = false;
         ++g_sourceCounters.timeResets;
     } else if (context.simulationTime > track.currentTime + kTimeEpsilon) {
+        track.pairTeleported =
+            g_teleportLog && TeleportedSince(track.owner, track.teleportSince, 1);
         track.previous = track.current;
         track.previousTime = track.currentTime;
         if (committed) {
@@ -8996,6 +9229,7 @@ void ProcessSourceLevelTracks(void* world, const PresentationContext& context,
         }
     }
     CompactSourceTrackList();
+    MaybeLogTeleportSummary(context.serial);
     g_sourceCounters.activeTracks = active;
     g_sourceCounters.activePartTracks = activeParts;
     g_sourceCounters.activeHandsTracks = activeHands;
@@ -15974,7 +16208,10 @@ void NoteCameraCutCopyView(const void* source, const Transform& raw) {
 
 extern "C" void __fastcall HookTeleport(void* entity, const float* position, const float* axis,
                                         bool flag, int depth) {
-    if (depth == 0 && entity != nullptr && position != nullptr && entity == ReadPlayerEntity()) {
+    if (g_teleportLog && entity != nullptr) {
+        RecordTeleport(entity, depth);
+    }
+    if (g_cameraCutLog && depth == 0 && entity != nullptr && position != nullptr && entity == ReadPlayerEntity()) {
         float target[3]{};
         float before[3]{};
         memcpy(target, position, sizeof(target));
@@ -16031,14 +16268,21 @@ extern "C" void __fastcall HookSetTargetMode(void* camera, int mode, std::uint32
 }
 
 void InstallCameraCutLogHooks() {
-    if (!g_cameraCutLog || g_layout != &kSteamLayout) {
+    if (!(g_cameraCutLog || g_teleportLog) || g_layout != &kSteamLayout) {
         return;
     }
     void* original = nullptr;
     if (InstallInlineHook(kSteamTeleportRva, kSteamTeleportBytes, sizeof(kSteamTeleportBytes),
                           reinterpret_cast<const void*>(&HookTeleport), &original,
-                          "camera-cut teleport")) {
+                          "teleport")) {
         g_originalTeleport = reinterpret_cast<TeleportFn>(original);
+        if (g_teleportLog) {
+            Log("TeleportLog: recording idEntity::Teleport_r and checking every jump "
+                "threshold hit against it (log only).");
+        }
+    }
+    if (!g_cameraCutLog) {
+        return;
     }
     if (InstallInlineHook(kSteamViewUpdateRva, kSteamViewUpdateBytes,
                           sizeof(kSteamViewUpdateBytes),
