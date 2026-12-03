@@ -18426,7 +18426,9 @@ LONG CALLBACK CrashLogHandler(EXCEPTION_POINTERS* info) {
     if (code == EXCEPTION_ACCESS_VIOLATION && info->ExceptionRecord->NumberParameters >= 2) {
         const auto target =
             static_cast<std::uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]);
-        if (target != faultAddress && target >= 0x10000) {
+        // Kernel and non-canonical targets (such as -1) can't be queried from
+        // user mode; the access line above already names them.
+        if (target != faultAddress && target >= 0x10000 && target < 0x800000000000ull) {
             LogRawAddressRegion("target", target);
         }
     }
