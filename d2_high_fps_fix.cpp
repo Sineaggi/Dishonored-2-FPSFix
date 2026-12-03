@@ -4167,7 +4167,7 @@ void RecordTeleport(const void* entity, int depth) {
 void LogTeleportCall(const void* entity, const float* position, int depth,
                      std::uintptr_t caller) {
     static std::atomic<int> lines{0};
-    if (lines.fetch_add(1, std::memory_order_relaxed) >= 40) {
+    if (lines.load(std::memory_order_relaxed) >= 40) {
         return;
     }
     float before[3]{};
@@ -4181,9 +4181,18 @@ void LogTeleportCall(const void* entity, const float* position, int depth,
     const double dx = target[0] - before[0];
     const double dy = target[1] - before[1];
     const double dz = target[2] - before[2];
-    Log("TeleportLog call: entity %p (type RVA 0x%llX), depth %d, moves %.1f, caller RVA 0x%llX, "
-        "serial %llu, thread %lu.",
-        entity, EntityTypeRva(entity), depth, std::sqrt(dx * dx + dy * dy + dz * dz),
+    const double moved = std::sqrt(dx * dx + dy * dy + dz * dz);
+    // Spawn placement at level start makes many small calls: log the player's
+    // and real moves only.
+    if (entity != ReadPlayerEntity() && moved <= 1.0) {
+        return;
+    }
+    if (lines.fetch_add(1, std::memory_order_relaxed) >= 40) {
+        return;
+    }
+    Log("TeleportLog call: entity %p (type RVA 0x%llX), depth %d, moves %.1f to (%.1f %.1f %.1f), "
+        "caller RVA 0x%llX, serial %llu, thread %lu.",
+        entity, EntityTypeRva(entity), depth, moved, target[0], target[1], target[2],
         static_cast<unsigned long long>(caller >= g_executableBase ? caller - g_executableBase
                                                                    : 0),
         static_cast<unsigned long long>(g_presentationSerial.load(std::memory_order_relaxed)),
@@ -9604,6 +9613,12 @@ void ReadTestLoadSettings() {
 // The next test command when its interval has passed, else empty.
 std::string DueTestCommand() {
     if (g_testCommandNext >= g_testCommands.size()) {
+        return {};
+    }
+    // Many commands read gameLocal without a check: only while a player is in
+    // play, and the interval restarts after every load.
+    if (ReadPlayerEntity() == nullptr) {
+        g_testCommandLast.QuadPart = 0;
         return {};
     }
     LARGE_INTEGER now{};
