@@ -507,6 +507,7 @@ HANDLE g_telemetryMapping = nullptr;
 bool g_unlockAbove120 = false;
 int g_maxFps = 0;
 bool g_verboseLog = false;
+bool g_frameTimeStats = false;  // [Diagnostics] FrameTimeStats
 bool g_stabilizeMouseSensitivity = false;
 bool g_stabilizeFirstPersonHands = false;
 bool g_realTimeTurnPrediction = false;
@@ -1272,6 +1273,8 @@ void LoadConfiguration() {
         L"Fix", L"MaxFPS", 0, path));
     g_verboseLog = GetPrivateProfileIntW(
         L"Diagnostics", L"VerboseLog", 0, path) != 0;
+    g_frameTimeStats = GetPrivateProfileIntW(
+        L"Diagnostics", L"FrameTimeStats", 0, path) != 0;
     if (g_maxFps == -1) {
         const int refresh = PrimaryDisplayRefreshRate();
         const bool frameGeneration = LumaFrameGenerationConfigured();
@@ -15021,9 +15024,61 @@ UINT ApplyPresentMode(IDXGISwapChain* swapChain, UINT syncInterval, UINT flags) 
     return applied;
 }
 
+// [Diagnostics] FrameTimeStats=1 (default off): QPC time between game Presents
+// (non-test), from the Present hook (installed after frame 240). Logs avg, p50,
+// p95, p99 and max every 10 s, for that window and since the first sample.
+std::vector<float> g_frameTimesAll;
+std::vector<float> g_frameTimesWindow;
+std::uint64_t g_frameTimeLast = 0;
+std::uint64_t g_frameTimeWindowStart = 0;
+void LogFrameTimeStats(const char* label, std::vector<float> values) {
+    if (values.empty()) {
+        return;
+    }
+    std::sort(values.begin(), values.end());
+    double sum = 0.0;
+    for (const float value : values) {
+        sum += value;
+    }
+    auto at = [&](double q) {
+        const std::size_t index = std::min(values.size() - 1, static_cast<std::size_t>(
+            std::ceil(q * static_cast<double>(values.size())) - 1.0));
+        return static_cast<double>(values[index]);
+    };
+    Log("FrameTimeStats %s: %zu frames, avg %.3f ms, p50 %.3f, p95 %.3f, p99 %.3f, max %.3f ms.",
+        label, values.size(), sum / static_cast<double>(values.size()), at(0.50), at(0.95),
+        at(0.99), static_cast<double>(values.back()));
+}
+void NoteFrameTime() {
+    if (!g_frameTimeStats) {
+        return;
+    }
+    LARGE_INTEGER now{};
+    LARGE_INTEGER frequency{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    const auto ticks = static_cast<std::uint64_t>(now.QuadPart);
+    if (g_frameTimeLast != 0) {
+        const float ms = static_cast<float>(1000.0 * static_cast<double>(ticks - g_frameTimeLast) /
+                                            static_cast<double>(frequency.QuadPart));
+        g_frameTimesAll.push_back(ms);
+        g_frameTimesWindow.push_back(ms);
+    } else {
+        g_frameTimeWindowStart = ticks;
+    }
+    g_frameTimeLast = ticks;
+    if (ticks - g_frameTimeWindowStart >= static_cast<std::uint64_t>(frequency.QuadPart) * 10) {
+        LogFrameTimeStats("last 10 s", g_frameTimesWindow);
+        LogFrameTimeStats("since first sample", g_frameTimesAll);
+        g_frameTimesWindow.clear();
+        g_frameTimeWindowStart = ticks;
+    }
+}
+
 HRESULT STDMETHODCALLTYPE HookPresent(IDXGISwapChain* swapChain, UINT syncInterval,
                                       UINT flags) {
     if ((flags & DXGI_PRESENT_TEST) == 0) {
+        NoteFrameTime();
         DrawOverlay(swapChain);
     }
     HRESULT mailboxResult = S_OK;
@@ -15055,6 +15110,7 @@ HRESULT STDMETHODCALLTYPE HookPresent1(IDXGISwapChain1* swapChain, UINT syncInte
                                        UINT flags,
                                        const DXGI_PRESENT_PARAMETERS* parameters) {
     if ((flags & DXGI_PRESENT_TEST) == 0) {
+        NoteFrameTime();
         DrawOverlay(swapChain);
     }
     HRESULT mailboxResult = S_OK;
@@ -15091,7 +15147,7 @@ DWORD WINAPI OverlayPresentHookThread(void*);
 
 void TryInstallOverlayPresentHook() {
     static bool started = false;
-    if (!(g_overlay || g_presentMode != 0) || started ||
+    if (!(g_overlay || g_presentMode != 0 || g_frameTimeStats) || started ||
         g_presentationSerial.load(std::memory_order_acquire) < 240) {
         return;
     }
