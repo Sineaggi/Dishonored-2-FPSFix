@@ -4299,7 +4299,7 @@ void NoteTeleportCheck(int kind, const void* owner, const void* model, bool tele
         return;
     }
     Log("TeleportLog %s: %s; owner %p (type RVA 0x%llX) model %p, moved %.2f, turned %.1f deg, "
-        "scale x%.3f (skeleton: joint count), serial %llu.",
+        "scale x%.3f (skeleton: joint count; camera: interval in ticks), serial %llu.",
         kNames[kind], verdict, owner, EntityTypeRva(owner), model, distance, angleDegrees,
         scaleRatio,
         static_cast<unsigned long long>(g_presentationSerial.load(std::memory_order_relaxed)));
@@ -4826,9 +4826,7 @@ bool PrepareSkeletalPose(
             } else {
                 const bool teleported =
                     TeleportedSince(track->owner, track->teleportSince, 2);
-                if (paletteRigid && track->hasSnapshot && changed &&
-                    interval > kTimeEpsilon &&
-                    interval <= kMaximumSkeletalStateInterval * context.intervalScale) {
+                if (paletteRigid && track->hasSnapshot && changed && interval > kTimeEpsilon) {
                     const bool jump = !JointPalettesAreContinuous(
                         track->currentPalette.data(), palette, jointCount);
                     double moved = 0.0;
@@ -7222,14 +7220,12 @@ bool PredictCamera(PredictionState& state, const void* source, double scaledTime
         if (g_teleportLog && &state == &g_prediction) {
             const bool teleported =
                 TeleportedSince(ReadPlayerEntity(), g_cameraTeleportSince, 4);
-            if (interval <= maximumInterval) {
-                const double distance = PositionDistance(state.current, raw);
-                const double angle = RotationDistanceDegrees(state.current, raw);
-                NoteTeleportCheck(2, ReadPlayerEntity(), source, teleported,
-                                  distance > kMaximumPositionJump ||
-                                      angle > kMaximumRotationJumpDegrees,
-                                  distance, angle, 1.0);
-            }
+            const double distance = PositionDistance(state.current, raw);
+            const double angle = RotationDistanceDegrees(state.current, raw);
+            NoteTeleportCheck(2, ReadPlayerEntity(), source, teleported,
+                              distance > kMaximumPositionJump ||
+                                  angle > kMaximumRotationJumpDegrees,
+                              distance, angle, interval / kNativeSimulationStep);
         }
         if (interval > maximumInterval ||
             PositionDistance(state.current, raw) > kMaximumPositionJump ||
@@ -8518,13 +8514,43 @@ void RegisterSourceDirtyModels(const SourceWorldView& view,
 }
 
 // Returns false when the pair must not be blended (interval, rigidity, jump).
+// TeleportLog, once per new pair: judges the pair with the jump thresholds
+// whatever its interval (a slow test run would otherwise hide every check
+// behind the 0.050 s limit) and records the interval separately.
+void NoteSourcePairForTeleportLog(const SourceTrack& track) {
+    const double interval = track.currentTime - track.previousTime;
+    if (!(interval > kTimeEpsilon) || track.hands) {
+        return;
+    }
+    if (interval > kMaximumWorldStateInterval) {
+        NoteWorldIntervalSnap(interval, track.pairTeleported);
+    }
+    Transform previousTransform{};
+    Transform currentTransform{};
+    double previousScale = 1.0;
+    double currentScale = 1.0;
+    bool previousReflected = false;
+    bool currentReflected = false;
+    if (!ReadWorldTransform(track.previous, previousTransform, previousScale,
+                            previousReflected) ||
+        !ReadWorldTransform(track.current, currentTransform, currentScale,
+                            currentReflected)) {
+        return;
+    }
+    const double distance = PositionDistance(previousTransform, currentTransform);
+    const double angle = RotationDistanceDegrees(previousTransform, currentTransform);
+    const bool jump = distance > kMaximumWorldPositionJump ||
+                      angle > kMaximumWorldRotationJumpDegrees ||
+                      currentScale / previousScale > 1.10 ||
+                      previousScale / currentScale > 1.10;
+    NoteTeleportCheck(0, track.owner, track.model, track.pairTeleported, jump, distance, angle,
+                      currentScale / previousScale);
+}
+
 bool SourcePairBlendable(const SourceTrack& track) {
     const double interval = track.currentTime - track.previousTime;
     if (!(interval > kTimeEpsilon) || interval > kMaximumWorldStateInterval) {
         ++g_sourceCounters.intervalSnaps;
-        if (g_teleportLog && interval > kTimeEpsilon) {
-            NoteWorldIntervalSnap(interval, track.pairTeleported);
-        }
         return false;
     }
     Transform previousTransform{};
@@ -8547,10 +8573,6 @@ bool SourcePairBlendable(const SourceTrack& track) {
                       angle > kMaximumWorldRotationJumpDegrees ||
                       currentScale / previousScale > 1.10 ||
                       previousScale / currentScale > 1.10;
-    if (g_teleportLog && !track.hands) {
-        NoteTeleportCheck(0, track.owner, track.model, track.pairTeleported, jump, distance,
-                          angle, currentScale / previousScale);
-    }
     if (jump) {
         ++g_sourceCounters.jumpSnaps;
         return false;
@@ -8612,6 +8634,9 @@ void UpdateSourceTrack(SourceTrack& track, const PresentationContext& context,
         }
         track.currentTime = context.simulationTime;
         track.hasPair = true;
+        if (g_teleportLog) {
+            NoteSourcePairForTeleportLog(track);
+        }
     } else if (committed && !MatricesBitwiseEqual(raw, track.current)) {
         // A second commit for the same simulation time is a discontinuity.
         track.current = raw;
