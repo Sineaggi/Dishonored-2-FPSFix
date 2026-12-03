@@ -11212,6 +11212,148 @@ void LogShadowDrawCallers() {
         line.c_str(), static_cast<unsigned long long>(g_shadowDrawCallersOverflow.load()));
 }
 
+// [Diagnostics] ShadowDrawTrace=1 also counts entries into the functions on
+// the dynamic-caster path, inside and outside shadow jobs, to tell "caster
+// loops never run" from "they run with an empty list" (GOG draws no dynamic
+// casters through 0x3392A0). Pass-through C++ wrappers over whole-instruction
+// prologues (no RIP-relative bytes). Integer register arguments only (the
+// first xmm1-3 uses in each function are writes); up to 8 stack arguments are
+// forwarded as raw 64-bit slots. The caster loops test u32 [r8+8] & 0xFFFFFF
+// at their head (GOG jle 0x3CAD4F / 0x3CA41E, Steam 0x328CD4 / 0x329193):
+// the probe reads that same field and counts empty lists and total records.
+using ShadowProbeFn = std::uint64_t(__fastcall*)(std::uint64_t, std::uint64_t, std::uint64_t,
+                                                 std::uint64_t, std::uint64_t, std::uint64_t,
+                                                 std::uint64_t, std::uint64_t, std::uint64_t,
+                                                 std::uint64_t, std::uint64_t, std::uint64_t);
+struct ShadowProbe {
+    const char* name;
+    std::uintptr_t rva;
+    std::size_t length;
+    unsigned char bytes[20];
+    bool casterLoop;
+    ShadowProbeFn original;
+    std::atomic<std::uint64_t> inShadowJob;
+    std::atomic<std::uint64_t> outside;
+    std::atomic<std::uint64_t> emptyInShadowJob;
+    std::atomic<std::uint64_t> emptyOutside;
+    std::atomic<std::uint64_t> records;
+    std::atomic<std::uint64_t> faults;
+};
+constexpr std::size_t kShadowProbes = 4;
+ShadowProbe g_shadowProbes[kShadowProbes];
+
+int ReadCasterListCount(std::uint64_t list, std::uint32_t& count) {
+    __try {
+        count = ReadAt<std::uint32_t>(reinterpret_cast<const unsigned char*>(list), 8) & 0xFFFFFF;
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
+template <int N>
+std::uint64_t __fastcall HookShadowProbe(std::uint64_t a, std::uint64_t b, std::uint64_t c,
+                                         std::uint64_t d, std::uint64_t e, std::uint64_t f,
+                                         std::uint64_t g, std::uint64_t h, std::uint64_t i,
+                                         std::uint64_t j, std::uint64_t k, std::uint64_t l) {
+    ShadowProbe& probe = g_shadowProbes[N];
+    const bool inJob = InShadowJob();
+    (inJob ? probe.inShadowJob : probe.outside).fetch_add(1, std::memory_order_relaxed);
+    if (probe.casterLoop) {
+        std::uint32_t count = 0;
+        if (ReadCasterListCount(c, count) == 0) {
+            probe.faults.fetch_add(1, std::memory_order_relaxed);
+        } else if (count == 0) {
+            (inJob ? probe.emptyInShadowJob : probe.emptyOutside)
+                .fetch_add(1, std::memory_order_relaxed);
+        } else {
+            probe.records.fetch_add(count, std::memory_order_relaxed);
+        }
+    }
+    return probe.original(a, b, c, d, e, f, g, h, i, j, k, l);
+}
+
+void InstallShadowProbes() {
+    struct Site {
+        const char* name;
+        std::uintptr_t rva;
+        std::size_t length;
+        unsigned char bytes[20];
+        bool casterLoop;
+    };
+    static const Site kGog[kShadowProbes] = {
+        {"0x3C3560", 0x3C3560, 20, {0x40, 0x55, 0x56, 0x57, 0x41, 0x55, 0x48, 0x81, 0xEC, 0x98, 0x00,
+                                    0x00, 0x00, 0x48, 0x8B, 0xB1, 0x08, 0x01, 0x00, 0x00}, false},
+        {"0x3C31B0", 0x3C31B0, 15, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x54, 0x24, 0x10, 0x55,
+                                    0x56, 0x57, 0x41, 0x54}, false},
+        {"caster loop 0x3CACE0", 0x3CACE0, 15, {0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24,
+                                                0x10, 0x48, 0x89, 0x4C, 0x24, 0x08}, true},
+        {"caster loop 0x3CA3B0", 0x3CA3B0, 15, {0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24,
+                                                0x10, 0x48, 0x89, 0x4C, 0x24, 0x08}, true},
+    };
+    static const Site kSteam[kShadowProbes] = {
+        {"0x32EE50", 0x32EE50, 16, {0x40, 0x53, 0x55, 0x57, 0x41, 0x55, 0x48, 0x81, 0xEC, 0x98, 0x00,
+                                    0x00, 0x00, 0x41, 0x8B, 0xD8}, false},
+        {"0x32C2A0", 0x32C2A0, 15, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48,
+                                    0x89, 0x74, 0x24, 0x18}, false},
+        {"caster loop 0x328C60", 0x328C60, 18, {0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24,
+                                                0x08, 0x55, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xF8}, true},
+        {"caster loop 0x329120", 0x329120, 18, {0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24,
+                                                0x08, 0x55, 0x41, 0x55, 0x48, 0x8D, 0x6C, 0x24, 0xD9}, true},
+    };
+    const Site* sites = g_d2Build == D2_BUILD_GOG ? kGog : g_d2Build == D2_BUILD_STEAM ? kSteam : nullptr;
+    if (sites == nullptr) {
+        return;
+    }
+    const void* hooks[kShadowProbes] = {
+        reinterpret_cast<const void*>(&HookShadowProbe<0>),
+        reinterpret_cast<const void*>(&HookShadowProbe<1>),
+        reinterpret_cast<const void*>(&HookShadowProbe<2>),
+        reinterpret_cast<const void*>(&HookShadowProbe<3>),
+    };
+    for (std::size_t index = 0; index < kShadowProbes; ++index) {
+        ShadowProbe& probe = g_shadowProbes[index];
+        probe.name = sites[index].name;
+        probe.rva = sites[index].rva;
+        probe.casterLoop = sites[index].casterLoop;
+        char description[64];
+        snprintf(description, sizeof(description), "shadow probe %s", probe.name);
+        if (InstallInlineHook(sites[index].rva, sites[index].bytes, sites[index].length,
+                              hooks[index], reinterpret_cast<void**>(&probe.original),
+                              description)) {
+            Log("Installed the %s hook at RVA 0x%llX.", description,
+                static_cast<unsigned long long>(sites[index].rva));
+        }
+    }
+}
+
+void LogShadowProbes() {
+    std::string line;
+    for (const ShadowProbe& probe : g_shadowProbes) {
+        if (probe.original == nullptr) {
+            continue;
+        }
+        char item[192];
+        if (probe.casterLoop) {
+            snprintf(item, sizeof(item), "%s %llu/%llu (empty list %llu/%llu, records %llu, faults %llu); ",
+                     probe.name, static_cast<unsigned long long>(probe.inShadowJob.load()),
+                     static_cast<unsigned long long>(probe.outside.load()),
+                     static_cast<unsigned long long>(probe.emptyInShadowJob.load()),
+                     static_cast<unsigned long long>(probe.emptyOutside.load()),
+                     static_cast<unsigned long long>(probe.records.load()),
+                     static_cast<unsigned long long>(probe.faults.load()));
+        } else {
+            snprintf(item, sizeof(item), "%s %llu/%llu; ", probe.name,
+                     static_cast<unsigned long long>(probe.inShadowJob.load()),
+                     static_cast<unsigned long long>(probe.outside.load()));
+        }
+        line += item;
+    }
+    if (!line.empty()) {
+        Log("ShadowDrawTrace entries (in-shadow-job/outside): %s", line.c_str());
+    }
+}
+
 
 extern "C" std::uint64_t __fastcall HookShadowJob(void* job, std::uint64_t dynamic) {
     std::uint16_t view = 0;
@@ -11256,7 +11398,9 @@ int NoteShadowOwnerFault(int which, std::uint32_t code, const void* input) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
+extern std::atomic<ULONGLONG> g_lastShadowLogTick;
 void LogShadowOwnerEntries() {
+    g_lastShadowLogTick.store(GetTickCount64(), std::memory_order_relaxed);
     Log("RenderWorldExport shadow owner entries (since start): casters %llu (faults "
         "%llu, first 0x%08X at %p), static %llu = sun %llu / local %llu %llu %llu "
         "(faults %llu, first 0x%08X at %p); dynamic jobs %llu; model surface draws "
@@ -11274,6 +11418,20 @@ void LogShadowOwnerEntries() {
         static_cast<unsigned long long>(g_shadowJobsDynamic.load()),
         static_cast<unsigned long long>(g_modelDrawsInShadowJobs.load()));
     LogShadowDrawCallers();
+    LogShadowProbes();
+}
+
+// Once a second from the flush hook when the export did not log this second
+// (source-level off, or RenderWorldExport=0 with ShadowDrawTrace=1).
+std::atomic<ULONGLONG> g_lastShadowLogTick{0};
+void MaybeLogShadowOwnerEntries() {
+    if (!(g_renderWorldExportLog || g_shadowDrawTrace)) {
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (now - g_lastShadowLogTick.load(std::memory_order_relaxed) >= 1000) {
+        LogShadowOwnerEntries();
+    }
 }
 
 void SetShadowView(D2RWDrawOwner& owner) {
@@ -11551,19 +11709,36 @@ bool InstallShadowStaticSite(const char* name, std::uintptr_t siteRva, std::uint
     return true;
 }
 
+bool InstallShadowJobHook() {
+    if (g_originalShadowJob != nullptr) {
+        return true;
+    }
+    return InstallBuildHook(D2A_ShadowJob_constexpr_std_uintptr_t_kSteam_32D4B0,
+                            reinterpret_cast<const void*>(&HookShadowJob),
+                            reinterpret_cast<void**>(&g_originalShadowJob), "shadow job");
+}
+
+// [Diagnostics] ShadowDrawTrace=1: installed with or without RenderWorldExport
+// (the shadow job hook gives InShadowJob()).
+void InstallShadowDrawTraceHooks() {
+    if (!g_shadowDrawTrace || g_d2Build == D2_BUILD_UNKNOWN) {
+        return;
+    }
+    if (!InstallShadowJobHook()) {
+        Log("ShadowDrawTrace: the shadow job hook is not installed; in-job counts stay 0.");
+    }
+    InstallBuildHook(D2A_ShadowDraw_constexpr_std_uintptr_t_kStea_2BB550,
+                     reinterpret_cast<const void*>(&HookShadowDrawTrace),
+                     reinterpret_cast<void**>(&g_originalShadowDraw), "shadow draw trace");
+    InstallShadowProbes();
+}
+
 void InstallShadowOwnerHooks() {
     if (g_d2Build == D2_BUILD_UNKNOWN) {
         return;
     }
-    if (!InstallBuildHook(D2A_ShadowJob_constexpr_std_uintptr_t_kSteam_32D4B0,
-                          reinterpret_cast<const void*>(&HookShadowJob),
-                          reinterpret_cast<void**>(&g_originalShadowJob), "shadow job")) {
+    if (!InstallShadowJobHook()) {
         return;  // no view identity without it
-    }
-    if (g_shadowDrawTrace) {
-        InstallBuildHook(D2A_ShadowDraw_constexpr_std_uintptr_t_kStea_2BB550,
-                         reinterpret_cast<const void*>(&HookShadowDrawTrace),
-                         reinterpret_cast<void**>(&g_originalShadowDraw), "shadow draw trace");
     }
     if (g_d2Build == D2_BUILD_GOG) {
         InstallShadowCasterSite("dynamic casters 0x328C60", 0x3CB203);
@@ -13843,12 +14018,7 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
         g_sourceFlushInProgress.store(false, std::memory_order_release);
         // The export's own summary is skipped here; keep the shadow owner and
         // trace counters visible (once a second) for diagnostics.
-        static ULONGLONG lastShadowLog = 0;
-        const ULONGLONG now = GetTickCount64();
-        if (g_renderWorldExportLog && now - lastShadowLog >= 1000) {
-            lastShadowLog = now;
-            LogShadowOwnerEntries();
-        }
+        MaybeLogShadowOwnerEntries();
         return;
     }
     D2_FRAME("FPS-fix flush");
@@ -18364,6 +18534,7 @@ DWORD WINAPI InstallThread(void*) {
             InstallShadowOwnerHooks();
             InstallPassTaskHooks();
         }
+        InstallShadowDrawTraceHooks();
         if (g_overlay) {
             InstallDevGuiTextLogHook();
             InstallPauseDevGuiCallbackHook();
