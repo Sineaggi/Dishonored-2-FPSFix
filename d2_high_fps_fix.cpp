@@ -10815,15 +10815,16 @@ constexpr std::size_t kStaticDrawSiteCount = std::size(kSteamStaticDrawSites);
 
 // GOG recorders (scratchpad gog-static-sites.md): model always in the rcx
 // home slot; several count/base slots reuse the r8/r9 homes above rbp+0xFF.
-// Null rows have no verified GOG listing yet and stay unhooked.
+// Null rows have no verified GOG match and stay unhooked (scratchpad
+// gog-last-sites.md for the four alpha rows).
 constexpr StaticDrawSite kGogStaticDrawSites[] = {
     {"worldOpaque", 0x316598, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x140, 0x60, 0x20, 0x158},
     {"worldOpaqueWind", 0x3170B2, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x150, 0x68, 0x24, 0x168},
     {"worldDecal", 0x319A68, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x140, 0x60, 0x20, 0x158},
     {nullptr}, {nullptr}, {nullptr}, {nullptr},  // shadow recorders: GOG 0x321440/0x322440/0x323440, order unverified
     {"forward 0x2A09F0", 0x31A478, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x140, 0x60, 0x20, 0x158},
-    {nullptr},  // depthAlphaLit 0x29A270: GOG 0x31D070 or 0x31DB60, no listing
-    {nullptr},  // depthAlphaLit 0x29C600
+    {"depthAlphaLit 0x29A270", 0x31D9C3, 3, {0x49, 0x8B, 0xCC}, {0x4D, 0x85, 0xFF}, 0x11, 0x170, 0x60, 0x30, 0x40},
+    {"depthAlphaLit 0x29C600", 0x31E482, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x160, 0x80, 0x38, 0x3C},
     {"depth 0x29ABA0", 0x31AF48, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x150, 0x70, 0x48, 0x44},
     {"depthPass 0x29B3E0", 0x31CEE5, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x150, 0x60, 0x28, 0x160},
     {"depthPass 0x29BD30", 0x31C3A8, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x140, 0x60, 0x20, 0x150},
@@ -10831,8 +10832,8 @@ constexpr StaticDrawSite kGogStaticDrawSites[] = {
     {"depth 0x29D7B0", 0x3202F7, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x60, 0x20, 0x168},
     {"darkvision 0x29DFB0", 0x31F8AD, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x78, 0x20, 0x168},
     {"darkvision 0x2A5440", 0x31EE86, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x50, 0x160, 0x20},
-    {nullptr},  // alphaLit 0x29E7B0: probably GOG 0x317230, unverified
-    {nullptr},  // alphaLit 0x29F070: probably GOG 0x317D20, unverified
+    {"alphaLit 0x29E7B0", 0x317B9B, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x170, 0x58, 0x28, 0x180},
+    {"alphaLit 0x29F070", 0x31862D, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x60, 0x44, 0x168},
     {"water 0x29F890", 0x319055, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x140, 0x40, 0x24, 0x150},
     {"postTonemap 0x2AA9C0", 0x31032F, 0, {0, 0, 0}, {0x4D, 0x85, 0xED}, 0x11, 0xF0, 0x40, 0x100, kNoBase},
 };
@@ -11113,14 +11114,13 @@ void InstallStaticDrawOwnerHooks() {
 // ---------------------------------------------------------------------------
 // Shadow job Steam 0x32D4B0 / GOG 0x3C7090 (D2A_ShadowJob_...).
 // GOG (scratchpad gog-shadow-view-hooks.md): cascade count 0x3BDC128, shadow
-// draw 0x3392A0, debug flush flag 0x26C4382. The GOG shadow-ID TLS slot is
-// folded into 0x325460 and not verified yet, so GOG static shadow owners carry
-// no instance ids (0 = unknown).
+// draw 0x3392A0, debug flush flag 0x26C4382, shadow-ID TLS index at
+// 0x357B940 (read by 0x325460, the twin of Steam 0x2AB040).
 std::uintptr_t ShadowCascadeCountRva() {
     return BuildRva(D2A_ShadowCascadeCount_constexpr_std_uintptr_397A2F8);
 }
 std::uintptr_t ShadowIdListTlsRva() {
-    return ByBuild(0x32D14E0, 0);
+    return ByBuild(0x32D14E0, 0x357B940);
 }
 std::uintptr_t ShadowDrawRva() {
     return BuildRva(D2A_ShadowDraw_constexpr_std_uintptr_t_kStea_2BB550);
@@ -11342,8 +11342,10 @@ bool InstallShadowCasterSite(const char* name, std::uintptr_t siteRva) {
 // flush-after-draw test: Steam cmp byte [rip+x],0; GOG cmp byte [rip+x],dil
 // (edi is zeroed just before the draw and is non-volatile).
 // Frame inputs: Steam cursor [rbp+60h], model r13, instance base [rbp+10h];
-// GOG cursor [rbp+30h], model [rbp+170h] (rcx home), base [rbp+8].
-bool InstallShadowStaticSite(const char* name, std::uintptr_t siteRva, std::uint32_t pass) {
+// GOG sun: cursor [rbp+30h], model [rbp+170h] (rcx home), base [rbp+8];
+// GOG local lights (sub rsp,150h): cursor [rbp+38h], model [rbp+160h], base [rbp+0].
+bool InstallShadowStaticSite(const char* name, std::uintptr_t siteRva, std::uint32_t pass,
+                             bool gogLocalFrame = false) {
     const bool gog = g_d2Build == D2_BUILD_GOG;
     auto* site = reinterpret_cast<unsigned char*>(g_executableBase + siteRva);
     auto* ret = site + 6;
@@ -11371,9 +11373,15 @@ bool InstallShadowStaticSite(const char* name, std::uintptr_t siteRva, std::uint
     b.emit({0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51});  // push rax, rcx, rdx, r8, r9
     b.emit({0x48, 0x83, 0xEC, 0x28});                    // sub rsp,28h  (aligned)
     if (gog) {
-        b.emit({0x48, 0x8D, 0x4D, 0xF8});                // lea rcx,[rbp-8]  (frame+10h = base)
-        b.emit({0x48, 0x8B, 0x55, 0x30});                // mov rdx,[rbp+30h]  (batch cursor)
-        b.emit({0x4C, 0x8B, 0x85, 0x70, 0x01, 0x00, 0x00});  // mov r8,[rbp+170h]  (model)
+        if (gogLocalFrame) {
+            b.emit({0x48, 0x8D, 0x4D, 0xF0});            // lea rcx,[rbp-10h]  (frame+10h = base)
+            b.emit({0x48, 0x8B, 0x55, 0x38});            // mov rdx,[rbp+38h]  (batch cursor)
+            b.emit({0x4C, 0x8B, 0x85, 0x60, 0x01, 0x00, 0x00});  // mov r8,[rbp+160h]  (model)
+        } else {
+            b.emit({0x48, 0x8D, 0x4D, 0xF8});            // lea rcx,[rbp-8]  (frame+10h = base)
+            b.emit({0x48, 0x8B, 0x55, 0x30});            // mov rdx,[rbp+30h]  (batch cursor)
+            b.emit({0x4C, 0x8B, 0x85, 0x70, 0x01, 0x00, 0x00});  // mov r8,[rbp+170h]  (model)
+        }
     } else {
         b.emit({0x48, 0x89, 0xE9});                      // mov rcx,rbp
         b.emit({0x48, 0x8B, 0x55, 0x60});                // mov rdx,[rbp+60h]  (batch cursor; r12
@@ -11439,7 +11447,9 @@ void InstallShadowOwnerHooks() {
         InstallShadowCasterSite("dynamic casters 0x328C60", 0x3CB203);
         InstallShadowCasterSite("dynamic casters 0x329120", 0x3CA854);
         InstallShadowStaticSite("static sun 0x2A3C70", 0x3252DC, 3);
-        // The three local-light static recorders have no verified GOG match yet.
+        InstallShadowStaticSite("static local 0x2A3080", 0x3242CA, 4, true);
+        InstallShadowStaticSite("static local 0x2A2490", 0x3232CA, 5, true);
+        InstallShadowStaticSite("static local 0x2A4850", 0x3222CA, 6, true);
         return;
     }
     InstallShadowCasterSite("dynamic casters 0x328C60", 0x329079);
