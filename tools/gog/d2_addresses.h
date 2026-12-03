@@ -814,7 +814,7 @@ static const D2Addr D2A_Static_cvar_list_head_31C04B0 = { {0x31C04B0, 0x26C0728}
 //   GOG: GOG data address 0x26BF709 is not aligned like the Steam one (0x31C04B8): likely a wrong data match, verify
 static const D2Addr D2A_Static_cvars_registered_flag_31C04B8 = { {0x31C04B8, 0x26BF709}, {0, 0}, {{0}, {0}}, {0, 0}, {0, 0}, "data" };
 // CvarSystem: constexpr std::uintptr_t kSteamCvarSystemRva = 0x31C0640; | used by HighFPSFix as data-read
-static const D2Addr D2A_idCVarSystemLocal_object_31C0640 = { {0x31C0640, 0x24F6938}, {0, 0}, {{0}, {0}}, {0, 0}, {0, 0}, "data" };
+static const D2Addr D2A_idCVarSystemLocal_object_31C0640 = { {0x31C0640, 0x3475D30}, {0, 0}, {{0}, {0}}, {0, 0}, {0, 0}, "data" };
 // ShadowIdListTls: constexpr std::uintptr_t kSteamShadowIdListTlsRva = 0x32D14E0; | used by HighFPSFix as data-read
 static const D2Addr D2A_ShadowIdListTls_constexpr_std_uintptr_t__32D14E0 = { {0x32D14E0, 0x357B940}, {0, 0}, {{0}, {0}}, {0, 0}, {0, 0}, "cvar+0x80" };
 // ret[6] != 0x00 || ret[7] != 0x74 || cmpTarget != g_executableBase + 0x32D4EEA) { | used by HighFPSFix as data-read
