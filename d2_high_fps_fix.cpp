@@ -10042,7 +10042,8 @@ struct D2RWDrawOwner {
     const std::uint32_t* instanceIds;
     std::uint32_t staticPass;     // kind 2: 0 worldOpaque, 1 worldOpaqueWind, 2 worldDecal,
                                   // 3 sun shadow (0x2A3C70), 4-6 local-light shadow
-                                  // (0x2A3080 / 0x2A2490 / 0x2A4850)
+                                  // (0x2A3080 / 0x2A2490 / 0x2A4850), 7-20 the other
+                                  // static recorders (kSteamStaticDrawSites order)
     std::uint16_t view;           // 0 main view, 1 sun shadow cascade, 2 local-light shadow
     std::uint16_t viewIndex;      // view 1: cascade; view 2: local-light shadow slot
 };
@@ -10172,23 +10173,43 @@ bool InstallModelSurfaceDrawHook() {
 // on either stub's frame.
 struct StaticDrawSite {
     const char* name;
-    std::uintptr_t siteRva;
-    unsigned char contextMov[3];  // mov rcx,<render context>
-    std::uintptr_t returnRva;
-    unsigned char returnTest[3];  // test reg,reg
-    std::uintptr_t jeTargetRva;
-    std::uint8_t jeDisp8;
+    std::uintptr_t callRva;       // call [rax+0A0h] (6 bytes)
+    std::uint8_t contextMovLength;  // 3: mov rcx,<ctx> right before the call (patched too); 0: rcx live
+    unsigned char contextMov[3];
+    unsigned char returnTest[3];  // test reg,reg at callRva+6
+    std::uint8_t jeDisp8;         // je rel8 after it
+    std::uint16_t modelOffset;    // rbp-relative model home; kModelInR13: model in r13
     std::uint8_t cursorOffset;    // rbp-relative item cursor
     std::uint8_t countOffset;     // rbp-relative u32 instance count
-    std::uint8_t baseOffset;      // rbp-relative instanceBufferIndex base of the list
+    std::uint8_t baseOffset;      // rbp-relative instanceBufferIndex base; kNoBase: 0
 };
+constexpr std::uint16_t kModelInR13 = 0xFFFF;
+constexpr std::uint8_t kNoBase = 0xFF;
+constexpr unsigned char kMovRcxRdi[3] = {0x48, 0x8B, 0xCF};
+constexpr unsigned char kTestR12[3] = {0x4D, 0x85, 0xE4};
+constexpr unsigned char kTestR13[3] = {0x4D, 0x85, 0xED};
+// staticPass = index in this table. 0-2 are the world recorders, 7+ the
+// other recorders on the same template (re-corpus notes/unowned-draws.md);
+// 3-6 are the shadow recorders (separate scheme below).
 constexpr StaticDrawSite kSteamStaticDrawSites[] = {
-    {"worldOpaque", 0x2A23B1, {0x48, 0x8B, 0xCF}, 0x2A23BA, {0x4D, 0x85, 0xE4}, 0x2A23D1, 0x12,
-     0x30, 0x3C, 0x40},
-    {"worldOpaqueWind", 0x2A1AED, {0x49, 0x8B, 0xCE}, 0x2A1AF6, {0x4D, 0x85, 0xED}, 0x2A1B0C, 0x11,
-     0x20, 0x28, 0x2C},
-    {"worldDecal", 0x2A0911, {0x48, 0x8B, 0xCF}, 0x2A091A, {0x4D, 0x85, 0xE4}, 0x2A0931, 0x12,
-     0x30, 0x3C, 0x40},
+    {"worldOpaque", 0x2A23B4, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x30, 0x3C, 0x40},
+    {"worldOpaqueWind", 0x2A1AF0, 3, {0x49, 0x8B, 0xCE}, {0x4D, 0x85, 0xED}, 0x11, 0x150, 0x20, 0x28, 0x2C},
+    {"worldDecal", 0x2A0914, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x30, 0x3C, 0x40},
+    {nullptr}, {nullptr}, {nullptr}, {nullptr},  // 3-6: shadow recorders
+    {"forward 0x2A09F0", 0x2A11C4, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x30, 0x3C, 0x40},
+    {"depthAlphaLit 0x29A270", 0x29AAB0, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x160, 0x48, 0x50, 0x54},
+    {"depthAlphaLit 0x29C600", 0x29CE22, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x160, 0x38, 0x40, 0x48},
+    {"depth 0x29ABA0", 0x29B2EB, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, kModelInR13, 0x28, 0x3C, 0x38},
+    {"depthPass 0x29B3E0", 0x29BC4B, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, kModelInR13, 0x30, 0x38, 0x3C},
+    {"depthPass 0x29BD30", 0x29C522, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x30, 0x44, 0x40},
+    {"depth 0x29CF10", 0x29D6D3, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x30, 0x3C, 0x40},
+    {"depth 0x29D7B0", 0x29DEBC, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x130, 0x20, 0x30, 0x28},
+    {"darkvision 0x29DFB0", 0x29E6BC, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x130, 0x20, 0x30, 0x28},
+    {"darkvision 0x2A5440", 0x2A5BAB, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x140, 0x28, 0x58, 0x5C},
+    {"alphaLit 0x29E7B0", 0x29EF96, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x30, 0x3C, 0x40},
+    {"alphaLit 0x29F070", 0x29F79D, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x130, 0x18, 0x28, 0x2C},
+    {"water 0x29F890", 0x2A0064, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x30, 0x3C, 0x40},
+    {"postTonemap 0x2AA9C0", 0x2AAF95, 0, {0, 0, 0}, {0x4D, 0x85, 0xED}, 0x11, 0xE0, 0x48, 0x44, kNoBase},
 };
 constexpr std::size_t kStaticDrawSiteCount = std::size(kSteamStaticDrawSites);
 std::atomic<std::uint64_t> g_staticOwnerSets[kStaticDrawSiteCount]{};
@@ -10220,13 +10241,15 @@ const void* SplitSourceModel(const void* model) {
 }
 
 void SetStaticDrawOwnerUnguarded(const unsigned char* frame, const StaticDrawSite& site,
-                                 std::uint32_t pass) {
+                                 std::uint32_t pass, const void* r13) {
     const auto* cursor = ReadAt<const unsigned char* const*>(frame, site.cursorOffset);
     const unsigned char* item = cursor != nullptr ? *cursor : nullptr;
     D2RWDrawOwner& owner = t_drawOwner;
     owner.version = 2;
     owner.kind = 2;
-    owner.model = SplitSourceModel(ReadAt<const void*>(frame, 0x150));
+    owner.model = SplitSourceModel(site.modelOffset == kModelInR13
+                                       ? r13
+                                       : ReadAt<const void*>(frame, site.modelOffset));
     owner.drawSurface = item;
     owner.handle = 0;
     owner.flushSerial = g_drawSerial.load(std::memory_order_relaxed);
@@ -10239,7 +10262,8 @@ void SetStaticDrawOwnerUnguarded(const unsigned char* frame, const StaticDrawSit
     owner.viewIndex = 0;
     if (item != nullptr) {
         owner.firstInstance =
-            ReadAt<std::uint16_t>(item, 4) + ReadAt<std::uint32_t>(frame, site.baseOffset);
+            ReadAt<std::uint16_t>(item, 4) +
+            (site.baseOffset == kNoBase ? 0 : ReadAt<std::uint32_t>(frame, site.baseOffset));
         // The list's shared idList, read from the drawn item (see above).
         const unsigned char* idList = ReadAt<const unsigned char*>(item, 0x10);
         const auto* ids = idList != nullptr ? ReadAt<const std::uint32_t*>(idList, 0) : nullptr;
@@ -10256,10 +10280,11 @@ void SetStaticDrawOwnerUnguarded(const unsigned char* frame, const StaticDrawSit
     t_drawOwnerSet = true;
 }
 
-extern "C" void __fastcall SetStaticDrawOwner(const unsigned char* frame, std::uint32_t pass) {
+extern "C" void __fastcall SetStaticDrawOwner(const unsigned char* frame, std::uint32_t pass,
+                                              const void* r13) {
     __try {
-        if (pass < kStaticDrawSiteCount) {
-            SetStaticDrawOwnerUnguarded(frame, kSteamStaticDrawSites[pass], pass);
+        if (pass < kStaticDrawSiteCount && kSteamStaticDrawSites[pass].name != nullptr) {
+            SetStaticDrawOwnerUnguarded(frame, kSteamStaticDrawSites[pass], pass, r13);
             g_staticOwnerSets[pass].fetch_add(1, std::memory_order_relaxed);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -10269,6 +10294,54 @@ extern "C" void __fastcall SetStaticDrawOwner(const unsigned char* frame, std::u
 
 extern "C" void __fastcall ClearStaticDrawOwner() {
     t_drawOwnerSet = false;
+}
+
+struct StubBuilder {
+    std::vector<unsigned char> code;
+    std::vector<std::pair<std::size_t, std::size_t>> fixups;  // (disp32 position, slot)
+    void emit(std::initializer_list<unsigned char> bytes) { code.insert(code.end(), bytes); }
+    void emitImm32(std::uint32_t value) {
+        for (int i = 0; i < 4; ++i) {
+            code.push_back(static_cast<unsigned char>(value >> (8 * i)));
+        }
+    }
+    void emitImm64(std::uint64_t value) {
+        for (int i = 0; i < 8; ++i) {
+            code.push_back(static_cast<unsigned char>(value >> (8 * i)));
+        }
+    }
+    void emitRip(std::initializer_list<unsigned char> opcode, std::size_t slot) {
+        emit(opcode);
+        fixups.emplace_back(code.size(), slot);
+        emitImm32(0);
+    }
+    // Writes code then 8-byte slots; returns the stub or nullptr.
+    unsigned char* Commit(std::uintptr_t nearAddress, const std::uintptr_t* slots, std::size_t slotCount) {
+        const std::size_t slotBase = AlignUp(code.size(), 8);
+        if (slotBase + 8 * slotCount > 0x1000) {
+            return nullptr;
+        }
+        for (const auto& [at, slot] : fixups) {
+            const std::int32_t disp = static_cast<std::int32_t>(slotBase + 8 * slot - (at + 4));
+            memcpy(code.data() + at, &disp, sizeof(disp));
+        }
+        auto* stub = static_cast<unsigned char*>(AllocateRelayNear(nearAddress));
+        if (stub == nullptr) {
+            return nullptr;
+        }
+        memcpy(stub, code.data(), code.size());
+        memcpy(stub + slotBase, slots, 8 * slotCount);
+        FlushInstructionCache(GetCurrentProcess(), stub, slotBase + 8 * slotCount);
+        return stub;
+    }
+};
+
+std::uint64_t StaticOwnerSetsFrom(std::size_t first) {
+    std::uint64_t total = 0;
+    for (std::size_t i = first; i < kStaticDrawSiteCount; ++i) {
+        total += g_staticOwnerSets[i].load(std::memory_order_relaxed);
+    }
+    return total;
 }
 
 bool PatchJumpRel32(unsigned char* at, std::size_t length, const void* target) {
@@ -10295,96 +10368,74 @@ bool PatchJumpRel32(unsigned char* at, std::size_t length, const void* target) {
 
 bool InstallStaticDrawSite(std::uint32_t pass) {
     const StaticDrawSite& d = kSteamStaticDrawSites[pass];
-    auto* site = reinterpret_cast<unsigned char*>(g_executableBase + d.siteRva);
-    auto* ret = reinterpret_cast<unsigned char*>(g_executableBase + d.returnRva);
-    const unsigned char siteBytes[9] = {d.contextMov[0], d.contextMov[1], d.contextMov[2],
-                                        0xFF, 0x90, 0xA0, 0x00, 0x00, 0x00};
+    auto* call = reinterpret_cast<unsigned char*>(g_executableBase + d.callRva);
+    auto* site = call - d.contextMovLength;
+    auto* ret = call + 6;
+    const unsigned char callBytes[6] = {0xFF, 0x90, 0xA0, 0x00, 0x00, 0x00};
     const unsigned char returnBytes[5] = {d.returnTest[0], d.returnTest[1], d.returnTest[2],
                                           0x74, d.jeDisp8};
-    if (d.siteRva + sizeof(siteBytes) != d.returnRva ||
-        d.returnRva + sizeof(returnBytes) + d.jeDisp8 != d.jeTargetRva ||
-        memcmp(site, siteBytes, sizeof(siteBytes)) != 0 ||
+    if ((d.contextMovLength != 0 && memcmp(site, d.contextMov, d.contextMovLength) != 0) ||
+        memcmp(call, callBytes, sizeof(callBytes)) != 0 ||
         memcmp(ret, returnBytes, sizeof(returnBytes)) != 0) {
         Log("Static draw-owner hook (%s) not installed: bytes do not match this build.", d.name);
         return false;
     }
-    auto* stub = static_cast<unsigned char*>(
-        AllocateRelayNear(reinterpret_cast<std::uintptr_t>(site)));
-    if (stub == nullptr) {
-        Log("Static draw-owner hook (%s) not installed: no memory near the site.", d.name);
-        return false;
+    enum : std::size_t { kSetFn, kClearFn, kReturnSite, kJeTarget, kFallThrough, kSlotCount };
+    StubBuilder b;
+    // Set stub, entered by jmp from the site (rsp 16-aligned; draw args in
+    // rax/rcx/rdx/r8/r9 and [rsp+20h]/[rsp+28h], rcx reloaded below when the
+    // site's mov rcx,<ctx> was patched over).
+    const std::size_t setStub = b.code.size();
+    b.emit({0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51});  // push rax, rcx, rdx, r8, r9
+    b.emit({0x48, 0x83, 0xEC, 0x28});                    // sub rsp,28h  (aligned)
+    b.emit({0x48, 0x89, 0xE9});                          // mov rcx,rbp  (frame)
+    b.emit({0xBA});                                      // mov edx,pass
+    b.emitImm32(pass);
+    b.emit({0x4D, 0x89, 0xE8});                          // mov r8,r13
+    b.emitRip({0xFF, 0x15}, kSetFn);                     // call [rip+SetStaticDrawOwner]
+    b.emit({0x48, 0x83, 0xC4, 0x28});                    // add rsp,28h
+    b.emit({0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58});  // pop r9, r8, rdx, rcx, rax
+    if (d.contextMovLength != 0) {
+        b.emit({d.contextMov[0], d.contextMov[1], d.contextMov[2]});  // mov rcx,<ctx>
     }
-    std::vector<unsigned char> code;
-    auto emit = [&code](std::initializer_list<unsigned char> bytes) {
-        code.insert(code.end(), bytes);
-    };
-    std::vector<std::pair<std::size_t, std::size_t>> ripFixups;  // (disp32 position, slot index)
-    auto emitRip = [&](std::initializer_list<unsigned char> opcode, std::size_t slot) {
-        emit(opcode);
-        ripFixups.emplace_back(code.size(), slot);
-        emit({0, 0, 0, 0});
-    };
-    enum Slot : std::size_t { kSetFn, kClearFn, kReturnSite, kJeTarget, kFallThrough, kSlotCount };
-
-    // Set stub, entered by jmp from the site (rsp 16-aligned, the draw's
-    // stack args at [rsp+20h]/[rsp+28h] untouched).
-    const std::size_t setStub = code.size();
-    emit({0x50, 0x52, 0x41, 0x50, 0x41, 0x51});  // push rax, rdx, r8, r9
-    emit({0x48, 0x83, 0xEC, 0x20});              // sub rsp,20h   (aligned again)
-    emit({0x48, 0x89, 0xE9});                    // mov rcx,rbp   (frame)
-    emit({0xBA});                                // mov edx,pass
-    for (int i = 0; i < 4; ++i) {
-        code.push_back(static_cast<unsigned char>(pass >> (8 * i)));
-    }
-    emitRip({0xFF, 0x15}, kSetFn);               // call [rip+SetStaticDrawOwner]
-    emit({0x48, 0x83, 0xC4, 0x20});              // add rsp,20h
-    emit({0x41, 0x59, 0x41, 0x58, 0x5A, 0x58});  // pop r9, r8, rdx, rax
-    emit({d.contextMov[0], d.contextMov[1], d.contextMov[2]});  // mov rcx,<context>
-    emitRip({0xFF, 0x35}, kReturnSite);          // push [rip+returnSite]
-    emit({0xFF, 0xA0, 0xA0, 0x00, 0x00, 0x00});  // jmp [rax+0A0h]  (DrawIndexedInstanced)
-
-    // Clear stub, entered by jmp from the return site (rsp as after the
-    // call: 16-aligned). rax/rcx/rdx/r8-r11 and xmm0-5 are dead after the
-    // void call; flags are rebuilt by the replayed test.
-    const std::size_t clearStub = code.size();
-    emit({0x48, 0x83, 0xEC, 0x20});              // sub rsp,20h
-    emitRip({0xFF, 0x15}, kClearFn);             // call [rip+ClearStaticDrawOwner]
-    emit({0x48, 0x83, 0xC4, 0x20});              // add rsp,20h
-    emit({d.returnTest[0], d.returnTest[1], d.returnTest[2]});  // test reg,reg
-    emit({0x75, 0x06});                          // jne +6
-    emitRip({0xFF, 0x25}, kJeTarget);            // jmp [rip+jeTarget]
-    emitRip({0xFF, 0x25}, kFallThrough);         // jmp [rip+returnSite+5]
-
-    const std::size_t slotBase = AlignUp(code.size(), 8);
+    b.emitRip({0xFF, 0x35}, kReturnSite);                // push [rip+returnSite]
+    b.emit({0xFF, 0xA0, 0xA0, 0x00, 0x00, 0x00});        // jmp [rax+0A0h]  (DrawIndexedInstanced)
+    // Clear stub, entered by jmp from the return site (rsp aligned; volatile
+    // registers dead after the void call; flags rebuilt by the replayed test).
+    const std::size_t clearStub = b.code.size();
+    b.emit({0x48, 0x83, 0xEC, 0x20});                    // sub rsp,20h
+    b.emitRip({0xFF, 0x15}, kClearFn);                   // call [rip+ClearStaticDrawOwner]
+    b.emit({0x48, 0x83, 0xC4, 0x20});                    // add rsp,20h
+    b.emit({d.returnTest[0], d.returnTest[1], d.returnTest[2]});  // test reg,reg
+    b.emit({0x75, 0x06});                                // jne +6
+    b.emitRip({0xFF, 0x25}, kJeTarget);                  // jmp [rip+jeTarget]
+    b.emitRip({0xFF, 0x25}, kFallThrough);               // jmp [rip+returnSite+5]
     const std::uintptr_t slots[kSlotCount] = {
         reinterpret_cast<std::uintptr_t>(&SetStaticDrawOwner),
         reinterpret_cast<std::uintptr_t>(&ClearStaticDrawOwner),
         reinterpret_cast<std::uintptr_t>(ret),
-        g_executableBase + d.jeTargetRva,
+        reinterpret_cast<std::uintptr_t>(ret) + sizeof(returnBytes) + d.jeDisp8,
         reinterpret_cast<std::uintptr_t>(ret) + sizeof(returnBytes),
     };
-    for (const auto& [at, slot] : ripFixups) {
-        const std::int32_t disp = static_cast<std::int32_t>(slotBase + 8 * slot - (at + 4));
-        memcpy(code.data() + at, &disp, sizeof(disp));
+    unsigned char* stub = b.Commit(reinterpret_cast<std::uintptr_t>(site), slots, kSlotCount);
+    if (stub == nullptr) {
+        Log("Static draw-owner hook (%s) not installed: no stub memory near the site.", d.name);
+        return false;
     }
-    memcpy(stub, code.data(), code.size());
-    memcpy(stub + slotBase, slots, sizeof(slots));
-    FlushInstructionCache(GetCurrentProcess(), stub, slotBase + sizeof(slots));
-
-    // Return site first: until the site jumps to the set stub nothing reaches
-    // the clear stub except the game's own returns, which only clear.
+    // Return site first: until the site jumps to the set stub, only the
+    // game's own returns reach the clear stub, which only clears.
     if (!PatchJumpRel32(ret, sizeof(returnBytes), stub + clearStub)) {
         VirtualFree(stub, 0, MEM_RELEASE);
         Log("Static draw-owner hook (%s) not installed: return site patch failed.", d.name);
         return false;
     }
-    if (!PatchJumpRel32(site, sizeof(siteBytes), stub + setStub)) {
+    if (!PatchJumpRel32(site, d.contextMovLength + sizeof(callBytes), stub + setStub)) {
         Log("Static draw-owner hook (%s): site patch failed; return site stays hooked (clears only).",
             d.name);
         return false;
     }
-    Log("Installed the static draw-owner hook (%s) at RVA 0x%llX, return 0x%llX.", d.name,
-        static_cast<unsigned long long>(d.siteRva), static_cast<unsigned long long>(d.returnRva));
+    Log("Installed the static draw-owner hook (%s) at RVA 0x%llX.", d.name,
+        static_cast<unsigned long long>(d.callRva));
     return true;
 }
 
@@ -10393,7 +10444,9 @@ void InstallStaticDrawOwnerHooks() {
         return;
     }
     for (std::uint32_t pass = 0; pass < kStaticDrawSiteCount; ++pass) {
-        InstallStaticDrawSite(pass);
+        if (kSteamStaticDrawSites[pass].name != nullptr) {
+            InstallStaticDrawSite(pass);
+        }
     }
 }
 
@@ -10550,46 +10603,6 @@ extern "C" void __fastcall SetShadowStaticOwner(const unsigned char* frame, cons
         t_drawOwnerSet = false;
     }
 }
-
-struct StubBuilder {
-    std::vector<unsigned char> code;
-    std::vector<std::pair<std::size_t, std::size_t>> fixups;  // (disp32 position, slot)
-    void emit(std::initializer_list<unsigned char> bytes) { code.insert(code.end(), bytes); }
-    void emitImm32(std::uint32_t value) {
-        for (int i = 0; i < 4; ++i) {
-            code.push_back(static_cast<unsigned char>(value >> (8 * i)));
-        }
-    }
-    void emitImm64(std::uint64_t value) {
-        for (int i = 0; i < 8; ++i) {
-            code.push_back(static_cast<unsigned char>(value >> (8 * i)));
-        }
-    }
-    void emitRip(std::initializer_list<unsigned char> opcode, std::size_t slot) {
-        emit(opcode);
-        fixups.emplace_back(code.size(), slot);
-        emitImm32(0);
-    }
-    // Writes code then 8-byte slots; returns the stub or nullptr.
-    unsigned char* Commit(std::uintptr_t nearAddress, const std::uintptr_t* slots, std::size_t slotCount) {
-        const std::size_t slotBase = AlignUp(code.size(), 8);
-        if (slotBase + 8 * slotCount > 0x1000) {
-            return nullptr;
-        }
-        for (const auto& [at, slot] : fixups) {
-            const std::int32_t disp = static_cast<std::int32_t>(slotBase + 8 * slot - (at + 4));
-            memcpy(code.data() + at, &disp, sizeof(disp));
-        }
-        auto* stub = static_cast<unsigned char*>(AllocateRelayNear(nearAddress));
-        if (stub == nullptr) {
-            return nullptr;
-        }
-        memcpy(stub, code.data(), code.size());
-        memcpy(stub + slotBase, slots, 8 * slotCount);
-        FlushInstructionCache(GetCurrentProcess(), stub, slotBase + 8 * slotCount);
-        return stub;
-    }
-};
 
 bool PatchCallRel32(unsigned char* at, const void* target) {
     const std::int64_t rel = reinterpret_cast<std::intptr_t>(target) -
@@ -12186,11 +12199,12 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_drawnRewritten.load()));
                 Log("RenderWorldExport draw owners (since start): model surface draws "
                     "tagged %llu, static-world batches tagged %llu opaque / %llu wind / %llu "
-                    "decal (no item %llu, no ids %llu).",
+                    "decal / %llu other recorders (no item %llu, no ids %llu).",
                     static_cast<unsigned long long>(g_drawOwnerSets.load()),
                     static_cast<unsigned long long>(g_staticOwnerSets[0].load()),
                     static_cast<unsigned long long>(g_staticOwnerSets[1].load()),
                     static_cast<unsigned long long>(g_staticOwnerSets[2].load()),
+                    static_cast<unsigned long long>(StaticOwnerSetsFrom(7)),
                     static_cast<unsigned long long>(g_staticOwnerNoInstanceSlot.load()),
                     static_cast<unsigned long long>(g_staticOwnerNoIds.load()));
                 Log("RenderWorldExport shadow owners (since start): shadow jobs %llu, "
