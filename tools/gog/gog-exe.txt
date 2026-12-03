@@ -1,0 +1,16 @@
+GOG Dishonored2.exe (read-only check, 2026-12-03)
+SHA-256:        C3150F9F2D9BF967D23CA6A79BB32703B90116854AAD9892C7FC1F46A1060293  (= kGogLayout.sha256)
+File size:      42591232 bytes
+PE TimeDateStamp: 0x5C050611 (2018-12)
+SizeOfImage:    0x42F0000
+FileVersion:    1.77.9.0
+Note: the file's modification time on disk is 2026-12-03 05:05 local, but the hash still equals kGogLayout.
+
+Steam Dishonored2.exe for comparison: PE TimeDateStamp 0x67A50CDE, SizeOfImage 0x41CB000 (see README-d2_addresses.md).
+
+Files here (copied from the RE corpus, not generated in this repo):
+- d2_addresses.h            generated per-build address header (re-corpus/gen, from gogmap/gen_header.py)
+- README-d2_addresses.md    its spec (re-corpus/gen/README.md)
+- gog-port.md               port notes incl. "GOG behaves differently" (re-corpus/notes/gog-port.md)
+- fpsfix-steam-to-gog.tsv   every FPS-fix address use with Steam RVA, GOG RVA, match method, bytes (gogmap/mod_changes.tsv, HighFPSFix rows)
+- fpsfix-ground-truth.txt   live-tested Steam/GOG pairs from the original kGogLayout (gogmap/truth_fpsfix.txt)
