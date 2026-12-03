@@ -643,6 +643,7 @@ bool g_renderWorldExportEnabled = true;
 // RenderWorldExportLog: builds the snapshot without a reader and logs its
 // counts once per second (for testing the export).
 bool g_renderWorldExportLog = false;
+bool g_shadowDrawTrace = false;  // [Diagnostics] ShadowDrawTrace: shadow draw callers
 std::atomic<bool> g_sourceLevelRuntimeEnabled{true};
 std::atomic<std::uint64_t> g_abSourceFlushTicks{0};
 std::atomic<std::uint64_t> g_abSourceFlushOriginalTicks{0};
@@ -1311,6 +1312,7 @@ void LoadConfiguration() {
         L"Interpolation", L"RenderWorldExport", 1, path) != 0;
     g_cameraCutLog = GetPrivateProfileIntW(L"Diagnostics", L"CameraCutLog", 0, path) != 0;
     g_teleportLog = GetPrivateProfileIntW(L"Diagnostics", L"TeleportLog", 0, path) != 0;
+    g_shadowDrawTrace = GetPrivateProfileIntW(L"Diagnostics", L"ShadowDrawTrace", 0, path) != 0;
     ReadTestLoadSettings();
     g_renderWorldExportLog = g_renderWorldExportEnabled && GetPrivateProfileIntW(
         L"Interpolation", L"RenderWorldExportLog", 0, path) != 0;
@@ -11153,6 +11155,63 @@ bool InShadowJob() {
     return t_shadowView != 0;
 }
 
+// [Diagnostics] ShadowDrawTrace=1: counts calls of the shadow draw (Steam
+// 0x2BB550 / GOG 0x3392A0) per return address, inside and outside shadow
+// jobs, to find which call sites draw dynamic casters.
+using ShadowDrawFn = std::uint64_t(__fastcall*)(void*, void*, void*, void*, std::uint64_t,
+                                                std::uint64_t);
+ShadowDrawFn g_originalShadowDraw = nullptr;
+struct ShadowDrawCaller {
+    std::atomic<std::uintptr_t> rva{0};
+    std::atomic<std::uint64_t> inShadowJob{0};
+    std::atomic<std::uint64_t> outside{0};
+};
+ShadowDrawCaller g_shadowDrawCallers[16];
+std::atomic<std::uint64_t> g_shadowDrawCallersOverflow{0};
+
+extern "C" std::uint64_t __fastcall HookShadowDrawTrace(void* a, void* b, void* c, void* d,
+                                                        std::uint64_t e, std::uint64_t f) {
+    const std::uintptr_t rva =
+        reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - g_executableBase;
+    const bool inJob = InShadowJob();
+    bool counted = false;
+    for (ShadowDrawCaller& slot : g_shadowDrawCallers) {
+        std::uintptr_t current = slot.rva.load(std::memory_order_relaxed);
+        if (current == 0 && slot.rva.compare_exchange_strong(current, rva)) {
+            current = rva;
+        }
+        if (current == rva) {
+            (inJob ? slot.inShadowJob : slot.outside).fetch_add(1, std::memory_order_relaxed);
+            counted = true;
+            break;
+        }
+    }
+    if (!counted) {
+        g_shadowDrawCallersOverflow.fetch_add(1, std::memory_order_relaxed);
+    }
+    return g_originalShadowDraw(a, b, c, d, e, f);
+}
+
+void LogShadowDrawCallers() {
+    if (!g_shadowDrawTrace || g_originalShadowDraw == nullptr) {
+        return;
+    }
+    std::string line;
+    for (const ShadowDrawCaller& slot : g_shadowDrawCallers) {
+        const std::uintptr_t rva = slot.rva.load(std::memory_order_relaxed);
+        if (rva == 0) {
+            break;
+        }
+        char item[96];
+        snprintf(item, sizeof(item), "0x%llX %llu/%llu ", static_cast<unsigned long long>(rva),
+                 static_cast<unsigned long long>(slot.inShadowJob.load()),
+                 static_cast<unsigned long long>(slot.outside.load()));
+        line += item;
+    }
+    Log("ShadowDrawTrace callers (return RVA in-shadow-job/outside): %s(overflow %llu).",
+        line.c_str(), static_cast<unsigned long long>(g_shadowDrawCallersOverflow.load()));
+}
+
 extern "C" std::uint64_t __fastcall HookShadowJob(void* job, std::uint64_t dynamic) {
     std::uint16_t view = 0;
     std::uint16_t index = 0;
@@ -11479,6 +11538,11 @@ void InstallShadowOwnerHooks() {
                           reinterpret_cast<const void*>(&HookShadowJob),
                           reinterpret_cast<void**>(&g_originalShadowJob), "shadow job")) {
         return;  // no view identity without it
+    }
+    if (g_shadowDrawTrace) {
+        InstallBuildHook(D2A_ShadowDraw_constexpr_std_uintptr_t_kStea_2BB550,
+                         reinterpret_cast<const void*>(&HookShadowDrawTrace),
+                         reinterpret_cast<void**>(&g_originalShadowDraw), "shadow draw trace");
     }
     if (g_d2Build == D2_BUILD_GOG) {
         InstallShadowCasterSite("dynamic casters 0x328C60", 0x3CB203);
@@ -13139,6 +13203,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     g_shadowOwnerFirstFault[1].load(), g_shadowOwnerFirstFaultInput[1].load(),
                     static_cast<unsigned long long>(g_shadowJobsDynamic.load()),
                     static_cast<unsigned long long>(g_modelDrawsInShadowJobs.load()));
+                LogShadowDrawCallers();
                 Log("RenderWorldExport pass tasks (since start): SSAO %llu, SCREENSHADOWS %llu, "
                     "RENDER_WATER %llu.",
                     static_cast<unsigned long long>(g_passCalls[1].load()),
