@@ -5681,8 +5681,31 @@ void CallOriginalRenderModelGpuCopy(void* state, void* renderContext,
                                            std::memory_order_relaxed);
 }
 
+// One-shot offset check: skinned pose upload flags (+0x1FB0) / pending
+// (+0x1FB1) before the upload and whether it uploaded, sampled on every call.
+std::atomic<std::uint64_t> g_poseCheckCalls{0};
+std::atomic<std::uint64_t> g_poseCheckUploaded{0};
+std::atomic<std::uint64_t> g_poseCheckFlagsHistogram[8]{};  // flags & 7 before the call
+std::atomic<std::uint64_t> g_poseCheckPendingNonZero{0};
+std::uint64_t CallOriginalSkinnedPoseUploadInner(void* renderModel, void* renderContext);
+bool SkinnedPoseUploaded(std::uint64_t result);
 std::uint64_t CallOriginalSkinnedPoseUpload(void* renderModel,
                                             void* renderContext) {
+    const auto* bytes = static_cast<const unsigned char*>(renderModel);
+    g_poseCheckCalls.fetch_add(1, std::memory_order_relaxed);
+    g_poseCheckFlagsHistogram[bytes[kSkinnedPoseUploadFlagsOffset] & 7].fetch_add(
+        1, std::memory_order_relaxed);
+    if (static_cast<signed char>(bytes[kSkinnedPosePendingOffset]) != 0) {
+        g_poseCheckPendingNonZero.fetch_add(1, std::memory_order_relaxed);
+    }
+    const std::uint64_t result = CallOriginalSkinnedPoseUploadInner(renderModel, renderContext);
+    if (SkinnedPoseUploaded(result)) {
+        g_poseCheckUploaded.fetch_add(1, std::memory_order_relaxed);
+    }
+    return result;
+}
+std::uint64_t CallOriginalSkinnedPoseUploadInner(void* renderModel,
+                                                 void* renderContext) {
     if (!g_enableInterpolationAbProbe) {
         return g_originalSkinnedPoseUpload(renderModel, renderContext);
     }
@@ -14470,7 +14493,68 @@ const D2RWSnapshot* GetRenderWorldSnapshot(std::uint32_t wantVersion) {
 }
 
 
+// One-shot runtime check of the plugin's object offsets (GOG port): logged at
+// flush 600 and 1200. Clock (game+0x2E7428): scaled/simulation time should
+// advance between the two lines, scales near 1. Logic manager (game+0x1F6EC8):
+// owner == game, small stack count. Logic state (game+0x1F7B90): flag byte,
+// pending, active. Pose upload flags (+0x1FB0/+0x1FB1): histogram over all
+// uploads so far. The same fields 0xB8 lower are logged for comparison, since
+// the GOG player list moved by -0xB8.
+void LogOffsetCheck(std::uint64_t flushes) {
+    auto* game = *reinterpret_cast<unsigned char**>(g_executableBase + g_layout->gamePointerRva);
+    if (game == nullptr || *reinterpret_cast<std::uintptr_t*>(game) !=
+                               g_executableBase + g_layout->gameVtable.rva) {
+        Log("Offset check (flush %llu): no game object.", static_cast<unsigned long long>(flushes));
+        return;
+    }
+    const ClockTimeScales clock = ReadClockTimeScales();
+    double shiftedScaled = 0.0, shiftedSimulation = 0.0;
+    memcpy(&shiftedScaled, game + kClockOffset - 0xB8 + kScaledTimeOffset, sizeof(double));
+    memcpy(&shiftedSimulation, game + kClockOffset - 0xB8 + kSimulationTimeOffset, sizeof(double));
+    const unsigned char* manager = game + kGameLogicManagerOffset;
+    const unsigned char* owner = nullptr;
+    std::uint32_t count = 0;
+    memcpy(&owner, manager + kGameLogicOwnerOffset, sizeof(owner));
+    memcpy(&count, manager + kGameLogicStackCountOffset, sizeof(count));
+    const unsigned char* shiftedOwner = nullptr;
+    memcpy(&shiftedOwner, manager - 0xB8 + kGameLogicOwnerOffset, sizeof(shiftedOwner));
+    const GameLogicStackSnapshot stack = ReadGameLogicStack();
+    const unsigned char* state = game + kGameLocalLogicStateOffset;
+    std::uint64_t pending = 0;
+    const void* active = nullptr;
+    memcpy(&pending, state + 0x8, sizeof(pending));
+    memcpy(&active, state + 0x10, sizeof(active));
+    Log("Offset check (flush %llu): clock scaled %.4f sim %.4f scales %.3f/%.3f (target %.3f) frameTicks %d "
+        "[at -0xB8: scaled %.4f sim %.4f]; logic manager owner %s (stack count %u, valid %d, top %d) "
+        "[at -0xB8: owner %s]; logic state flag %u pending %llu active %p; pose uploads %llu calls, "
+        "%llu uploaded, flags&7 histogram %llu %llu %llu %llu %llu %llu %llu %llu, pending!=0 %llu.",
+        static_cast<unsigned long long>(flushes), clock.scaledTime, clock.simulationTime,
+        static_cast<double>(clock.scaled), static_cast<double>(clock.simulation),
+        static_cast<double>(clock.simulationTarget), clock.frameTicks, shiftedScaled,
+        shiftedSimulation, owner == game ? "== game" : "!= game", count & 0xFFFFFF,
+        stack.valid ? 1 : 0, stack.top, shiftedOwner == game ? "== game" : "!= game", state[0],
+        static_cast<unsigned long long>(pending), active,
+        static_cast<unsigned long long>(g_poseCheckCalls.load()),
+        static_cast<unsigned long long>(g_poseCheckUploaded.load()),
+        static_cast<unsigned long long>(g_poseCheckFlagsHistogram[0].load()),
+        static_cast<unsigned long long>(g_poseCheckFlagsHistogram[1].load()),
+        static_cast<unsigned long long>(g_poseCheckFlagsHistogram[2].load()),
+        static_cast<unsigned long long>(g_poseCheckFlagsHistogram[3].load()),
+        static_cast<unsigned long long>(g_poseCheckFlagsHistogram[4].load()),
+        static_cast<unsigned long long>(g_poseCheckFlagsHistogram[5].load()),
+        static_cast<unsigned long long>(g_poseCheckFlagsHistogram[6].load()),
+        static_cast<unsigned long long>(g_poseCheckFlagsHistogram[7].load()),
+        static_cast<unsigned long long>(g_poseCheckPendingNonZero.load()));
+}
+
 extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argument) {
+    {
+        static std::uint64_t offsetCheckFlushes = 0;
+        ++offsetCheckFlushes;
+        if (offsetCheckFlushes == 600 || offsetCheckFlushes == 1200) {
+            LogOffsetCheck(offsetCheckFlushes);
+        }
+    }
     if (g_sourceFlushInProgress.exchange(true, std::memory_order_acq_rel)) {
         // Nested or concurrent flush: the track table is single-threaded.
         g_originalRenderWorldFlush(world, argument);
