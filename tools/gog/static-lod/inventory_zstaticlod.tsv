@@ -1,0 +1,7 @@
+mod	file	line	steam_rva	use	name/meaning	validation
+static-lod (planned D2RW static LOD export, FPS-fix; re-corpus notes/static-lod.md)	re-corpus/notes/static-lod.md		0x3522A6	byte-check	static LOD scale math in RenderSingleView (fovX / (ark_fieldOfView * pi/180), min 1, * r_lodZoomMultiplicator)	bytes
+static-lod (planned D2RW static LOD export, FPS-fix; re-corpus notes/static-lod.md)	re-corpus/notes/static-lod.md		0xA82DE7	byte-check	Umbra culler per-object distance range test (near/far squared vs clamp distance * scale^2)	bytes
+static-lod (planned D2RW static LOD export, FPS-fix; re-corpus notes/static-lod.md)	re-corpus/notes/static-lod.md		0xA81937	byte-check	Umbra culler init: tome+0x44 bounds / tome+0x48 distance records	bytes
+static-lod (planned D2RW static LOD export, FPS-fix; re-corpus notes/static-lod.md)	re-corpus/notes/static-lod.md		0x23A7AE	byte-check	InitFromMap: [world+0x811B0]+0x2050 = world+0x20530 (tome)	bytes
+static-lod (planned D2RW static LOD export, FPS-fix; re-corpus notes/static-lod.md)	re-corpus/notes/static-lod.md		0x2982ED	byte-check	static world loader: model+0x408 Umbra object -> instance lists	bytes
+static-lod (planned D2RW static LOD export, FPS-fix; re-corpus notes/static-lod.md)	re-corpus/notes/static-lod.md		0x37E6C0	byte-check	umbraJob: visible Umbra object -> instances via [ctx+0x30] = model+0x408	bytes
