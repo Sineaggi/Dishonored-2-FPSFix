@@ -14547,12 +14547,36 @@ void LogOffsetCheck(std::uint64_t flushes) {
         static_cast<unsigned long long>(g_poseCheckPendingNonZero.load()));
 }
 
+// Cascade setup (GOG port, shadow casters): cascade count and the two per-cascade
+// float tables the shadow job reads (split ends: GOG 0x35ACEC0 / Steam 0x3309920,
+// idx-1 vs idx equal = cascade skipped; per-cascade arg6: +0x10), plus the
+// parsed split cvar values (GOG 0x25092A8 / Steam 0x22B3CA0).
+void LogCascadeCheck(std::uint64_t flushes) {
+    const std::uintptr_t splits = ByBuild(0x3309920, 0x35ACEC0);
+    const std::uintptr_t parsed = ByBuild(0x22B3CA0, 0x25092A8);
+    if (splits == 0) {
+        return;
+    }
+    const auto* base = reinterpret_cast<const unsigned char*>(g_executableBase);
+    std::int32_t count = 0;
+    memcpy(&count, base + ShadowCascadeCountRva(), sizeof(count));
+    float s[12] = {};
+    float v[4] = {};
+    memcpy(s, base + splits, sizeof(s));
+    memcpy(v, base + parsed, sizeof(v));
+    Log("Cascade check (flush %llu): count %d; table [%g %g %g %g | %g %g %g %g | %g %g %g %g]; "
+        "parsed splits %g %g %g %g.",
+        static_cast<unsigned long long>(flushes), count, s[0], s[1], s[2], s[3], s[4], s[5], s[6],
+        s[7], s[8], s[9], s[10], s[11], v[0], v[1], v[2], v[3]);
+}
+
 extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argument) {
     {
         static std::uint64_t offsetCheckFlushes = 0;
         ++offsetCheckFlushes;
         if (offsetCheckFlushes == 600 || offsetCheckFlushes == 1200) {
             LogOffsetCheck(offsetCheckFlushes);
+            LogCascadeCheck(offsetCheckFlushes);
         }
     }
     if (g_sourceFlushInProgress.exchange(true, std::memory_order_acq_rel)) {
