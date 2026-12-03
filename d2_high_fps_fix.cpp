@@ -643,7 +643,8 @@ bool g_renderWorldExportEnabled = true;
 // RenderWorldExportLog: builds the snapshot without a reader and logs its
 // counts once per second (for testing the export).
 bool g_renderWorldExportLog = false;
-bool g_shadowDrawTrace = false;  // [Diagnostics] ShadowDrawTrace: shadow draw callers
+bool g_shadowDrawTrace = false;
+bool g_probeOnly = false;  // [Diagnostics] ProbeOnly=1: only the ShadowDrawTrace/SDSM hooks  // [Diagnostics] ShadowDrawTrace: shadow draw callers
 std::atomic<bool> g_sourceLevelRuntimeEnabled{true};
 std::atomic<std::uint64_t> g_abSourceFlushTicks{0};
 std::atomic<std::uint64_t> g_abSourceFlushOriginalTicks{0};
@@ -1318,6 +1319,10 @@ void LoadConfiguration() {
     g_cameraCutLog = GetPrivateProfileIntW(L"Diagnostics", L"CameraCutLog", 0, path) != 0;
     g_teleportLog = GetPrivateProfileIntW(L"Diagnostics", L"TeleportLog", 0, path) != 0;
     g_shadowDrawTrace = GetPrivateProfileIntW(L"Diagnostics", L"ShadowDrawTrace", 0, path) != 0;
+    g_probeOnly = GetPrivateProfileIntW(L"Diagnostics", L"ProbeOnly", 0, path) != 0;
+    if (g_probeOnly) {
+        g_shadowDrawTrace = true;
+    }
     ReadTestLoadSettings();
     g_renderWorldExportLog = g_renderWorldExportEnabled && GetPrivateProfileIntW(
         L"Interpolation", L"RenderWorldExportLog", 0, path) != 0;
@@ -11554,6 +11559,7 @@ struct GridStats {
     float row[16] = {};
     float camera[12] = {};
     std::int32_t flag = 0;
+    std::uint32_t view3A34 = 0;
 };
 int ReadSdsmGrid(const unsigned char* job, GridStats& s) {
     __try {
@@ -11561,6 +11567,7 @@ int ReadSdsmGrid(const unsigned char* job, GridStats& s) {
         memcpy(&s.flag, reinterpret_cast<const void*>(g_executableBase + flagRva), sizeof(s.flag));
         const unsigned char* view = ReadAt<const unsigned char*>(job, 0x70);
         memcpy(s.camera, view + 0x7450, sizeof(s.camera));
+        memcpy(&s.view3A34, view + 0x3A34, sizeof(s.view3A34));
         const std::uint32_t count = ReadAt<std::uint32_t>(job, 0xE8) & 0xFFFFFF;
         const unsigned char* list = ReadAt<const unsigned char*>(job, 0xE0);
         const unsigned char* data = nullptr;
@@ -11592,7 +11599,11 @@ int ReadSdsmGrid(const unsigned char* job, GridStats& s) {
     }
 }
 
+void MaybeLogShadowOwnerEntries();
 std::uint64_t __fastcall HookSplitWriter(void* out, void* view, float maxDistance, std::uint64_t flag) {
+    if (g_probeOnly) {
+        MaybeLogShadowOwnerEntries();  // no flush hook in probe-only mode
+    }
     g_sdsmCalls.fetch_add(1, std::memory_order_relaxed);
     if (maxDistance < 0.0f) {
         g_sdsmNoClamp.fetch_add(1, std::memory_order_relaxed);
@@ -11608,12 +11619,12 @@ std::uint64_t __fastcall HookSplitWriter(void* out, void* view, float maxDistanc
         GridStats s{};
         ReadSdsmGrid(static_cast<const unsigned char*>(g_sdsmLastJob), s);
         Log("SDSM: max distance last %g, window min %g max %g (%llu calls), since start %llu calls / %llu "
-            "unclamped (-1); flag %d; grid %s: .y valid %u min %g max %g, .x valid %u min %g max %g; "
+            "unclamped (-1); flag %d; view+0x3A34 0x%X (bit0 skips coarse depth); grid %s: .y valid %u min %g max %g, .x valid %u min %g max %g; "
             "camera [%g %g %g %g | %g %g %g %g | %g %g %g %g].",
             static_cast<double>(maxDistance), static_cast<double>(g_sdsmMin), static_cast<double>(g_sdsmMax),
             static_cast<unsigned long long>(g_sdsmWindowCalls),
             static_cast<unsigned long long>(g_sdsmCalls.load()), static_cast<unsigned long long>(g_sdsmNoClamp.load()),
-            s.flag, s.ok ? "read" : "not found/faulted", s.validA, static_cast<double>(s.minA),
+            s.flag, s.view3A34, s.ok ? "read" : "not found/faulted", s.validA, static_cast<double>(s.minA),
             static_cast<double>(s.maxA), s.validB, static_cast<double>(s.minB), static_cast<double>(s.maxB),
             s.camera[0], s.camera[1], s.camera[2], s.camera[3], s.camera[4], s.camera[5], s.camera[6],
             s.camera[7], s.camera[8], s.camera[9], s.camera[10], s.camera[11]);
@@ -19199,6 +19210,12 @@ DWORD WINAPI InstallThread(void*) {
         }
     }
     if (!VerifyExecutableLayout()) {
+        return 0;
+    }
+    if (g_probeOnly) {
+        Log("ProbeOnly=1: installing only the ShadowDrawTrace/SDSM probe hooks (no camera, flush, present, "
+            "source-level, export or cvar changes).");
+        InstallShadowDrawTraceHooks();
         return 0;
     }
     if (g_enableTelemetry) {
