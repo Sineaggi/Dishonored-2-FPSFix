@@ -1866,8 +1866,14 @@ bool VerifyExecutableLayout() {
 
     const wchar_t* filename = wcsrchr(path, L'\\');
     filename = filename == nullptr ? path : filename + 1;
-    if (_wcsicmp(filename, L"Dishonored2.exe") != 0) {
-        Log("Host executable is not Dishonored2.exe; patch not installed.");
+    // The build is identified from the PE header (and the layout hash below),
+    // not the file name, so a renamed host (the harness's d2harness_game.exe)
+    // works too.
+    if (_wcsicmp(filename, L"Dishonored2.exe") != 0 &&
+        D2DetectBuild(reinterpret_cast<const void*>(GetModuleHandleW(nullptr))) ==
+            D2_BUILD_UNKNOWN) {
+        Log("Host executable is not Dishonored2.exe and its PE header is not a known build; "
+            "patch not installed.");
         return false;
     }
 
