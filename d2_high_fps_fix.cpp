@@ -10417,7 +10417,8 @@ void InstallStaticDrawOwnerHooks() {
 //
 // Static world: 0x2A3C70 (sun) and 0x2A3080 / 0x2A2490 / 0x2A4850 (local
 // lights) draw one DrawIndexedInstanced per batch (call [rax+0A0h] at the
-// site, rcx/rdx/r8/r9/rax live). Batch cursor r12: entry i32 [r12-0Eh],
+// site, rcx/rdx/r8/r9/rax live). Batch cursor [rbp+60h] (r12 holds it in
+// the loop but is reused for the IA arrays around the draw): entry i32 [r12-0Eh],
 // first u32 [r12-0Ah], end u32 [r12-6]; count = end - first; model r13;
 // instanceBufferOffset = [rbp+10h] (0: +0x178 is zeroed before the upload)
 // + first. The uploaded ids are the thread's scratch idList
@@ -10692,7 +10693,8 @@ bool InstallShadowStaticSite(const char* name, std::uintptr_t siteRva, std::uint
     b.emit({0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51});  // push rax, rcx, rdx, r8, r9
     b.emit({0x48, 0x83, 0xEC, 0x28});                    // sub rsp,28h  (aligned)
     b.emit({0x48, 0x89, 0xE9});                          // mov rcx,rbp
-    b.emit({0x4C, 0x89, 0xE2});                          // mov rdx,r12  (batch cursor)
+    b.emit({0x48, 0x8B, 0x55, 0x60});                    // mov rdx,[rbp+60h]  (batch cursor; r12
+                                                         // holds the IA arrays at the draw)
     b.emit({0x4D, 0x89, 0xE8});                          // mov r8,r13   (static world model)
     b.emit({0x41, 0xB9});                                // mov r9d,pass
     b.emitImm32(pass);
