@@ -7,6 +7,8 @@
 #include <dxgi1_2.h>
 #include <dwmapi.h>
 #include <bcrypt.h>
+#include <tlhelp32.h>
+#include <dbghelp.h>
 
 #include <algorithm>
 #include <array>
@@ -63,6 +65,7 @@ extern "C" __declspec(dllexport) bool D2RW_MaterialTextures(const void* material
 
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 namespace {
 
@@ -16956,6 +16959,167 @@ bool IsInLoadedImage(std::uintptr_t address) {
             module == g_pluginModule);
 }
 
+// Raw fault addresses: says what the memory is (free, a released or still
+// committed private allocation, an image) so a freed hook trampoline can be told
+// apart from a jump into garbage.
+void LogRawAddressRegion(const char* label, std::uintptr_t address) {
+    MEMORY_BASIC_INFORMATION region{};
+    if (VirtualQuery(reinterpret_cast<const void*>(address), &region, sizeof(region)) == 0) {
+        Log("CrashLog:   %s 0x%llX: VirtualQuery failed (%lu).", label,
+            static_cast<unsigned long long>(address), GetLastError());
+        return;
+    }
+    const char* state = region.State == MEM_COMMIT    ? "commit"
+                        : region.State == MEM_RESERVE ? "reserve"
+                        : region.State == MEM_FREE    ? "free"
+                                                      : "?";
+    const char* type = region.Type == MEM_IMAGE     ? "image"
+                       : region.Type == MEM_MAPPED  ? "mapped"
+                       : region.Type == MEM_PRIVATE ? "private"
+                                                    : "none";
+    Log("CrashLog:   %s 0x%llX: AllocationBase=0x%llX BaseAddress=0x%llX RegionSize=0x%llX "
+        "State=%s Protect=0x%lX AllocationProtect=0x%lX Type=%s",
+        label, static_cast<unsigned long long>(address),
+        static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(region.AllocationBase)),
+        static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(region.BaseAddress)),
+        static_cast<unsigned long long>(region.RegionSize), state, region.Protect,
+        region.AllocationProtect, type);
+}
+
+void LogLoadedModules() {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        Log("CrashLog: module list unavailable (%lu).", GetLastError());
+        return;
+    }
+    MODULEENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Module32FirstW(snapshot, &entry); more;
+         more = Module32NextW(snapshot, &entry)) {
+        const auto base = reinterpret_cast<std::uintptr_t>(entry.modBaseAddr);
+        Log("CrashLog:   module 0x%llX-0x%llX %ls",
+            static_cast<unsigned long long>(base),
+            static_cast<unsigned long long>(base + entry.modBaseSize), entry.szExePath);
+    }
+    CloseHandle(snapshot);
+}
+
+// ntdll keeps the last unloaded DLLs (name, base, size); a jump into one of
+// those ranges names the DLL that owned freed code.
+struct RtlUnloadEvent {
+    std::uintptr_t baseAddress;
+    std::size_t sizeOfImage;
+    ULONG sequence;
+    ULONG timeDateStamp;
+    ULONG checkSum;
+    WCHAR imageName[32];
+    ULONG version[2];
+};
+
+void LogUnloadedModules(std::uintptr_t faultAddress) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    using GetTraceEx = void(NTAPI*)(ULONG**, ULONG**, void**);
+    auto getTrace = ntdll != nullptr ? reinterpret_cast<GetTraceEx>(
+                                           GetProcAddress(ntdll, "RtlGetUnloadEventTraceEx"))
+                                     : nullptr;
+    if (getTrace == nullptr) {
+        return;
+    }
+    ULONG* elementSize = nullptr;
+    ULONG* elementCount = nullptr;
+    void* events = nullptr;
+    getTrace(&elementSize, &elementCount, &events);
+    if (elementSize == nullptr || elementCount == nullptr || events == nullptr ||
+        *elementSize < sizeof(RtlUnloadEvent)) {
+        return;
+    }
+    const auto* bytes = static_cast<const std::uint8_t*>(events);
+    for (ULONG index = 0; index < *elementCount; ++index) {
+        const auto* event =
+            reinterpret_cast<const RtlUnloadEvent*>(bytes + index * *elementSize);
+        if (event->baseAddress == 0) {
+            continue;
+        }
+        const bool owns = faultAddress >= event->baseAddress &&
+                          faultAddress < event->baseAddress + event->sizeOfImage;
+        Log("CrashLog:   unloaded 0x%llX-0x%llX %.32ls%s",
+            static_cast<unsigned long long>(event->baseAddress),
+            static_cast<unsigned long long>(event->baseAddress + event->sizeOfImage),
+            event->imageName, owns ? "  <-- contains the fault address" : "");
+    }
+}
+
+// Dump folder: the WER LocalDumps DumpFolder when one is set (WER itself may
+// never run if another in-process handler ends the game), else a crashdumps
+// folder next to the plugin.
+void CrashDumpFolder(wchar_t* output, DWORD capacity) {
+    output[0] = L'\0';
+    wchar_t raw[MAX_PATH]{};
+    DWORD bytes = sizeof(raw);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE,
+                     L"SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps",
+                     L"DumpFolder", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                     nullptr, raw, &bytes) == ERROR_SUCCESS &&
+        raw[0] != L'\0' &&
+        ExpandEnvironmentStringsW(raw, output, capacity) > 0 && output[0] != L'\0') {
+        CreateDirectoryW(output, nullptr);
+        return;
+    }
+    BuildSiblingPath(output, capacity, L"crashdumps");
+    CreateDirectoryW(output, nullptr);
+}
+
+std::atomic<bool> g_crashDumpWritten{false};
+
+void WriteCrashDump(EXCEPTION_POINTERS* info) {
+    if (g_crashDumpWritten.exchange(true)) {
+        return;
+    }
+    HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll");
+    using WriteDump = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE,
+                                    PMINIDUMP_EXCEPTION_INFORMATION,
+                                    PMINIDUMP_USER_STREAM_INFORMATION,
+                                    PMINIDUMP_CALLBACK_INFORMATION);
+    auto writeDump = dbghelp != nullptr ? reinterpret_cast<WriteDump>(
+                                              GetProcAddress(dbghelp, "MiniDumpWriteDump"))
+                                        : nullptr;
+    if (writeDump == nullptr) {
+        Log("CrashLog: dbghelp MiniDumpWriteDump unavailable; no dump written.");
+        return;
+    }
+    wchar_t folder[MAX_PATH]{};
+    CrashDumpFolder(folder, MAX_PATH);
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+    wchar_t path[MAX_PATH]{};
+    swprintf_s(path, L"%ls\\d2_%lu_%04u%02u%02u_%02u%02u%02u.dmp", folder,
+               GetCurrentProcessId(), time.wYear, time.wMonth, time.wDay, time.wHour,
+               time.wMinute, time.wSecond);
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        Log("CrashLog: could not create %ls (%lu).", path, GetLastError());
+        return;
+    }
+    MINIDUMP_EXCEPTION_INFORMATION exception{};
+    exception.ThreadId = GetCurrentThreadId();
+    exception.ExceptionPointers = info;
+    exception.ClientPointers = FALSE;
+    const auto type = static_cast<MINIDUMP_TYPE>(
+        MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithDataSegs |
+        MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules |
+        MiniDumpWithHandleData);
+    const BOOL ok = writeDump(GetCurrentProcess(), GetCurrentProcessId(), file, type,
+                              &exception, nullptr, nullptr);
+    const DWORD error = ok ? 0 : GetLastError();
+    CloseHandle(file);
+    if (ok) {
+        Log("CrashLog: wrote %ls", path);
+    } else {
+        Log("CrashLog: MiniDumpWriteDump failed (0x%lX).", error);
+    }
+}
+
 LONG CALLBACK CrashLogHandler(EXCEPTION_POINTERS* info) {
     const DWORD code = info->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
@@ -16977,7 +17141,7 @@ LONG CALLBACK CrashLogHandler(EXCEPTION_POINTERS* info) {
         info->ExceptionRecord->NumberParameters >= 2) {
         const ULONG_PTR kind = info->ExceptionRecord->ExceptionInformation[0];
         sprintf_s(access, " (%s 0x%llX)",
-                  kind == 0 ? "read" : kind == 1 ? "write" : "execute",
+                  kind == 0 ? "read" : kind == 1 ? "write" : kind == 8 ? "execute" : "?",
                   static_cast<unsigned long long>(
                       info->ExceptionRecord->ExceptionInformation[1]));
     }
@@ -16987,6 +17151,35 @@ LONG CALLBACK CrashLogHandler(EXCEPTION_POINTERS* info) {
         context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi);
     Log("CrashLog:   r8=%llX r9=%llX r10=%llX r11=%llX rsp=%llX rbp=%llX",
         context.R8, context.R9, context.R10, context.R11, context.Rsp, context.Rbp);
+    const auto faultAddress =
+        reinterpret_cast<std::uintptr_t>(info->ExceptionRecord->ExceptionAddress);
+    HMODULE faultModule = nullptr;
+    const bool rawFault = !GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(faultAddress), &faultModule);
+    const bool executeFault = code == EXCEPTION_ACCESS_VIOLATION &&
+                              info->ExceptionRecord->NumberParameters >= 2 &&
+                              info->ExceptionRecord->ExceptionInformation[0] == 8;
+    if (rawFault) {
+        LogRawAddressRegion("fault", faultAddress);
+    }
+    if (code == EXCEPTION_ACCESS_VIOLATION && info->ExceptionRecord->NumberParameters >= 2) {
+        const auto target =
+            static_cast<std::uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]);
+        if (target != faultAddress && target >= 0x10000) {
+            LogRawAddressRegion("target", target);
+        }
+    }
+    // A jump into unowned memory is never recovered from; describe the process
+    // once and write a dump before any other handler can end it.
+    if (code == EXCEPTION_ACCESS_VIOLATION && (executeFault || rawFault)) {
+        static std::atomic<bool> described{false};
+        if (!described.exchange(true)) {
+            LogLoadedModules();
+            LogUnloadedModules(faultAddress);
+        }
+        WriteCrashDump(info);
+    }
     if (code == EXCEPTION_STACK_OVERFLOW) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
