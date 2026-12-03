@@ -51,15 +51,26 @@ inline void D2ZoneEnd(::d2t::Ctx ctx) {
 #include "joint_pose_interpolation.h"
 
 // Exported to other mods; see D2RW_MaterialTextures.
+// Version 2 keeps the version 1 size and layout (albedoViewFormat was reserved).
 struct D2RWMaterialTextures {
-    std::uint32_t version;       // 1
-    std::uint32_t flags;         // 1 = alpha test (material +0x4B bit 4), 2 = default value used
+    std::uint32_t version;       // 2
+    std::uint32_t flags;         // D2RW_MATERIAL_* below
     void* albedoView;            // arkImageView*
     void* albedoSRV;             // ID3D11ShaderResourceView*, null until the game binds it
-    void* albedoResource;        // ID3D11Resource* (Texture2D/3D); make an SRV from it if needed
+    void* albedoResource;        // ID3D11Resource* (Texture2D/3D); null while not resident
     float alphaRef;              // 0.5 (r_DefaultAlphaTest)
-    std::uint32_t reserved;
+    std::uint32_t albedoViewFormat;  // DXGI_FORMAT the game's SRV uses (0 = none/unsupported)
 };
+static_assert(sizeof(D2RWMaterialTextures) == 40, "D2RWMaterialTextures layout");
+enum : std::uint32_t {
+    D2RW_MATERIAL_ALPHA_TEST = 1,        // material +0x4B bit 4
+    D2RW_MATERIAL_DEFAULT_VALUE = 2,     // no diffuseMap parameter; the decl default is used
+    D2RW_MATERIAL_NOT_RESIDENT = 4,      // the image exists but has no D3D resource yet (not
+                                         // created, purged, or mid re-create by the streamer);
+                                         // it appears once the game streams it in
+    D2RW_MATERIAL_NO_IMAGE = 8,          // the diffuse value has no view or no idImage
+};
+std::uint32_t ArkImageViewSrvFormat(const unsigned char* view);
 extern "C" __declspec(dllexport) bool D2RW_MaterialTextures(const void* material,
                                                             D2RWMaterialTextures* out);
 
@@ -12416,19 +12427,27 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                         }
                     }
                     std::uint32_t resolved = 0, defaults = 0, alphaTest = 0, noSrv = 0, noResource = 0;
+                    std::uint32_t noImage = 0, noFormat = 0, srvNoResource = 0;
                     for (const void* material : materials) {
                         D2RWMaterialTextures textures{};
                         if (D2RW_MaterialTextures(material, &textures)) {
                             ++resolved;
                             noSrv += textures.albedoSRV == nullptr;
                             noResource += textures.albedoResource == nullptr;
+                            noFormat += textures.albedoResource != nullptr &&
+                                        textures.albedoViewFormat == 0;
+                            srvNoResource += textures.albedoSRV != nullptr &&
+                                             textures.albedoResource == nullptr;
                         }
-                        defaults += (textures.flags & 2) != 0;
-                        alphaTest += (textures.flags & 1) != 0;
+                        defaults += (textures.flags & D2RW_MATERIAL_DEFAULT_VALUE) != 0;
+                        alphaTest += (textures.flags & D2RW_MATERIAL_ALPHA_TEST) != 0;
+                        noImage += (textures.flags & D2RW_MATERIAL_NO_IMAGE) != 0;
                     }
                     Log("RenderWorldExport materials: %zu distinct, albedo view %u (default value %u), "
-                        "SRV not yet created %u, no resource %u, alpha test %u.",
-                        materials.size(), resolved, defaults, noSrv, noResource, alphaTest);
+                        "SRV not yet created %u, not resident %u (with a stale SRV %u), no image %u, "
+                        "resident without a view format %u, alpha test %u.",
+                        materials.size(), resolved, defaults, noSrv, noResource, srvNoResource,
+                        noImage, noFormat, alphaTest);
                     // Which texture parameters the game actually binds: per
                     // parameter name, materials holding it and how many of
                     // those views have an SRV (built only for parameters the
@@ -17520,7 +17539,7 @@ extern "C" __declspec(dllexport) bool D2RW_MaterialTextures(const void* material
         return false;
     }
     *out = {};
-    out->version = 1;
+    out->version = 2;
     out->alphaRef = 0.5f;
     const auto* material = static_cast<const unsigned char*>(materialPointer);
     if (material == nullptr || g_layout != &kSteamLayout || g_executableBase == 0) {
@@ -17557,12 +17576,50 @@ extern "C" __declspec(dllexport) bool D2RW_MaterialTextures(const void* material
     }
     const auto* view = ReadAt<const unsigned char*>(value, 0);
     out->albedoView = const_cast<unsigned char*>(view);
-    if (view != nullptr) {
-        out->albedoSRV = ReadAt<void*>(view, 0x30);
-        const auto* image = ReadAt<const unsigned char*>(view, 0);
-        out->albedoResource = image != nullptr ? ReadAt<void*>(image, 0x130) : nullptr;
+    const auto* image = view != nullptr ? ReadAt<const unsigned char*>(view, 0) : nullptr;
+    if (image == nullptr) {
+        out->flags |= D2RW_MATERIAL_NO_IMAGE;
+        return view != nullptr;
     }
-    return view != nullptr;
+    // The view key is built before the view is created or bound (0x2C2EF0),
+    // so the format is valid even while the SRV or the resource is null.
+    out->albedoViewFormat = ArkImageViewSrvFormat(view);
+    out->albedoSRV = ReadAt<void*>(view, 0x30);
+    // Written by image creation (0x2F4060) and the streamer (0x2F4990,
+    // 0x2F5530); zeroed by purge (0x2F4910) and reset (0x2E9290).
+    out->albedoResource = ReadAt<void*>(image, 0x130);
+    if (out->albedoResource == nullptr) {
+        out->flags |= D2RW_MATERIAL_NOT_RESIDENT;
+    }
+    return true;
+}
+
+// The DXGI format the game's lazy SRV creation (0x2BD380) uses for an
+// arkImageView: the view key at +0x8 carries the DXGI value in bits 13-20
+// (written by 0x2C2EF0 when the key is built, so valid before first bind);
+// depth (aspect 4/6) and stencil (aspect 5) views are remapped exactly as
+// 0x2BD380 does. Bits 0-5 engine format, 10-12 aspect.
+std::uint32_t ArkImageViewSrvFormat(const unsigned char* view) {
+    const std::uint32_t key = ReadAt<std::uint32_t>(view, 0x8);
+    std::uint32_t format = (key >> 13) & 0xFF;
+    const std::uint32_t aspect = (key >> 10) & 7;
+    const std::uint32_t engineFormat = key & 0x3F;
+    if (aspect == 4 || aspect == 6) {
+        switch (engineFormat) {
+        case 2: format = 56; break;   // R16_UNORM
+        case 3: format = 41; break;   // R32_FLOAT
+        case 22: format = 46; break;  // R24_UNORM_X8_TYPELESS
+        case 23: format = 21; break;  // R32_FLOAT_X8X24_TYPELESS
+        default: break;
+        }
+    } else if (aspect == 5) {
+        switch (engineFormat) {
+        case 22: format = 47; break;  // X24_TYPELESS_G8_UINT
+        case 23: format = 22; break;  // X32_TYPELESS_G8X24_UINT
+        default: break;
+        }
+    }
+    return format;
 }
 
 // Loads save slot `slot` (load only): the engine's "LoadGame <slot>", as the
