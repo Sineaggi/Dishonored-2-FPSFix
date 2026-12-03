@@ -11384,7 +11384,24 @@ std::atomic<std::uint64_t> g_ownCullVisible{0};
 std::atomic<std::uint64_t> g_ownCullCulled{0};
 std::atomic<std::uint64_t> g_ownCullFaults{0};
 std::atomic<std::uint64_t> g_ownCullOut[64]{};
-int OwnCullRecords(std::uint64_t list, std::uint64_t matrix, float scale, std::uint32_t count) {
+// Per cascade index (arg7, clamped to 0..7; 8 = out of range): loop calls,
+// records, records our re-cull finds visible, and the last arg6 seen.
+constexpr int kCullCascades = 9;
+std::atomic<std::uint64_t> g_cascadeCalls[kCullCascades]{};
+std::atomic<std::uint64_t> g_cascadeRecords[kCullCascades]{};
+std::atomic<std::uint64_t> g_cascadeVisible[kCullCascades]{};
+std::atomic<std::uint32_t> g_cascadeArg6[kCullCascades]{};
+int OwnCullRecords(std::uint64_t list, std::uint64_t matrix, float scale, std::uint32_t count,
+                   std::uint64_t cascadeArg = 0) {
+    const std::uint32_t cascadeRaw = static_cast<std::uint32_t>(cascadeArg);
+    const int cascade = cascadeRaw < 8 ? static_cast<int>(cascadeRaw) : 8;
+    g_cascadeCalls[cascade].fetch_add(1, std::memory_order_relaxed);
+    g_cascadeRecords[cascade].fetch_add(count, std::memory_order_relaxed);
+    {
+        std::uint32_t bits = 0;
+        memcpy(&bits, &scale, sizeof(bits));
+        g_cascadeArg6[cascade].store(bits, std::memory_order_relaxed);
+    }
     const std::uintptr_t rva = ByBuild(0x109E40, 0x1560A0);
     if (rva == 0) {
         return 0;
@@ -11401,6 +11418,9 @@ int OwnCullRecords(std::uint64_t list, std::uint64_t matrix, float scale, std::u
             unsigned char out = 0;
             const bool culled = cull(m, b, &out, scale);
             (culled ? g_ownCullCulled : g_ownCullVisible).fetch_add(1, std::memory_order_relaxed);
+            if (!culled) {
+                g_cascadeVisible[cascade].fetch_add(1, std::memory_order_relaxed);
+            }
             g_ownCullOut[out & 63].fetch_add(1, std::memory_order_relaxed);
         }
         return 1;
@@ -11435,6 +11455,24 @@ void LogOwnCull() {
         static_cast<unsigned long long>(g_ownCullVisible.load()),
         static_cast<unsigned long long>(g_ownCullCulled.load()),
         static_cast<unsigned long long>(g_ownCullFaults.load()), top.c_str());
+    std::string table;
+    for (int i = 0; i < kCullCascades; ++i) {
+        const std::uint64_t calls = g_cascadeCalls[i].load(std::memory_order_relaxed);
+        if (calls == 0) {
+            continue;
+        }
+        float arg6 = 0.0f;
+        const std::uint32_t bits = g_cascadeArg6[i].load(std::memory_order_relaxed);
+        memcpy(&arg6, &bits, sizeof(arg6));
+        char item[128];
+        snprintf(item, sizeof(item), "[%s%d: calls %llu, records %llu, visible %llu, arg6 %g] ",
+                 i == 8 ? ">=" : "", i, static_cast<unsigned long long>(calls),
+                 static_cast<unsigned long long>(g_cascadeRecords[i].load()),
+                 static_cast<unsigned long long>(g_cascadeVisible[i].load()),
+                 static_cast<double>(arg6));
+        table += item;
+    }
+    Log("ShadowDrawTrace re-cull by cascade (arg7): %s", table.c_str());
 }
 
 template <int N>
@@ -11459,7 +11497,7 @@ std::uint64_t __fastcall HookShadowProbe(std::uint64_t a, std::uint64_t b, std::
                 float scale = 0.0f;
                 const std::uint32_t bits = static_cast<std::uint32_t>(f);
                 memcpy(&scale, &bits, sizeof(scale));
-                OwnCullRecords(c, e, scale, count);
+                OwnCullRecords(c, e, scale, count, g);
             }
         }
     }
