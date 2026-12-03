@@ -1,0 +1,79 @@
+steam_rva	flag
+0x784A0	Steam callees not called by the GOG function (inlined in GOG): 0x78B50, 0x144000
+0x100840	idCVar ctor is inlined in GOG: register cvars by walking the static list / by name instead
+0x1020A0	Steam callees not called by the GOG function (inlined in GOG): 0x143650, 0x8918F0
+0x1028E0	Steam callees not called by the GOG function (inlined in GOG): 0x1D9090, 0x13FD10
+0x1BC810	Steam callees not called by the GOG function (inlined in GOG): 0xF1520
+0x233FF0	Steam callees not called by the GOG function (inlined in GOG): 0xF1520
+0x235680	Steam callees not called by the GOG function (inlined in GOG): 0x342640, 0x10A630
+0x235880	Steam callees not called by the GOG function (inlined in GOG): 0x158200
+0x238380	Steam callees not called by the GOG function (inlined in GOG): 0xF1520, 0x23A430, 0x13FD10, 0x7A590
+0x238A50	Steam callees not called by the GOG function (inlined in GOG): 0xF1520
+0x239790	Steam callees not called by the GOG function (inlined in GOG): 0xF1520, 0x65D900, 0x815150, 0x244F70
+0x25D690	Steam callees not called by the GOG function (inlined in GOG): 0xF1520
+0x2681F0	Steam callees not called by the GOG function (inlined in GOG): 0xF1520
+0x29A270	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x29AAB0	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x29ABA0	Steam callees not called by the GOG function (inlined in GOG): 0x35EC00, 0x310450, 0x2BAE80, 0x310620, 0x1D9090
+0x29B2EB	"instructions after the call differ (byte checks at the return must change): Steam ""test r12, r12; je 0x29b308"", GOG ""test r15, r15; je 0x31af64"""
+0x29B3E0	weak match (cand): verify bytes before use | Steam callees not called by the GOG function (inlined in GOG): 0x35EC00, 0x310450, 0x2BAE80, 0x310620, 0x399620, 0x1D9090
+0x29BC4B	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x29BD30	weak match (cand): verify bytes before use | Steam callees not called by the GOG function (inlined in GOG): 0x35EC00, 0x310450, 0x2BAE80, 0x310620, 0x399620, 0x1D9090
+0x29C522	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x29C600	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x29CE22	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x29CF10	weak match (cand): verify bytes before use | Steam callees not called by the GOG function (inlined in GOG): 0x35EC00, 0x310450, 0x2BAE80, 0x310620, 0x1D9090
+0x29D6D3	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x29D7B0	Steam callees not called by the GOG function (inlined in GOG): 0x35EC00, 0x310450, 0x2BAE80, 0x310620, 0x1D9090
+0x29DEBC	"instructions after the call differ (byte checks at the return must change): Steam ""test r12, r12; je 0x29ded9"", GOG ""test r12, r12; je 0x320314"""
+0x29DFB0	weak match (cand): verify bytes before use | Steam callees not called by the GOG function (inlined in GOG): 0x35EC00, 0x310450, 0x2BAE80, 0x310620, 0x399620, 0x1D9090
+0x29E6BC	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x29E7B0	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x29EF96	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x29F070	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x29F79D	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x29F890	weak match (cand): verify bytes before use | Steam callees not called by the GOG function (inlined in GOG): 0x35EC00, 0x310450, 0x2BAE80, 0x310620, 0x532060, 0x1D9090
+0x2A0064	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x2A0914	"GOG decal recorder (0x3191E0) takes 3 args (no r9 mode); return 0x3A2725 per gog-port.md | instructions after the call differ (byte checks at the return must change): Steam ""test r12, r12; je 0x2a0931"", GOG ""test r15, r15; je 0x319a84"""
+0x2A09F0	Steam callees not called by the GOG function (inlined in GOG): 0x35EC00, 0x310450, 0x2BAE80, 0x310620, 0x399620, 0x1D9090
+0x2A11C4	"instructions after the call differ (byte checks at the return must change): Steam ""test r12, r12; je 0x2a11e1"", GOG ""test r15, r15; je 0x31a494"""
+0x2A1AF0	"GOG wind recorder (0x316720) takes 3 args (no r9 mode); return 0x3A26E5 per gog-port.md | instructions after the call differ (byte checks at the return must change): Steam ""test r13, r13; je 0x2a1b0c"", GOG ""test r15, r15; je 0x3170ce"""
+0x2A23B4	"GOG worldOpaque recorder (0x315D10) takes 3 args (no r9 mode); return 0x3A26CC per gog-port.md | instructions after the call differ (byte checks at the return must change): Steam ""test r12, r12; je 0x2a23d1"", GOG ""test r15, r15; je 0x3165b4"""
+0x2A2490	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x2A2FA9	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x2A3080	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x2A3B99	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x2A3C70	Steam callees not called by the GOG function (inlined in GOG): 0x1D6B0, 0x2D3C60, 0x310450, 0x2BAE80, 0x310620, 0x1D9090 +1 more
+0x2A4779	"instructions after the call differ (byte checks at the return must change): Steam ""cmp byte ptr [rip + 0x3030764], 0; je 0x2a4790"", GOG ""cmp byte ptr [rip + 0x239f099], dil; je 0x3252f7"""
+0x2A4850	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x2A5369	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x2A5440	Steam callees not called by the GOG function (inlined in GOG): 0x35EC00, 0x310450, 0x2BAE80, 0x310620, 0x399620, 0x998B0 +1 more
+0x2A5BAB	"instructions after the call differ (byte checks at the return must change): Steam ""test r12, r12; je 0x2a5bc8"", GOG ""test r12, r12; je 0x31eea3"""
+0x2AA9C0	weak match (cand): verify bytes before use | Steam callees not called by the GOG function (inlined in GOG): 0x310450, 0x2BAE80, 0x310620, 0x1D9090
+0x2AAF95	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x2BB550	weak match (cand): verify bytes before use | Steam callees not called by the GOG function (inlined in GOG): 0x310750
+0x305BE0	Steam callees not called by the GOG function (inlined in GOG): 0x310750, 0x2BC340, 0x2BB470
+0x319560	weak match (cand): verify bytes before use
+0x319900	Steam callees not called by the GOG function (inlined in GOG): 0x310A80, 0x310450, 0x310620
+0x319C33	"instructions after the return differ (register/bytes checks must change): Steam ""cmp r14d, 1; jne 0x319c47"", GOG ""movsxd rax, dword ptr [rdi + 0x12404]; movsxd r9, dword ptr [rdi + 0x12400]"""
+0x328C60	Steam callees not called by the GOG function (inlined in GOG): 0x310450, 0x310620
+0x329079	"Steam callee 0x2BB550 is unmapped (GOG calls 0x3392A0) | instructions after the call differ (byte checks at the return must change): Steam ""mov rdx, qword ptr [rbx + rsi + 0x18]; mov rcx, r14"", GOG ""mov r9, qword ptr [rsi + r14 + 0x18]; xor r8d, r8d"""
+0x329120	Steam callees not called by the GOG function (inlined in GOG): 0x310450, 0x310620
+0x3294B7	"Steam callee 0x2BB550 is unmapped (GOG calls 0x3392A0) | instructions after the call differ (byte checks at the return must change): Steam ""mov rdx, qword ptr [rbx + rsi + 0x18]; mov rcx, r14"", GOG ""mov r9, qword ptr [rsi + r14 + 0x18]; xor r8d, r8d"""
+0x32C7F0	Steam callees not called by the GOG function (inlined in GOG): 0x310750, 0x310A80, 0x2BC340, 0x2BB470, 0x310450, 0x310620
+0x340410	Steam callees not called by the GOG function (inlined in GOG): 0x1095F0
+0x351E87	"instructions after the return differ (register/bytes checks must change): Steam ""mov rdx, qword ptr [rip + 0x2fa16aa]; add rdx, 0x10"", GOG ""mov rsi, qword ptr [rip + 0x31ab3bd]; lea rdx, [rsi + 0x10]"""
+0x3586A0	Steam callees not called by the GOG function (inlined in GOG): 0x35EC00, 0x310A80, 0x2C2EF0, 0x2D38C0, 0x157FB0, 0x310450 +3 more
+0x374E40	Steam callees not called by the GOG function (inlined in GOG): 0x35EB00, 0x166830
+0x6482E0	gate inlined in GOG (into powerwheel open 0x5DE7D0) with the same offsets: test byte [gl+0x1F7B90], qword [gl+0x1F7B98], dword [[gl+0x1F7BA0]+0xB8] in the plugin
+0x789E20	Steam callees not called by the GOG function (inlined in GOG): 0x28FD0, 0x61A0A0, 0xF1520
+0x78A300	Steam callees not called by the GOG function (inlined in GOG): 0x8832B0
+0x78F170	Steam callees not called by the GOG function (inlined in GOG): 0x998B0, 0x8832B0, 0x2A640, 0x28FD0, 0x166830
+0x7F43B9	"GOG SetTargetMode (0x9576D0) has no cmp edx,12h early exit at entry: hook the entry with a 15+ byte prologue and test mode 18 in the hook | instruction at the site differs: Steam ""mov qword ptr [rsp + 0x20], rbp"", GOG ""mov qword ptr [rsp + 0x10], rsi"""
+0x87D200	GOG folds the Teleport_r wrapper (Steam 0x87D1E0) into its callers; Teleport_r itself is 0x9FD300 (string anchor) | Steam callees not called by the GOG function (inlined in GOG): 0x1548E0, 0x8918F0
+0x8989F0	Steam callees not called by the GOG function (inlined in GOG): 0xF1450
+0x8AC8EF	"instructions after the call differ (byte checks at the return must change): Steam ""mov rcx, rsi; call 0x890270"", GOG ""mov word ptr [rbp + 0x97], si; mov byte ptr [rbp + 0x99], sil"""
+0x1B11318	GOG address 0x26C4382 is not 8-aligned: not a vtable/table start, verify
+0x31C04B8	GOG data address 0x26BF709 is not aligned like the Steam one (0x31C04B8): likely a wrong data match, verify
+0x32D4EEA	no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
+0x39A5290	game global maps to GOG 0x2710D68; the old kGogLayout gamePointerRva 0x288D608 is a field in idCommonLocal
