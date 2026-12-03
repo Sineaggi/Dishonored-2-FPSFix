@@ -11286,6 +11286,38 @@ int ReadCullDump(std::uint64_t matrix, std::uint64_t list, CullDump& out) {
     }
 }
 std::atomic<ULONGLONG> g_cullDumpTick{0};
+// The six plane-bit masks the cull ANDs with (1,2,4,8,16,32 in every lane; set
+// by CRT initializers GOG 0x152EB50.. / Steam 0x1359C00..) and the cull itself
+// (GOG 0x1560A0 / Steam 0x109E40: bool(matrix, bounds, u8* out, float), true = culled).
+using CullFn = bool(__fastcall*)(const void*, const void*, unsigned char*, float);
+int ReadCullMasks(std::uint32_t (&masks)[6][4]) {
+    const std::uintptr_t base = ByBuild(0x314A4A0, 0x3410430);
+    if (base == 0) {
+        return 0;
+    }
+    __try {
+        memcpy(masks, reinterpret_cast<const void*>(g_executableBase + base), sizeof(masks));
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+int CallCull(const void* matrix, const void* bounds, float scale, bool& culled, unsigned char& out) {
+    const std::uintptr_t rva = ByBuild(0x109E40, 0x1560A0);
+    if (rva == 0) {
+        return 0;
+    }
+    __try {
+        alignas(16) float m[16];
+        alignas(16) float b[8];
+        memcpy(m, matrix, sizeof(m));
+        memcpy(b, bounds, sizeof(b));
+        culled = reinterpret_cast<CullFn>(g_executableBase + rva)(m, b, &out, scale);
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
 std::atomic<std::uint64_t> g_cullVariantNegative{0};  // arg6 < 0: 0x1560A0 / 0x109E40
 std::atomic<std::uint64_t> g_cullVariantOther{0};
 void FormatFloats(char* out, std::size_t size, const float* values, std::size_t count) {
@@ -11317,6 +11349,19 @@ void DumpCullInputs(std::uint64_t list, std::uint64_t matrix, std::uint64_t arg6
             reinterpret_cast<void*>(matrix), reinterpret_cast<void*>(list));
         return;
     }
+    std::uint32_t masks[6][4] = {};
+    const int masksRead = ReadCullMasks(masks);
+    bool culled = false;
+    unsigned char outByte = 0xEE;
+    const int called = CallCull(reinterpret_cast<const void*>(matrix),
+                                reinterpret_cast<const void*>(dump.boundsPointer), scale, culled, outByte);
+    Log("ShadowDrawTrace cull masks %s: %X %X %X %X / %X %X %X %X / %X %X %X %X / %X %X %X %X / %X %X %X %X / "
+        "%X %X %X %X; cull(record0) %s: %s, out byte 0x%02X.",
+        masksRead ? "" : "(read faulted)", masks[0][0], masks[0][1], masks[0][2], masks[0][3], masks[1][0],
+        masks[1][1], masks[1][2], masks[1][3], masks[2][0], masks[2][1], masks[2][2], masks[2][3], masks[3][0],
+        masks[3][1], masks[3][2], masks[3][3], masks[4][0], masks[4][1], masks[4][2], masks[4][3], masks[5][0],
+        masks[5][1], masks[5][2], masks[5][3], called ? "called" : "faulted", culled ? "culled" : "visible",
+        outByte);
     char m[512], b[256], x[512];
     FormatFloats(m, sizeof(m), dump.matrix, 16);
     FormatFloats(b, sizeof(b), dump.bounds, 8);
