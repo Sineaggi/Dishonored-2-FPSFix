@@ -17610,7 +17610,14 @@ LONG CALLBACK CrashLogHandler(EXCEPTION_POINTERS* info) {
         code != 0xC0000374 && code != 0xC000041D) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    if (g_crashLogCount.fetch_add(1, std::memory_order_relaxed) >= 12) {
+    // C++ throws (0xE06D7363) are normal and caught at startup; they get their
+    // own small budget so a later fatal exception is always logged.
+    static std::atomic<int> cppThrows{0};
+    if (code == 0xE06D7363) {
+        if (cppThrows.fetch_add(1, std::memory_order_relaxed) >= 12) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    } else if (g_crashLogCount.fetch_add(1, std::memory_order_relaxed) >= 12) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     const CONTEXT& context = *info->ContextRecord;
