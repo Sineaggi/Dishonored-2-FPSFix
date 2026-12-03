@@ -1,0 +1,48 @@
+; shadow_id_list_tls_getter (Steam 0x2AB040)
+; function 0x2AB040..0x2AB0E7 (167 bytes), RVAs
+002AB040  40 57                          push rdi
+002AB042  48 83 ec 30                    sub rsp, 0x30
+002AB046  48 c7 44 24 20 fe ff ff ff     mov qword ptr [rsp + 0x20], 0xfffffffffffffffe
+002AB04F  48 89 5c 24 40                 mov qword ptr [rsp + 0x40], rbx
+002AB054  48 8b f9                       mov rdi, rcx
+002AB057  8b 09                          mov ecx, dword ptr [rcx]
+002AB059  ff 15 99 32 7d 01              call qword ptr [rip + 0x17d3299]
+002AB05F  48 85 c0                       test rax, rax
+002AB062  75 78                          jne 0x2ab0dc
+002AB064  e8 77 98 ea ff                 call 0x1548e0
+002AB069  4c 8b 00                       mov r8, qword ptr [rax]
+002AB06C  33 d2                          xor edx, edx
+002AB06E  48 8b c8                       mov rcx, rax
+002AB071  41 ff 50 48                    call qword ptr [r8 + 0x48]
+002AB075  90                             nop 
+002AB076  b9 10 00 02 00                 mov ecx, 0x20010
+002AB07B  e8 70 63 e4 ff                 call 0xf13f0
+002AB080  48 8b d8                       mov rbx, rax
+002AB083  48 85 c0                       test rax, rax
+002AB086  74 1b                          je 0x2ab0a3
+002AB088  81 60 08 00 00 00 ff           and dword ptr [rax + 8], 0xff000000
+002AB08F  c6 40 0b 05                    mov byte ptr [rax + 0xb], 5
+002AB093  48 83 c0 10                    add rax, 0x10
+002AB097  48 89 03                       mov qword ptr [rbx], rax
+002AB09A  c7 43 0c 40 00 80 00           mov dword ptr [rbx + 0xc], 0x800040
+002AB0A1  eb 02                          jmp 0x2ab0a5
+002AB0A3  33 db                          xor ebx, ebx
+002AB0A5  48 8b d3                       mov rdx, rbx
+002AB0A8  8b 0f                          mov ecx, dword ptr [rdi]
+002AB0AA  ff 15 50 36 7d 01              call qword ptr [rip + 0x17d3650]
+002AB0B0  48 8d 8f 08 02 00 00           lea rcx, [rdi + 0x208]
+002AB0B7  e8 44 d1 ea ff                 call 0x158200
+002AB0BC  83 f8 40                       cmp eax, 0x40
+002AB0BF  7f 07                          jg 0x2ab0c8
+002AB0C1  48 63 c8                       movsxd rcx, eax
+002AB0C4  48 89 1c cf                    mov qword ptr [rdi + rcx*8], rbx
+002AB0C8  e8 13 98 ea ff                 call 0x1548e0
+002AB0CD  4c 8b 00                       mov r8, qword ptr [rax]
+002AB0D0  33 d2                          xor edx, edx
+002AB0D2  48 8b c8                       mov rcx, rax
+002AB0D5  41 ff 50 50                    call qword ptr [r8 + 0x50]
+002AB0D9  48 8b c3                       mov rax, rbx
+002AB0DC  48 8b 5c 24 40                 mov rbx, qword ptr [rsp + 0x40]
+002AB0E1  48 83 c4 30                    add rsp, 0x30
+002AB0E5  5f                             pop rdi
+002AB0E6  c3                             ret 

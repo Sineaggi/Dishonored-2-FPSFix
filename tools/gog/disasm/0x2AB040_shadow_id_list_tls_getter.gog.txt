@@ -1,0 +1,57 @@
+; shadow_id_list_tls_getter (GOG 0x325460, paired with Steam 0x2AB040)
+; function 0x325460..0x325550 (240 bytes), RVAs
+00325460  40 53                          push rbx
+00325462  48 83 ec 60                    sub rsp, 0x60
+00325466  48 c7 44 24 50 fe ff ff ff     mov qword ptr [rsp + 0x50], 0xfffffffffffffffe
+0032546F  8b 0d cb 64 25 03              mov ecx, dword ptr [rip + 0x32564cb]
+00325475  ff 15 5d ee 91 01              call qword ptr [rip + 0x191ee5d]
+0032547B  48 85 c0                       test rax, rax
+0032547E  0f 85 c6 00 00 00              jne 0x32554a
+00325484  e8 c7 b8 e8 ff                 call 0x1b0d50
+00325489  4c 8b 00                       mov r8, qword ptr [rax]
+0032548C  33 d2                          xor edx, edx
+0032548E  48 8b c8                       mov rcx, rax
+00325491  41 ff 50 48                    call qword ptr [r8 + 0x48]
+00325495  90                             nop 
+00325496  e8 b5 b8 e8 ff                 call 0x1b0d50
+0032549B  4c 8b 10                       mov r10, qword ptr [rax]
+0032549E  c7 44 24 40 ff ff ff ff        mov dword ptr [rsp + 0x40], 0xffffffff
+003254A6  48 c7 44 24 38 10 00 00 00     mov qword ptr [rsp + 0x38], 0x10
+003254AF  c6 44 24 30 00                 mov byte ptr [rsp + 0x30], 0
+003254B4  c7 44 24 28 04 00 00 00        mov dword ptr [rsp + 0x28], 4
+003254BC  48 c7 44 24 20 10 00 02 00     mov qword ptr [rsp + 0x20], 0x20010
+003254C5  4c 8d 0d f4 55 b1 01           lea r9, [rip + 0x1b155f4]
+003254CC  41 b8 10 00 00 00              mov r8d, 0x10
+003254D2  48 8d 15 d7 70 b1 01           lea rdx, [rip + 0x1b170d7]
+003254D9  48 8b c8                       mov rcx, rax
+003254DC  41 ff 52 08                    call qword ptr [r10 + 8]
+003254E0  48 8b d8                       mov rbx, rax
+003254E3  48 85 c0                       test rax, rax
+003254E6  74 1b                          je 0x325503
+003254E8  81 60 08 00 00 00 ff           and dword ptr [rax + 8], 0xff000000
+003254EF  c6 40 0b 05                    mov byte ptr [rax + 0xb], 5
+003254F3  48 83 c0 10                    add rax, 0x10
+003254F7  48 89 03                       mov qword ptr [rbx], rax
+003254FA  c7 43 0c 40 00 80 00           mov dword ptr [rbx + 0xc], 0x800040
+00325501  eb 02                          jmp 0x325505
+00325503  33 db                          xor ebx, ebx
+00325505  48 8b d3                       mov rdx, rbx
+00325508  8b 0d 32 64 25 03              mov ecx, dword ptr [rip + 0x3256432]
+0032550E  ff 15 c4 f1 91 01              call qword ptr [rip + 0x191f1c4]
+00325514  b8 01 00 00 00                 mov eax, 1
+00325519  f0 0f c1 05 27 66 25 03        lock xadd dword ptr [rip + 0x3256627], eax
+00325521  ff c0                          inc eax
+00325523  83 f8 40                       cmp eax, 0x40
+00325526  7f 0e                          jg 0x325536
+00325528  48 63 c8                       movsxd rcx, eax
+0032552B  48 8d 05 0e 64 25 03           lea rax, [rip + 0x325640e]
+00325532  48 89 1c c8                    mov qword ptr [rax + rcx*8], rbx
+00325536  e8 15 b8 e8 ff                 call 0x1b0d50
+0032553B  4c 8b 00                       mov r8, qword ptr [rax]
+0032553E  33 d2                          xor edx, edx
+00325540  48 8b c8                       mov rcx, rax
+00325543  41 ff 50 50                    call qword ptr [r8 + 0x50]
+00325547  48 8b c3                       mov rax, rbx
+0032554A  48 83 c4 60                    add rsp, 0x60
+0032554E  5b                             pop rbx
+0032554F  c3                             ret 
