@@ -11161,6 +11161,20 @@ std::atomic<std::uint64_t> g_shadowOwnerSets[2]{};  // [0] dynamic casters, [1] 
 std::atomic<std::uint64_t> g_shadowOwnerNoView{0};
 std::atomic<std::uint64_t> g_shadowOwnerNoIds{0};
 std::atomic<std::uint64_t> g_shadowOwnerNoModel{0};
+// Entries and faults per owner function, to tell "site never reached" from
+// "owner read faulted" ([0] casters, [1] static; static entries per pass).
+std::atomic<std::uint64_t> g_shadowOwnerCalls[2]{};
+std::atomic<std::uint64_t> g_shadowStaticPassCalls[8]{};
+std::atomic<std::uint64_t> g_shadowOwnerFaults[2]{};
+std::atomic<std::uint32_t> g_shadowOwnerFirstFault[2]{};
+std::atomic<const void*> g_shadowOwnerFirstFaultInput[2]{};
+int NoteShadowOwnerFault(int which, std::uint32_t code, const void* input) {
+    if (g_shadowOwnerFaults[which].fetch_add(1, std::memory_order_relaxed) == 0) {
+        g_shadowOwnerFirstFault[which].store(code, std::memory_order_relaxed);
+        g_shadowOwnerFirstFaultInput[which].store(input, std::memory_order_relaxed);
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 
 void SetShadowView(D2RWDrawOwner& owner) {
     owner.view = t_shadowView;
@@ -11171,6 +11185,7 @@ void SetShadowView(D2RWDrawOwner& owner) {
 }
 
 extern "C" void __fastcall SetShadowCasterOwner(const unsigned char* record) {
+    g_shadowOwnerCalls[0].fetch_add(1, std::memory_order_relaxed);
     __try {
         D2RWDrawOwner& owner = t_drawOwner;
         const unsigned char* surface = ReadAt<const unsigned char*>(record, 0);
@@ -11194,7 +11209,7 @@ extern "C" void __fastcall SetShadowCasterOwner(const unsigned char* record) {
         }
         t_drawOwnerSet = true;
         g_shadowOwnerSets[0].fetch_add(1, std::memory_order_relaxed);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (NoteShadowOwnerFault(0, GetExceptionCode(), record)) {
         t_drawOwnerSet = false;
     }
 }
@@ -11211,6 +11226,8 @@ const unsigned char* ThreadTlsValue(std::uint32_t index) {
 
 extern "C" void __fastcall SetShadowStaticOwner(const unsigned char* frame, const unsigned char* cursor,
                                                 const void* model, std::uint32_t pass) {
+    g_shadowOwnerCalls[1].fetch_add(1, std::memory_order_relaxed);
+    g_shadowStaticPassCalls[pass & 7].fetch_add(1, std::memory_order_relaxed);
     __try {
         D2RWDrawOwner& owner = t_drawOwner;
         const std::uint32_t first = ReadAt<std::uint32_t>(cursor - 0xA, 0);
@@ -11242,7 +11259,7 @@ extern "C" void __fastcall SetShadowStaticOwner(const unsigned char* frame, cons
         }
         t_drawOwnerSet = true;
         g_shadowOwnerSets[1].fetch_add(1, std::memory_order_relaxed);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (NoteShadowOwnerFault(1, GetExceptionCode(), cursor)) {
         t_drawOwnerSet = false;
     }
 }
@@ -13086,6 +13103,19 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_shadowOwnerNoView.load()),
                     static_cast<unsigned long long>(g_shadowOwnerNoModel.load()),
                     static_cast<unsigned long long>(g_shadowOwnerNoIds.load()));
+                Log("RenderWorldExport shadow owner entries (since start): casters %llu (faults "
+                    "%llu, first 0x%08X at %p), static %llu = sun %llu / local %llu %llu %llu "
+                    "(faults %llu, first 0x%08X at %p).",
+                    static_cast<unsigned long long>(g_shadowOwnerCalls[0].load()),
+                    static_cast<unsigned long long>(g_shadowOwnerFaults[0].load()),
+                    g_shadowOwnerFirstFault[0].load(), g_shadowOwnerFirstFaultInput[0].load(),
+                    static_cast<unsigned long long>(g_shadowOwnerCalls[1].load()),
+                    static_cast<unsigned long long>(g_shadowStaticPassCalls[3].load()),
+                    static_cast<unsigned long long>(g_shadowStaticPassCalls[4].load()),
+                    static_cast<unsigned long long>(g_shadowStaticPassCalls[5].load()),
+                    static_cast<unsigned long long>(g_shadowStaticPassCalls[6].load()),
+                    static_cast<unsigned long long>(g_shadowOwnerFaults[1].load()),
+                    g_shadowOwnerFirstFault[1].load(), g_shadowOwnerFirstFaultInput[1].load());
                 Log("RenderWorldExport pass tasks (since start): SSAO %llu, SCREENSHADOWS %llu, "
                     "RENDER_WATER %llu.",
                     static_cast<unsigned long long>(g_passCalls[1].load()),
