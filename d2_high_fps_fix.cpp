@@ -11613,18 +11613,22 @@ std::uint64_t __fastcall HookSplitWriter(void* out, void* view, float maxDistanc
     }
     g_sdsmLast = maxDistance;
     ++g_sdsmWindowCalls;
+    const std::uint64_t result = g_originalSplitWriter(out, view, maxDistance, flag);
+    float fars[4] = {};
+    memcpy(fars, out, sizeof(fars));  // the writer's output: 4 cascade far ends
     const ULONGLONG now = GetTickCount64();
     if (now - g_sdsmLogTick >= 1000 && g_sdsmLastJob != nullptr) {
         g_sdsmLogTick = now;
         GridStats s{};
         ReadSdsmGrid(static_cast<const unsigned char*>(g_sdsmLastJob), s);
         Log("SDSM: max distance last %g, window min %g max %g (%llu calls), since start %llu calls / %llu "
-            "unclamped (-1); flag %d; view+0x3A34 0x%X (bit0 skips coarse depth); grid %s: .y valid %u min %g max %g, .x valid %u min %g max %g; "
+            "unclamped (-1); output fars %g %g %g %g; flag %d; view+0x3A34 0x%X (bit0 skips coarse depth); grid %s: .y valid %u min %g max %g, .x valid %u min %g max %g; "
             "camera [%g %g %g %g | %g %g %g %g | %g %g %g %g].",
             static_cast<double>(maxDistance), static_cast<double>(g_sdsmMin), static_cast<double>(g_sdsmMax),
             static_cast<unsigned long long>(g_sdsmWindowCalls),
             static_cast<unsigned long long>(g_sdsmCalls.load()), static_cast<unsigned long long>(g_sdsmNoClamp.load()),
-            s.flag, s.view3A34, s.ok ? "read" : "not found/faulted", s.validA, static_cast<double>(s.minA),
+            static_cast<double>(fars[0]), static_cast<double>(fars[1]), static_cast<double>(fars[2]),
+            static_cast<double>(fars[3]), s.flag, s.view3A34, s.ok ? "read" : "not found/faulted", s.validA, static_cast<double>(s.minA),
             static_cast<double>(s.maxA), s.validB, static_cast<double>(s.minB), static_cast<double>(s.maxB),
             s.camera[0], s.camera[1], s.camera[2], s.camera[3], s.camera[4], s.camera[5], s.camera[6],
             s.camera[7], s.camera[8], s.camera[9], s.camera[10], s.camera[11]);
@@ -11638,7 +11642,7 @@ std::uint64_t __fastcall HookSplitWriter(void* out, void* view, float maxDistanc
         g_sdsmMax = -1e30f;
         g_sdsmWindowCalls = 0;
     }
-    return g_originalSplitWriter(out, view, maxDistance, flag);
+    return result;
 }
 
 std::uint64_t __fastcall HookSdsmScan(void* job, std::uint64_t b, std::uint64_t c, std::uint64_t d) {
