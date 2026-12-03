@@ -579,6 +579,10 @@ const char* BuildName() {
 std::uintptr_t BuildRva(const D2Addr& address) {
     return g_d2Build == D2_BUILD_UNKNOWN ? 0 : address.rva[g_d2Build];
 }
+// A per-build RVA that is not (yet) in d2_addresses.h; 0 on an unknown build.
+std::uintptr_t ByBuild(std::uintptr_t steam, std::uintptr_t gog) {
+    return g_d2Build == D2_BUILD_STEAM ? steam : g_d2Build == D2_BUILD_GOG ? gog : 0;
+}
 bool BuildHas(const D2Addr& address) {
     return BuildRva(address) != 0;
 }
@@ -10107,13 +10111,15 @@ enum : std::uint8_t {
     kRwClassGui = 6,
 };
 struct RwExtraClass {
-    std::uintptr_t vtableRva;
+    const D2Addr* vtable;
     std::uint8_t modelClass;
 };
-constexpr RwExtraClass kSteamRwExtraClasses[] = {
-    {0x1B083C8, kRwClassImposter}, {0x1C44AB8, kRwClassSwarm},
-    {0x1B03BC8, kRwClassAssembly}, {0x1B08128, kRwClassBase},
-    {0x1B078C8, kRwClassGui},
+const RwExtraClass kRwExtraClasses[] = {
+    {&D2A_Imposter_render_model_1B083C8, kRwClassImposter},
+    {&D2A_Swarm_render_model_1C44AB8, kRwClassSwarm},
+    {&D2A_arkRenderModelAssembly_1B03BC8, kRwClassAssembly},
+    {&D2A_idRenderModel_1B08128, kRwClassBase},
+    {&D2A_GUI_render_model_1B078C8, kRwClassGui},
 };
 // Render-world handles are u16.
 constexpr std::uint32_t kRenderWorldExportMaxHandles = 0x10000;
@@ -10385,9 +10391,7 @@ struct D2RWViewParms {
 // else 1. Called once per rendered view; this first pass records which views
 // run, on which thread and when relative to the flush (RenderWorldExportLog).
 // ---------------------------------------------------------------------------
-constexpr std::uintptr_t kSteamViewParmSetupRva = 0x3586A0;
-constexpr unsigned char kSteamViewParmSetupBytes[14] = {
-    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57};
+// Steam 0x3586A0 / GOG 0x3E56C0 (D2A_Per_view_parameter_setup_3586A0).
 using ViewParmSetupFn = std::uint64_t(__fastcall*)(void*, void*, void*, void*);
 ViewParmSetupFn g_originalViewParmSetup = nullptr;
 
@@ -10407,14 +10411,17 @@ std::atomic<std::uint32_t> g_drawSerial{0};               // g_viewFlushSerial, 
 std::uint64_t g_viewSetups = 0;
 std::uint64_t g_viewSetupsPerFlushMax = 0;
 std::uint64_t g_viewSetupsSinceFlush = 0;
-constexpr std::uintptr_t kSteamMainViewSetupReturnRva = 0x351E87;  // in 0x351780
+// The main view's call returns here (Steam in 0x351780, GOG in 0x3E6C60).
+std::uintptr_t MainViewSetupReturnRva() {
+    return ByBuild(0x351E87, 0x3E7354);
+}
 
 // Only the main view's setup (called from 0x351780 on the main thread) is
 // copied; the backend calls it again ~65 times a frame from job threads
 // (0x2C5E60), which are passed straight through.
 extern "C" std::uint64_t __fastcall HookViewParmSetup(void* context, void* viewDef, void* c, void* d) {
     if (reinterpret_cast<std::uintptr_t>(_ReturnAddress()) ==
-            g_executableBase + kSteamMainViewSetupReturnRva &&
+            g_executableBase + MainViewSetupReturnRva() &&
         viewDef != nullptr) {
         D2_ZONE_BEGIN(zView, "view parms copy");
         const auto* bytes = static_cast<const unsigned char*>(viewDef);
@@ -10427,7 +10434,9 @@ extern "C" std::uint64_t __fastcall HookViewParmSetup(void* context, void* viewD
         memcpy(out.deltaTime, view + 0x30, sizeof(out.deltaTime));
         out.staticTimeScale = bytes[0x39D4] != 0 ? 3u : 1u;
         out.viewId = ReadAt<std::int32_t>(view, 0x44);
-        memcpy(out.globalWind, reinterpret_cast<const void*>(g_executableBase + 0x31AF678),
+        memcpy(out.globalWind,
+               reinterpret_cast<const void*>(g_executableBase +
+                                             BuildRva(D2A_Static_wind_records_31AF678)),
                sizeof(out.globalWind));
         const unsigned char* env = view + 0xBC0;
         const auto* values = ReadAt<const unsigned char*>(env, 0x0);
@@ -10474,39 +10483,12 @@ void NoteViewFlush() {
 }
 
 bool InstallViewParmSetupHook() {
-    if (g_layout != &kSteamLayout) {
-        return false;
-    }
-    auto* entry = reinterpret_cast<unsigned char*>(g_executableBase + kSteamViewParmSetupRva);
-    if (memcmp(entry, kSteamViewParmSetupBytes, sizeof(kSteamViewParmSetupBytes)) != 0) {
-        Log("View parameter hook not installed: 0x3586A0 does not match this build.");
-        return false;
-    }
-    auto* trampoline = AllocateHookTrampoline();
-    if (trampoline == nullptr) {
-        return false;
-    }
-    // The 14 replayed bytes have no RIP-relative operand; mov rax,rsp runs at
-    // the trampoline's entry with the caller's rsp, as at the original.
-    memcpy(trampoline, entry, sizeof(kSteamViewParmSetupBytes));
-    WriteAbsoluteIndirectJump(trampoline + sizeof(kSteamViewParmSetupBytes),
-                              entry + sizeof(kSteamViewParmSetupBytes));
-    FlushInstructionCache(GetCurrentProcess(), trampoline, 0x40);
-    unsigned char patch[14];
-    WriteAbsoluteIndirectJump(patch, reinterpret_cast<const void*>(&HookViewParmSetup));
-    DWORD oldProtection = 0;
-    if (!VirtualProtect(entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProtection)) {
-        VirtualFree(trampoline, 0, MEM_RELEASE);
-        return false;
-    }
-    g_originalViewParmSetup = reinterpret_cast<ViewParmSetupFn>(trampoline);
-    RegisterTrampolineUnwind(trampoline, entry, "view parameter");
-    memcpy(entry, patch, sizeof(patch));
-    FlushInstructionCache(GetCurrentProcess(), entry, sizeof(patch));
-    DWORD ignored = 0;
-    VirtualProtect(entry, sizeof(patch), oldProtection, &ignored);
-    Log("Installed the view parameter hook at RVA 0x3586A0.");
-    return true;
+    // Whole-instruction prologue (Steam 14, GOG 15 bytes), nothing
+    // RIP-relative; mov rax,rsp runs at the trampoline's entry with the
+    // caller's rsp, as at the original.
+    return InstallBuildHook(D2A_Per_view_parameter_setup_3586A0,
+                            reinterpret_cast<const void*>(&HookViewParmSetup),
+                            reinterpret_cast<void**>(&g_originalViewParmSetup), "view parameter");
 }
 
 // ---------------------------------------------------------------------------
@@ -10519,14 +10501,18 @@ bool InstallViewParmSetupHook() {
 // 0x31B7D0 is exactly one write of that model's matrices for that view.
 // (re-corpus notes/dyn-model-gather.md)
 // ---------------------------------------------------------------------------
-constexpr std::uintptr_t kSteamModelMatricesRva = 0x340410;
-constexpr std::uintptr_t kSteamGatherMatricesReturnRva = 0x31B7D0;
+// Steam 0x340410 / GOG 0x3D9930 (D2A_Build_MV_MVP_340410); gather return
+// Steam 0x31B7D0 / GOG 0x3B064B.
+std::uintptr_t GatherMatricesReturnRva() {
+    return ByBuild(0x31B7D0, 0x3B064B);
+}
 // 0x319BB0 (from 0x351630) builds a model's MV/MVP into locals and hands the
 // MVP to the draw parameters (0x31A0A0, or rows into ctx+0x123F8.. via
 // 0x10B310); the model's +0x120/+0x1A0 are not touched.
-constexpr std::uintptr_t kSteamDrawMatricesReturnRva = 0x319C33;
-constexpr unsigned char kSteamModelMatricesBytes[14] = {
-    0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x55, 0x57, 0x41, 0x56};
+// GOG 0x3AC080 (returns to 0x3AC0FE) has no mode-1 branch.
+std::uintptr_t DrawMatricesReturnRva() {
+    return ByBuild(0x319C33, 0x3AC0FE);
+}
 using ModelMatricesFn = void(__fastcall*)(void*, void*, void*, void*, float, float, float);
 ModelMatricesFn g_originalModelMatrices = nullptr;
 
@@ -10583,7 +10569,7 @@ void LockDrawMatrices(DrawMatrices& entry) {
 extern "C" void __fastcall HookModelMatrices(void* mv, void* mvp, void* model, void* view,
                                              float a5, float a6, float a7) {
     if (reinterpret_cast<std::uintptr_t>(_ReturnAddress()) ==
-            g_executableBase + kSteamGatherMatricesReturnRva &&
+            g_executableBase + GatherMatricesReturnRva() &&
         model != nullptr) {
         std::uint16_t handle = 0;
         memcpy(&handle, static_cast<const unsigned char*>(model) + kRenderModelHandleOffset,
@@ -10612,7 +10598,7 @@ extern "C" void __fastcall HookModelMatrices(void* mv, void* mvp, void* model, v
     g_originalModelMatrices(mv, mvp, model, view, a5, a6, a7);
     const std::uintptr_t site =
         reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - g_executableBase;
-    if (site == kSteamDrawMatricesReturnRva && model != nullptr) {
+    if (site == DrawMatricesReturnRva() && model != nullptr) {
         std::uint16_t handle = 0;
         memcpy(&handle, static_cast<const unsigned char*>(model) + kRenderModelHandleOffset,
                sizeof(handle));
@@ -10639,47 +10625,23 @@ extern "C" void __fastcall HookModelMatrices(void* mv, void* mvp, void* model, v
         if (repeat) {
             g_drawCallsRepeat.fetch_add(1, std::memory_order_relaxed);
         }
-    } else if (site != kSteamGatherMatricesReturnRva) {
+    } else if (site != GatherMatricesReturnRva()) {
         g_drawCallsOtherSite.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
 bool InstallModelMatricesHook() {
-    if (g_layout != &kSteamLayout) {
-        return false;
-    }
-    auto* entry = reinterpret_cast<unsigned char*>(g_executableBase + kSteamModelMatricesRva);
-    if (memcmp(entry, kSteamModelMatricesBytes, sizeof(kSteamModelMatricesBytes)) != 0) {
-        Log("Drawn-view hook not installed: 0x340410 does not match this build.");
+    if (!BuildBytesMatch(D2A_Build_MV_MVP_340410)) {
+        Log("Drawn-view hook not installed: Build_MV_MVP does not match this build.");
         return false;
     }
     g_drawnStamps.reset(new DrawnStamp[kRenderWorldExportMaxHandles]);
     g_drawMatrices.reset(new DrawMatrices[kRenderWorldExportMaxHandles]);
-    auto* trampoline = AllocateHookTrampoline();
-    if (trampoline == nullptr) {
-        return false;
-    }
-    // 14 bytes: two home-area stores and three pushes, relative to the
+    // Home-area stores and pushes (Steam 14, GOG 15 bytes), relative to the
     // trampoline's entry rsp exactly as at the original; nothing RIP-relative.
-    memcpy(trampoline, entry, sizeof(kSteamModelMatricesBytes));
-    WriteAbsoluteIndirectJump(trampoline + sizeof(kSteamModelMatricesBytes),
-                              entry + sizeof(kSteamModelMatricesBytes));
-    FlushInstructionCache(GetCurrentProcess(), trampoline, 0x40);
-    unsigned char patch[sizeof(kSteamModelMatricesBytes)];
-    WriteAbsoluteIndirectJump(patch, reinterpret_cast<const void*>(&HookModelMatrices));
-    DWORD oldProtection = 0;
-    if (!VirtualProtect(entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProtection)) {
-        VirtualFree(trampoline, 0, MEM_RELEASE);
-        return false;
-    }
-    g_originalModelMatrices = reinterpret_cast<ModelMatricesFn>(trampoline);
-    RegisterTrampolineUnwind(trampoline, entry, "drawn-view");
-    memcpy(entry, patch, sizeof(patch));
-    FlushInstructionCache(GetCurrentProcess(), entry, sizeof(patch));
-    DWORD ignored = 0;
-    VirtualProtect(entry, sizeof(patch), oldProtection, &ignored);
-    Log("Installed the drawn-view hook at RVA 0x340410.");
-    return true;
+    return InstallBuildHook(D2A_Build_MV_MVP_340410,
+                            reinterpret_cast<const void*>(&HookModelMatrices),
+                            reinterpret_cast<void**>(&g_originalModelMatrices), "drawn-view");
 }
 
 // ---------------------------------------------------------------------------
@@ -10764,10 +10726,8 @@ void ClearDrawOwner() {
 // r9, four stack args: byte, pointer, flags, float; void) records exactly one
 // draw (one 0x2BB550 call, no loop, no re-entry), so the owner is set for the
 // whole call and cleared after. Stack args are forwarded as raw 8-byte slots.
-constexpr std::uintptr_t kSteamModelSurfaceDrawRva = 0x319900;
-constexpr unsigned char kSteamModelSurfaceDrawBytes[19] = {
-    0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
-    0x48, 0x81, 0xEC, 0x90, 0x00, 0x00, 0x00};
+// Steam 0x319900 / GOG 0x3AC830 (D2A_ModelSurfaceDraw_...); GOG ignores the
+// eighth slot, so forwarding it is harmless.
 using ModelSurfaceDrawFn = void(__fastcall*)(void*, void*, void*, void*, std::uint64_t,
                                             std::uint64_t, std::uint64_t, std::uint64_t);
 ModelSurfaceDrawFn g_originalModelSurfaceDraw = nullptr;
@@ -10783,39 +10743,11 @@ extern "C" void __fastcall HookModelSurfaceDraw(void* state, void* b, void* draw
 }
 
 bool InstallModelSurfaceDrawHook() {
-    if (g_layout != &kSteamLayout) {
-        return false;
-    }
-    auto* entry = reinterpret_cast<unsigned char*>(g_executableBase + kSteamModelSurfaceDrawRva);
-    if (memcmp(entry, kSteamModelSurfaceDrawBytes, sizeof(kSteamModelSurfaceDrawBytes)) != 0) {
-        Log("Draw-owner hook not installed: 0x319900 does not match this build.");
-        return false;
-    }
-    auto* trampoline = AllocateHookTrampoline();
-    if (trampoline == nullptr) {
-        return false;
-    }
-    // 19 bytes: seven pushes and sub rsp,90h; nothing RIP-relative.
-    memcpy(trampoline, entry, sizeof(kSteamModelSurfaceDrawBytes));
-    WriteAbsoluteIndirectJump(trampoline + sizeof(kSteamModelSurfaceDrawBytes),
-                              entry + sizeof(kSteamModelSurfaceDrawBytes));
-    FlushInstructionCache(GetCurrentProcess(), trampoline, 0x40);
-    unsigned char patch[sizeof(kSteamModelSurfaceDrawBytes)];
-    memset(patch, 0x90, sizeof(patch));
-    WriteAbsoluteIndirectJump(patch, reinterpret_cast<const void*>(&HookModelSurfaceDraw));
-    DWORD oldProtection = 0;
-    if (!VirtualProtect(entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProtection)) {
-        VirtualFree(trampoline, 0, MEM_RELEASE);
-        return false;
-    }
-    g_originalModelSurfaceDraw = reinterpret_cast<ModelSurfaceDrawFn>(trampoline);
-    RegisterTrampolineUnwind(trampoline, entry, "draw-owner");
-    memcpy(entry, patch, sizeof(patch));
-    FlushInstructionCache(GetCurrentProcess(), entry, sizeof(patch));
-    DWORD ignored = 0;
-    VirtualProtect(entry, sizeof(patch), oldProtection, &ignored);
-    Log("Installed the draw-owner hook at RVA 0x319900.");
-    return true;
+    // Steam: seven pushes and sub rsp,90h (19 bytes); GOG: two home stores
+    // and four pushes (14 bytes). Nothing RIP-relative.
+    return InstallBuildHook(D2A_ModelSurfaceDraw_constexpr_std_uintptr_t_319900,
+                            reinterpret_cast<const void*>(&HookModelSurfaceDraw),
+                            reinterpret_cast<void**>(&g_originalModelSurfaceDraw), "draw-owner");
 }
 
 // Static-world batches. Three recorders share one template and draw one
@@ -10847,12 +10779,12 @@ struct StaticDrawSite {
     unsigned char returnTest[3];  // test reg,reg at callRva+6
     std::uint8_t jeDisp8;         // je rel8 after it
     std::uint16_t modelOffset;    // rbp-relative model home; kModelInR13: model in r13
-    std::uint8_t cursorOffset;    // rbp-relative item cursor
-    std::uint8_t countOffset;     // rbp-relative u32 instance count
-    std::uint8_t baseOffset;      // rbp-relative instanceBufferIndex base; kNoBase: 0
+    std::uint16_t cursorOffset;   // rbp-relative item cursor
+    std::uint16_t countOffset;    // rbp-relative u32 instance count
+    std::uint16_t baseOffset;     // rbp-relative instanceBufferIndex base; kNoBase: 0
 };
 constexpr std::uint16_t kModelInR13 = 0xFFFF;
-constexpr std::uint8_t kNoBase = 0xFF;
+constexpr std::uint16_t kNoBase = 0xFFFF;
 constexpr unsigned char kMovRcxRdi[3] = {0x48, 0x8B, 0xCF};
 constexpr unsigned char kTestR12[3] = {0x4D, 0x85, 0xE4};
 constexpr unsigned char kTestR13[3] = {0x4D, 0x85, 0xED};
@@ -10880,6 +10812,36 @@ constexpr StaticDrawSite kSteamStaticDrawSites[] = {
     {"postTonemap 0x2AA9C0", 0x2AAF95, 0, {0, 0, 0}, {0x4D, 0x85, 0xED}, 0x11, 0xE0, 0x48, 0x44, kNoBase},
 };
 constexpr std::size_t kStaticDrawSiteCount = std::size(kSteamStaticDrawSites);
+
+// GOG recorders (scratchpad gog-static-sites.md): model always in the rcx
+// home slot; several count/base slots reuse the r8/r9 homes above rbp+0xFF.
+// Null rows have no verified GOG listing yet and stay unhooked.
+constexpr StaticDrawSite kGogStaticDrawSites[] = {
+    {"worldOpaque", 0x316598, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x140, 0x60, 0x20, 0x158},
+    {"worldOpaqueWind", 0x3170B2, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x150, 0x68, 0x24, 0x168},
+    {"worldDecal", 0x319A68, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x140, 0x60, 0x20, 0x158},
+    {nullptr}, {nullptr}, {nullptr}, {nullptr},  // shadow recorders: GOG 0x321440/0x322440/0x323440, order unverified
+    {"forward 0x2A09F0", 0x31A478, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x140, 0x60, 0x20, 0x158},
+    {nullptr},  // depthAlphaLit 0x29A270: GOG 0x31D070 or 0x31DB60, no listing
+    {nullptr},  // depthAlphaLit 0x29C600
+    {"depth 0x29ABA0", 0x31AF48, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x150, 0x70, 0x48, 0x44},
+    {"depthPass 0x29B3E0", 0x31CEE5, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x150, 0x60, 0x28, 0x160},
+    {"depthPass 0x29BD30", 0x31C3A8, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x140, 0x60, 0x20, 0x150},
+    {"depth 0x29CF10", 0x31B965, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x140, 0x40, 0x20, 0x24},
+    {"depth 0x29D7B0", 0x3202F7, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x60, 0x20, 0x168},
+    {"darkvision 0x29DFB0", 0x31F8AD, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x78, 0x20, 0x168},
+    {"darkvision 0x2A5440", 0x31EE86, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xE4}, 0x12, 0x150, 0x50, 0x160, 0x20},
+    {nullptr},  // alphaLit 0x29E7B0: probably GOG 0x317230, unverified
+    {nullptr},  // alphaLit 0x29F070: probably GOG 0x317D20, unverified
+    {"water 0x29F890", 0x319055, 3, {0x48, 0x8B, 0xCF}, {0x4D, 0x85, 0xFF}, 0x11, 0x140, 0x40, 0x24, 0x150},
+    {"postTonemap 0x2AA9C0", 0x31032F, 0, {0, 0, 0}, {0x4D, 0x85, 0xED}, 0x11, 0xF0, 0x40, 0x100, kNoBase},
+};
+static_assert(std::size(kGogStaticDrawSites) == std::size(kSteamStaticDrawSites), "staticPass order");
+
+const StaticDrawSite* StaticDrawSites() {
+    return g_d2Build == D2_BUILD_GOG ? kGogStaticDrawSites : kSteamStaticDrawSites;
+}
+
 std::atomic<std::uint64_t> g_staticOwnerSets[kStaticDrawSiteCount]{};
 std::atomic<std::uint64_t> g_staticOwnerNoInstanceSlot{0};
 std::atomic<std::uint64_t> g_staticOwnerNoIds{0};
@@ -10951,8 +10913,8 @@ void SetStaticDrawOwnerUnguarded(const unsigned char* frame, const StaticDrawSit
 extern "C" void __fastcall SetStaticDrawOwner(const unsigned char* frame, std::uint32_t pass,
                                               const void* r13) {
     __try {
-        if (pass < kStaticDrawSiteCount && kSteamStaticDrawSites[pass].name != nullptr) {
-            SetStaticDrawOwnerUnguarded(frame, kSteamStaticDrawSites[pass], pass, r13);
+        if (pass < kStaticDrawSiteCount && StaticDrawSites()[pass].name != nullptr) {
+            SetStaticDrawOwnerUnguarded(frame, StaticDrawSites()[pass], pass, r13);
             g_staticOwnerSets[pass].fetch_add(1, std::memory_order_relaxed);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -11035,7 +10997,7 @@ bool PatchJumpRel32(unsigned char* at, std::size_t length, const void* target) {
 }
 
 bool InstallStaticDrawSite(std::uint32_t pass) {
-    const StaticDrawSite& d = kSteamStaticDrawSites[pass];
+    const StaticDrawSite& d = StaticDrawSites()[pass];
     auto* call = reinterpret_cast<unsigned char*>(g_executableBase + d.callRva);
     auto* site = call - d.contextMovLength;
     auto* ret = call + 6;
@@ -11108,11 +11070,11 @@ bool InstallStaticDrawSite(std::uint32_t pass) {
 }
 
 void InstallStaticDrawOwnerHooks() {
-    if (g_layout != &kSteamLayout) {
+    if (g_d2Build == D2_BUILD_UNKNOWN) {
         return;
     }
     for (std::uint32_t pass = 0; pass < kStaticDrawSiteCount; ++pass) {
-        if (kSteamStaticDrawSites[pass].name != nullptr) {
+        if (StaticDrawSites()[pass].name != nullptr) {
             InstallStaticDrawSite(pass);
         }
     }
@@ -11149,12 +11111,23 @@ void InstallStaticDrawOwnerHooks() {
 // return site (cmp byte [rip+x],0, 7 bytes; je follows) jumps to a stub
 // that clears the owner and replays the cmp with its absolute address.
 // ---------------------------------------------------------------------------
-constexpr std::uintptr_t kSteamShadowJobRva = 0x32D4B0;
-constexpr unsigned char kSteamShadowJobBytes[16] = {
-    0x40, 0x53, 0x48, 0x83, 0xEC, 0x60, 0x48, 0x8B, 0x41, 0x70, 0x48, 0x8B, 0xD9, 0x48, 0x85, 0xC0};
-constexpr std::uintptr_t kSteamShadowCascadeCountRva = 0x397A2F8;
-constexpr std::uintptr_t kSteamShadowIdListTlsRva = 0x32D14E0;
-constexpr std::uintptr_t kSteamShadowDrawRva = 0x2BB550;
+// Shadow job Steam 0x32D4B0 / GOG 0x3C7090 (D2A_ShadowJob_...).
+// GOG (scratchpad gog-shadow-view-hooks.md): cascade count 0x3BDC128, shadow
+// draw 0x3392A0, debug flush flag 0x26C4382. The GOG shadow-ID TLS slot is
+// folded into 0x325460 and not verified yet, so GOG static shadow owners carry
+// no instance ids (0 = unknown).
+std::uintptr_t ShadowCascadeCountRva() {
+    return BuildRva(D2A_ShadowCascadeCount_constexpr_std_uintptr_397A2F8);
+}
+std::uintptr_t ShadowIdListTlsRva() {
+    return ByBuild(0x32D14E0, 0);
+}
+std::uintptr_t ShadowDrawRva() {
+    return BuildRva(D2A_ShadowDraw_constexpr_std_uintptr_t_kStea_2BB550);
+}
+std::uintptr_t DrawFlushFlagRva() {
+    return ByBuild(0x32D4EEA, 0x26C4382);
+}
 
 thread_local std::uint16_t t_shadowView = 0;       // 0 none, 1 sun cascade, 2 local light
 thread_local std::uint16_t t_shadowViewIndex = 0;
@@ -11169,7 +11142,7 @@ extern "C" std::uint64_t __fastcall HookShadowJob(void* job, std::uint64_t dynam
     __try {
         const std::uint32_t slot = ReadAt<std::uint32_t>(static_cast<const unsigned char*>(job), 0xF8);
         const std::uint32_t cascades = ReadAt<std::uint32_t>(
-            reinterpret_cast<const unsigned char*>(g_executableBase), kSteamShadowCascadeCountRva);
+            reinterpret_cast<const unsigned char*>(g_executableBase), ShadowCascadeCountRva());
         view = slot < cascades ? 1 : 2;
         index = static_cast<std::uint16_t>(slot < cascades ? slot : slot - cascades);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -11255,9 +11228,11 @@ extern "C" void __fastcall SetShadowStaticOwner(const unsigned char* frame, cons
         owner.instanceIds = nullptr;
         owner.staticPass = pass;
         SetShadowView(owner);
-        const std::uint32_t tlsIndex = ReadAt<std::uint32_t>(
-            reinterpret_cast<const unsigned char*>(g_executableBase), kSteamShadowIdListTlsRva);
-        const unsigned char* list = ThreadTlsValue(tlsIndex);
+        const std::uintptr_t tlsRva = ShadowIdListTlsRva();
+        const unsigned char* list =
+            tlsRva == 0 ? nullptr
+                        : ThreadTlsValue(ReadAt<std::uint32_t>(
+                              reinterpret_cast<const unsigned char*>(g_executableBase), tlsRva));
         const auto* ids = list != nullptr ? ReadAt<const std::uint32_t*>(list, 0) : nullptr;
         const std::uint32_t idCount = list != nullptr ? ReadAt<std::uint32_t>(list, 8) & 0xFFFFFF : 0;
         if (ids != nullptr && owner.firstInstance + owner.instanceCount <= idCount) {
@@ -11292,31 +11267,42 @@ bool PatchCallRel32(unsigned char* at, const void* target) {
     return true;
 }
 
-// Dynamic caster loop: site = E8 call 0x2BB550, return = mov rdx,[rbx+rsi+18h].
+// Dynamic caster loop: site = E8 call to the shadow draw; the caster record
+// is rsi+rbx on Steam (return: mov rdx,[rbx+rsi+18h]) and rsi+r14 on GOG,
+// where rbx is the parameter context (return: mov r9,[rsi+r14+18h]).
 bool InstallShadowCasterSite(const char* name, std::uintptr_t siteRva) {
+    const bool gog = g_d2Build == D2_BUILD_GOG;
     auto* site = reinterpret_cast<unsigned char*>(g_executableBase + siteRva);
     auto* ret = site + 5;
-    const unsigned char returnBytes[5] = {0x48, 0x8B, 0x54, 0x33, 0x18};
+    const std::uintptr_t drawRva = ShadowDrawRva();
+    const unsigned char steamReturn[5] = {0x48, 0x8B, 0x54, 0x33, 0x18};
+    const unsigned char gogReturn[5] = {0x4E, 0x8B, 0x4C, 0x36, 0x18};
+    const unsigned char* returnBytes = gog ? gogReturn : steamReturn;
+    constexpr std::size_t kReturnLength = 5;
     std::int32_t rel = 0;
     memcpy(&rel, site + 1, sizeof(rel));
     if (site[0] != 0xE8 ||
-        reinterpret_cast<std::uintptr_t>(ret) + rel != g_executableBase + kSteamShadowDrawRva ||
-        memcmp(ret, returnBytes, sizeof(returnBytes)) != 0) {
+        drawRva == 0 || reinterpret_cast<std::uintptr_t>(ret) + rel != g_executableBase + drawRva ||
+        memcmp(ret, returnBytes, kReturnLength) != 0) {
         Log("Shadow owner hook (%s) not installed: bytes do not match this build.", name);
         return false;
     }
     enum : std::size_t { kSet, kClear, kDraw, kBack, kSlots };
     StubBuilder b;
-    // Set stub: called in place of 0x2BB550 (rsp = 8 mod 16, args in
+    // Set stub: called in place of the draw (rsp = 8 mod 16, args in
     // rcx/rdx/r8/r9 and [rsp+28h]/[rsp+30h]); tail-jumps to it.
     const std::size_t setStub = b.code.size();
     b.emit({0x51, 0x52, 0x41, 0x50, 0x41, 0x51});  // push rcx, rdx, r8, r9
     b.emit({0x48, 0x83, 0xEC, 0x28});              // sub rsp,28h  (aligned)
-    b.emit({0x48, 0x8D, 0x0C, 0x1E});              // lea rcx,[rsi+rbx]  (caster record)
+    if (gog) {
+        b.emit({0x4A, 0x8D, 0x0C, 0x36});          // lea rcx,[rsi+r14]  (caster record)
+    } else {
+        b.emit({0x48, 0x8D, 0x0C, 0x1E});          // lea rcx,[rsi+rbx]  (caster record)
+    }
     b.emitRip({0xFF, 0x15}, kSet);                 // call [rip+SetShadowCasterOwner]
     b.emit({0x48, 0x83, 0xC4, 0x28});              // add rsp,28h
     b.emit({0x41, 0x59, 0x41, 0x58, 0x5A, 0x59});  // pop r9, r8, rdx, rcx
-    b.emitRip({0xFF, 0x25}, kDraw);                // jmp [rip+0x2BB550]
+    b.emitRip({0xFF, 0x25}, kDraw);                // jmp [rip+shadow draw]
     // Clear stub at the return site (rsp aligned); keeps rax.
     const std::size_t clearStub = b.code.size();
     b.emit({0x50});                                // push rax
@@ -11324,20 +11310,21 @@ bool InstallShadowCasterSite(const char* name, std::uintptr_t siteRva) {
     b.emitRip({0xFF, 0x15}, kClear);               // call [rip+ClearStaticDrawOwner]
     b.emit({0x48, 0x83, 0xC4, 0x28});              // add rsp,28h
     b.emit({0x58});                                // pop rax
-    b.emit({0x48, 0x8B, 0x54, 0x33, 0x18});        // mov rdx,[rbx+rsi+18h]  (replayed)
+    b.emit({returnBytes[0], returnBytes[1], returnBytes[2], returnBytes[3],
+            returnBytes[4]});                      // replayed return instruction
     b.emitRip({0xFF, 0x25}, kBack);                // jmp [rip+return+5]
     const std::uintptr_t slots[kSlots] = {
         reinterpret_cast<std::uintptr_t>(&SetShadowCasterOwner),
         reinterpret_cast<std::uintptr_t>(&ClearStaticDrawOwner),
-        g_executableBase + kSteamShadowDrawRva,
-        reinterpret_cast<std::uintptr_t>(ret) + sizeof(returnBytes),
+        g_executableBase + drawRva,
+        reinterpret_cast<std::uintptr_t>(ret) + kReturnLength,
     };
     unsigned char* stub = b.Commit(reinterpret_cast<std::uintptr_t>(site), slots, kSlots);
     if (stub == nullptr) {
         Log("Shadow owner hook (%s) not installed: no stub memory near the site.", name);
         return false;
     }
-    if (!PatchJumpRel32(ret, sizeof(returnBytes), stub + clearStub)) {
+    if (!PatchJumpRel32(ret, kReturnLength, stub + clearStub)) {
         VirtualFree(stub, 0, MEM_RELEASE);
         Log("Shadow owner hook (%s) not installed: return site patch failed.", name);
         return false;
@@ -11351,18 +11338,28 @@ bool InstallShadowCasterSite(const char* name, std::uintptr_t siteRva) {
     return true;
 }
 
-// Static shadow recorder: site = call [rax+0A0h], return = cmp byte [rip+x],0.
+// Static shadow recorder: site = call [rax+0A0h], return = the debug
+// flush-after-draw test: Steam cmp byte [rip+x],0; GOG cmp byte [rip+x],dil
+// (edi is zeroed just before the draw and is non-volatile).
+// Frame inputs: Steam cursor [rbp+60h], model r13, instance base [rbp+10h];
+// GOG cursor [rbp+30h], model [rbp+170h] (rcx home), base [rbp+8].
 bool InstallShadowStaticSite(const char* name, std::uintptr_t siteRva, std::uint32_t pass) {
+    const bool gog = g_d2Build == D2_BUILD_GOG;
     auto* site = reinterpret_cast<unsigned char*>(g_executableBase + siteRva);
     auto* ret = site + 6;
-    const unsigned char before[7] = {0x48, 0x8B, 0x55, 0x08, 0x8B, 0x52, 0x40};
+    const unsigned char steamBefore[7] = {0x48, 0x8B, 0x55, 0x08, 0x8B, 0x52, 0x40};
+    const unsigned char gogBefore[7] = {0x48, 0x8B, 0x55, 0x68, 0x8B, 0x52, 0x40};
+    const unsigned char* before = gog ? gogBefore : steamBefore;
     const unsigned char siteBytes[6] = {0xFF, 0x90, 0xA0, 0x00, 0x00, 0x00};
+    const std::size_t dispAt = gog ? 3 : 2;
     std::int32_t disp = 0;
-    memcpy(&disp, ret + 2, sizeof(disp));
+    memcpy(&disp, ret + dispAt, sizeof(disp));
     const std::uintptr_t cmpTarget = reinterpret_cast<std::uintptr_t>(ret) + 7 + disp;
-    if (memcmp(site - sizeof(before), before, sizeof(before)) != 0 ||
-        memcmp(site, siteBytes, sizeof(siteBytes)) != 0 || ret[0] != 0x80 || ret[1] != 0x3D ||
-        ret[6] != 0x00 || ret[7] != 0x74 || cmpTarget != g_executableBase + 0x32D4EEA) {
+    const bool cmpMatches = gog ? (ret[0] == 0x40 && ret[1] == 0x38 && ret[2] == 0x3D)
+                                : (ret[0] == 0x80 && ret[1] == 0x3D && ret[6] == 0x00);
+    if (memcmp(site - sizeof(steamBefore), before, sizeof(steamBefore)) != 0 ||
+        memcmp(site, siteBytes, sizeof(siteBytes)) != 0 || !cmpMatches || ret[7] != 0x74 ||
+        cmpTarget != g_executableBase + DrawFlushFlagRva()) {
         Log("Shadow owner hook (%s) not installed: bytes do not match this build.", name);
         return false;
     }
@@ -11373,10 +11370,16 @@ bool InstallShadowStaticSite(const char* name, std::uintptr_t siteRva, std::uint
     const std::size_t setStub = b.code.size();
     b.emit({0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51});  // push rax, rcx, rdx, r8, r9
     b.emit({0x48, 0x83, 0xEC, 0x28});                    // sub rsp,28h  (aligned)
-    b.emit({0x48, 0x89, 0xE9});                          // mov rcx,rbp
-    b.emit({0x48, 0x8B, 0x55, 0x60});                    // mov rdx,[rbp+60h]  (batch cursor; r12
+    if (gog) {
+        b.emit({0x48, 0x8D, 0x4D, 0xF8});                // lea rcx,[rbp-8]  (frame+10h = base)
+        b.emit({0x48, 0x8B, 0x55, 0x30});                // mov rdx,[rbp+30h]  (batch cursor)
+        b.emit({0x4C, 0x8B, 0x85, 0x70, 0x01, 0x00, 0x00});  // mov r8,[rbp+170h]  (model)
+    } else {
+        b.emit({0x48, 0x89, 0xE9});                      // mov rcx,rbp
+        b.emit({0x48, 0x8B, 0x55, 0x60});                // mov rdx,[rbp+60h]  (batch cursor; r12
                                                          // holds the IA arrays at the draw)
-    b.emit({0x4D, 0x89, 0xE8});                          // mov r8,r13   (static world model)
+        b.emit({0x4D, 0x89, 0xE8});                      // mov r8,r13   (static world model)
+    }
     b.emit({0x41, 0xB9});                                // mov r9d,pass
     b.emitImm32(pass);
     b.emitRip({0xFF, 0x15}, kSet);                       // call [rip+SetShadowStaticOwner]
@@ -11392,7 +11395,11 @@ bool InstallShadowStaticSite(const char* name, std::uintptr_t siteRva, std::uint
     b.emit({0x48, 0x83, 0xC4, 0x20});                    // add rsp,20h
     b.emit({0x49, 0xBB});                                // mov r11,imm64 (cmp target)
     b.emitImm64(cmpTarget);
-    b.emit({0x41, 0x80, 0x3B, 0x00});                    // cmp byte [r11],0
+    if (gog) {
+        b.emit({0x41, 0x38, 0x3B});                      // cmp byte [r11],dil
+    } else {
+        b.emit({0x41, 0x80, 0x3B, 0x00});                // cmp byte [r11],0
+    }
     b.emitRip({0xFF, 0x25}, kBack);                      // jmp [rip+return+7]
     const std::uintptr_t slots[kSlots] = {
         reinterpret_cast<std::uintptr_t>(&SetShadowStaticOwner),
@@ -11420,13 +11427,20 @@ bool InstallShadowStaticSite(const char* name, std::uintptr_t siteRva, std::uint
 }
 
 void InstallShadowOwnerHooks() {
-    if (g_layout != &kSteamLayout) {
+    if (g_d2Build == D2_BUILD_UNKNOWN) {
         return;
     }
-    if (!InstallInlineHook(kSteamShadowJobRva, kSteamShadowJobBytes, sizeof(kSteamShadowJobBytes),
-                           reinterpret_cast<const void*>(&HookShadowJob),
-                           reinterpret_cast<void**>(&g_originalShadowJob), "shadow job")) {
+    if (!InstallBuildHook(D2A_ShadowJob_constexpr_std_uintptr_t_kSteam_32D4B0,
+                          reinterpret_cast<const void*>(&HookShadowJob),
+                          reinterpret_cast<void**>(&g_originalShadowJob), "shadow job")) {
         return;  // no view identity without it
+    }
+    if (g_d2Build == D2_BUILD_GOG) {
+        InstallShadowCasterSite("dynamic casters 0x328C60", 0x3CB203);
+        InstallShadowCasterSite("dynamic casters 0x329120", 0x3CA854);
+        InstallShadowStaticSite("static sun 0x2A3C70", 0x3252DC, 3);
+        // The three local-light static recorders have no verified GOG match yet.
+        return;
     }
     InstallShadowCasterSite("dynamic casters 0x328C60", 0x329079);
     InstallShadowCasterSite("dynamic casters 0x329120", 0x3294B7);
@@ -11515,30 +11529,40 @@ bool InstallInlineHookNear(std::uintptr_t rva, const unsigned char* expected, st
 }
 
 void InstallPassTaskHooks() {
-    if (g_layout != &kSteamLayout) {
+    if (g_d2Build == D2_BUILD_UNKNOWN) {
         return;
     }
-    // SSAO 0x305BE0: push rbx; push rsi; sub rsp,68h (7 bytes; a rel32 call follows at +10).
-    static const unsigned char ssao[7] = {0x40, 0x53, 0x56, 0x48, 0x83, 0xEC, 0x68};
-    InstallInlineHookNear(0x305BE0, ssao, sizeof(ssao), reinterpret_cast<const void*>(&HookPassTask<1>),
-                          reinterpret_cast<void**>(&g_originalPassTask[1]), "SSAO pass");
-    // SCREENSHADOWS 0x32C7F0: mov rax,rsp; 5 pushes; lea rbp,[rax-1B8h] (19 bytes).
-    static const unsigned char screenShadows[19] = {0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41,
-                                                    0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D,
-                                                    0xA8, 0x48, 0xFE, 0xFF, 0xFF};
-    InstallInlineHook(0x32C7F0, screenShadows, sizeof(screenShadows),
-                      reinterpret_cast<const void*>(&HookPassTask<2>),
-                      reinterpret_cast<void**>(&g_originalPassTask[2]), "SCREENSHADOWS pass");
-    // RENDER_WATER 0x3045A0: push rbx; push rbp; push rdi; sub rsp,110h; mov rdi,rcx (14 bytes).
-    static const unsigned char water[14] = {0x40, 0x53, 0x55, 0x57, 0x48, 0x81, 0xEC,
-                                            0x10, 0x01, 0x00, 0x00, 0x48, 0x8B, 0xF9};
-    InstallInlineHook(0x3045A0, water, sizeof(water), reinterpret_cast<const void*>(&HookPassTask<3>),
-                      reinterpret_cast<void**>(&g_originalPassTask[3]), "RENDER_WATER pass");
+    if (g_d2Build == D2_BUILD_STEAM) {
+        // SSAO 0x305BE0: push rbx; push rsi; sub rsp,68h (7 bytes; a rel32 call follows at +10).
+        static const unsigned char ssao[7] = {0x40, 0x53, 0x56, 0x48, 0x83, 0xEC, 0x68};
+        InstallInlineHookNear(0x305BE0, ssao, sizeof(ssao),
+                              reinterpret_cast<const void*>(&HookPassTask<1>),
+                              reinterpret_cast<void**>(&g_originalPassTask[1]), "SSAO pass");
+    } else {
+        // GOG 0x393270: mov rax,rsp; push rbx; push rdi; sub rsp,68h; mov rbx,[rcx+70h];
+        // mov rdi,[rcx+108h] (20 bytes, nothing RIP-relative).
+        InstallBuildHook(D2A_InstallInlineHookNear_reinterpret_cast_c_305BE0,
+                         reinterpret_cast<const void*>(&HookPassTask<1>),
+                         reinterpret_cast<void**>(&g_originalPassTask[1]), "SSAO pass");
+    }
+    // SCREENSHADOWS (Steam 0x32C7F0 / GOG 0x3C8240): mov rax,rsp; 5 pushes;
+    // lea rbp,[rax-...] (19 bytes).
+    InstallBuildHook(D2A_InstallInlineHook_32C7F0, reinterpret_cast<const void*>(&HookPassTask<2>),
+                     reinterpret_cast<void**>(&g_originalPassTask[2]), "SCREENSHADOWS pass");
+    // RENDER_WATER (Steam 0x3045A0 / GOG 0x38FFB0): 3 pushes; sub rsp,N; one
+    // more whole instruction (14 bytes).
+    InstallBuildHook(D2A_InstallInlineHook_reinterpret_cast_const_3045A0,
+                     reinterpret_cast<const void*>(&HookPassTask<3>),
+                     reinterpret_cast<void**>(&g_originalPassTask[3]), "RENDER_WATER pass");
+}
+
+std::uintptr_t ParmTableRva() {
+    return BuildRva(D2A_Parameter_decl_table_pointer_32F3538);
 }
 
 const char* ParmName(std::uint32_t index) {
     const auto* declTable = ReadAt<const unsigned char*>(
-        reinterpret_cast<const unsigned char*>(g_executableBase), 0x32F3538);
+        reinterpret_cast<const unsigned char*>(g_executableBase), ParmTableRva());
     if (declTable == nullptr || index >= 0xC27) {
         return nullptr;
     }
@@ -12028,18 +12052,51 @@ void* ReadViewBuffer(const unsigned char* view) {
     return buffer != nullptr ? ReadAt<void*>(buffer, 0) : nullptr;
 }
 
+// Topology tables: u32 D3D11 primitive topology (1..5) per engine topology
+// index. GOG addresses (0x1D8EB68 for surfaces, 0x1D8EA40 for the static
+// world, from the IASetPrimitiveTopology use at GOG 0x32508D) are checked
+// once on GOG against that range; a table that fails exports topology 0.
+const std::uint32_t* CheckedTopologyTable(std::uintptr_t rva, const char* what, int& state) {
+    if (rva == 0) {
+        return nullptr;
+    }
+    const auto* table = reinterpret_cast<const std::uint32_t*>(g_executableBase + rva);
+    if (g_d2Build == D2_BUILD_STEAM) {
+        return table;  // verified on Steam; unchanged
+    }
+    if (state == 0) {
+        bool valid = true;
+        for (int i = 0; i < 5; ++i) {
+            valid = valid && table[i] >= 1 && table[i] <= 5;
+        }
+        state = valid ? 1 : 2;
+        Log("Topology table (%s) at RVA 0x%llX: %u %u %u %u %u%s.", what,
+            static_cast<unsigned long long>(rva), table[0], table[1], table[2], table[3], table[4],
+            valid ? "" : " -- not D3D11 topologies; exported as 0");
+    }
+    return state == 1 ? table : nullptr;
+}
+const std::uint32_t* SurfaceTopologyTable() {
+    static int state = 0;
+    return CheckedTopologyTable(BuildRva(D2A_Topology_table_1B14D08), "surfaces", state);
+}
+const std::uint32_t* StaticTopologyTable() {
+    static int state = 0;
+    return CheckedTopologyTable(ByBuild(0x1B11318, 0x1D8EA40), "static world", state);
+}
+
 // Appends one surface: geometry is an idTriangles* (or cloth triangles, same
 // layout); numIndices 0 means the whole geometry.
 void AppendSurface(D2RWModel& entry, const unsigned char* material, const unsigned char* geometry,
                    std::uint32_t jointOffset, std::uint32_t firstIndex, std::uint32_t numIndices) {
-    const auto* topologies = reinterpret_cast<const std::uint32_t*>(g_executableBase + 0x1B14D08);
+    const std::uint32_t* topologies = SurfaceTopologyTable();
     D2RWSurface out{};
     out.material = material;
     out.materialName = ReadMaterialName(material);
     out.materialFlags = ReadMaterialFlags(material);
     out.vertexCount = ReadAt<std::uint32_t>(geometry, 0x38);
     const std::uint32_t topologyIndex = ReadAt<std::uint32_t>(geometry, 0x98);
-    out.topology = topologyIndex < 5 ? topologies[topologyIndex] : 0;
+    out.topology = topologies != nullptr && topologyIndex < 5 ? topologies[topologyIndex] : 0;
     const auto* decl = ReadAt<const unsigned char*>(geometry, 0x90);
     const std::uint16_t declId = decl != nullptr ? ReadAt<std::uint16_t>(decl, 0x12) : 0xFFFF;
     out.declId = declId < std::size(kD2VertexDecls) ? declId : 0xFFFFFFFFu;
@@ -12272,7 +12329,7 @@ bool ReadSkinnedSurfaces(const unsigned char* model) {
 }
 
 void AppendSkinnedSurfaces(D2RWModel& entry) {
-    const auto* topologies = reinterpret_cast<const std::uint32_t*>(g_executableBase + 0x1B14D08);
+    const std::uint32_t* topologies = SurfaceTopologyTable();
     entry.firstSurface = static_cast<std::uint32_t>(g_rwSurfaces.size());
     entry.surfaceCount = 0;
     for (std::uint32_t index = 0; index < g_skinnedRead.count; ++index) {
@@ -12282,7 +12339,7 @@ void AppendSkinnedSurfaces(D2RWModel& entry) {
         out.materialName = read.materialName;
         out.materialFlags = read.materialFlags;
         out.vertexCount = read.vertexCount;
-        out.topology = read.topologyIndex < 5 ? topologies[read.topologyIndex] : 0;
+        out.topology = topologies != nullptr && read.topologyIndex < 5 ? topologies[read.topologyIndex] : 0;
         out.declId = read.declId < std::size(kD2VertexDecls) ? read.declId : 0xFFFFFFFFu;
         out.jointOffset = read.jointOffset;
         if (read.hasIndexView) {
@@ -12446,9 +12503,9 @@ bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
     std::uint8_t modelClass = skinned ? kRwClassSkinned : kRwClassStatic;
     if (!skinned && vtable != g_executableBase + g_layout->renderModelStaticVtable.rva) {
         bool known = false;
-        if (g_layout == &kSteamLayout) {
-            for (const RwExtraClass& extra : kSteamRwExtraClasses) {
-                if (vtable == g_executableBase + extra.vtableRva) {
+        if (g_d2Build != D2_BUILD_UNKNOWN) {
+            for (const RwExtraClass& extra : kRwExtraClasses) {
+                if (BuildRva(*extra.vtable) != 0 && vtable == g_executableBase + BuildRva(*extra.vtable)) {
                     modelClass = extra.modelClass;
                     known = true;
                     break;
@@ -12481,7 +12538,7 @@ bool FillRenderWorldEntry(D2RWModel& entry, void* model, std::uint16_t handle) {
     if (SourceModelIsFirstPerson(model)) {
         entry.flags |= kRwFirstPerson;
     }
-    if (g_layout == &kSteamLayout) {
+    if (g_d2Build != D2_BUILD_UNKNOWN) {
         if (handle >= g_rwSurfaceListSeen.size()) {
             g_rwSurfaceListSeen.resize(static_cast<std::size_t>(handle) + 1);
         }
@@ -12523,7 +12580,7 @@ void NoteRenderWorldMoved(const SourceWorldView& view, void* model, std::uint16_
     }
     entry.lod = bytes[0x1C10];
     entry.visibility = ReadRenderModelVisibility(bytes);
-    if (g_layout == &kSteamLayout && (entry.flags & kRwGeometryChanged) == 0 &&
+    if (g_d2Build != D2_BUILD_UNKNOWN && (entry.flags & kRwGeometryChanged) == 0 &&
         RefreshModelSurfaces(entry, bytes, handle)) {
         entry.flags |= kRwGeometryChanged;
         g_rwGeometryChanged.push_back(handle);
@@ -13123,7 +13180,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     // those views have an SRV (built only for parameters the
                     // bound shaders declare, 0x2C3630).
                     const auto* declTable = ReadAt<const unsigned char*>(
-                        reinterpret_cast<const unsigned char*>(g_executableBase), 0x32F3538);
+                        reinterpret_cast<const unsigned char*>(g_executableBase), ParmTableRva());
                     struct ParamStats {
                         std::uint32_t index = 0;
                         std::uint32_t materials = 0;
@@ -13414,7 +13471,7 @@ std::uint32_t g_staticWorldGenerationSeen = 0;
 
 // Flush thread, after the snapshot is built for the game's own world.
 void BuildStaticWorldExport(void* world) {
-    if (g_layout != &kSteamLayout ||
+    if (g_d2Build == D2_BUILD_UNKNOWN ||
         !(g_renderWorldExportLog || g_staticWorldRequested.load(std::memory_order_acquire))) {
         return;
     }
@@ -13462,8 +13519,7 @@ void BuildStaticWorldExport(void* world) {
         const std::uint32_t worldStreamCount =
             worldStreams != nullptr ? ReadAt<std::uint32_t>(worldModel, 0x10) & 0xFFFFFF : 0;
         // Topology table: u32 per surface topology index, D3D11 values 1..5.
-        const auto* topologies =
-            reinterpret_cast<const std::uint32_t*>(g_executableBase + 0x1B11318);
+        const std::uint32_t* topologies = StaticTopologyTable();
         if (draws != nullptr) {
             g_staticDraws.reserve(drawCount);
             for (std::uint32_t index = 0; index < drawCount; ++index) {
@@ -13508,7 +13564,7 @@ void BuildStaticWorldExport(void* world) {
                     draw.indexByteOffset = ReadAt<std::uint32_t>(surface, 0x38);
                     draw.indexCount = ReadAt<std::uint32_t>(surface, 0x40);
                     const std::uint32_t topologyIndex = ReadAt<std::uint32_t>(surface, 0x44);
-                    draw.topology = topologyIndex < 5 ? topologies[topologyIndex] : 0;
+                    draw.topology = topologies != nullptr && topologyIndex < 5 ? topologies[topologyIndex] : 0;
                     // Per-stream byte offsets (idList at +0x0) and strides (+0x18).
                     const auto* offsets = ReadAt<const std::uint32_t*>(surface, 0x0);
                     const std::uint32_t offsetCount = ReadAt<std::uint32_t>(surface, 0x8) & 0xFFFFFF;
@@ -13621,7 +13677,7 @@ void BuildStaticWorldExport(void* world) {
 
 const D2RWStaticWorld* GetStaticWorld(std::uint32_t wantVersion) {
     if (wantVersion != kStaticWorldVersion || !g_renderWorldExportEnabled ||
-        !g_sourceLevelInstalled || g_layout != &kSteamLayout) {
+        !g_sourceLevelInstalled || g_d2Build == D2_BUILD_UNKNOWN) {
         return nullptr;
     }
     g_staticWorldRequested.store(true, std::memory_order_release);
@@ -18196,7 +18252,7 @@ extern "C" __declspec(dllexport) const void* D2RW_GetStaticWorld(std::uint32_t w
 extern "C" __declspec(dllexport) bool D2RW_MaterialParm(const void* materialPointer,
                                                         std::uint32_t index, float* out4) {
     const auto* material = static_cast<const unsigned char*>(materialPointer);
-    if (material == nullptr || out4 == nullptr || g_layout != &kSteamLayout) {
+    if (material == nullptr || out4 == nullptr || g_d2Build == D2_BUILD_UNKNOWN) {
         return false;
     }
     const unsigned char* block = material + 0x70;
@@ -18216,7 +18272,7 @@ extern "C" __declspec(dllexport) bool D2RW_MaterialParm(const void* materialPoin
 // updated once per frame on the main thread; read it with its seqlock.
 extern "C" __declspec(dllexport) const void* D2RW_GetViewParms(std::uint32_t wantVersion) {
     // Version 2 only appends fields, so a version-1 reader gets the same object.
-    return (wantVersion == 1 || wantVersion == 2) && g_layout == &kSteamLayout &&
+    return (wantVersion == 1 || wantVersion == 2) && g_d2Build != D2_BUILD_UNKNOWN &&
                    g_viewParms.sequence != 0
         ? &g_viewParms : nullptr;
 }
@@ -18240,7 +18296,7 @@ bool ReadDrawnMatricesUnguarded(const unsigned char* model, float* out) {
 // the render thread after the cull jobs (e.g. at a draw), with a model
 // pointer from the current snapshot. Faulting reads return false.
 extern "C" __declspec(dllexport) bool D2RW_ReadDrawnMatrices(const void* model, float* out64) {
-    if (model == nullptr || out64 == nullptr || g_layout != &kSteamLayout) {
+    if (model == nullptr || out64 == nullptr || g_d2Build == D2_BUILD_UNKNOWN) {
         return false;
     }
     __try {
@@ -18390,7 +18446,7 @@ extern "C" __declspec(dllexport) bool D2RW_ReadSkinPalette(const void* model, st
 // A global parameter index (D2RWViewParms::envIndex, material blocks) -> its
 // name, e.g. "env/atm/fog/windspeed"; null if unknown.
 extern "C" __declspec(dllexport) const char* D2RW_ParmName(std::uint32_t index) {
-    return g_layout == &kSteamLayout ? ParmName(index) : nullptr;
+    return g_d2Build != D2_BUILD_UNKNOWN ? ParmName(index) : nullptr;
 }
 
 // idMaterial* (from D2RWSurface or D2RWStaticDraw) -> its decl name, e.g. for
@@ -18420,14 +18476,15 @@ extern "C" __declspec(dllexport) bool D2RW_MaterialTextures(const void* material
     out->version = 2;
     out->alphaRef = 0.5f;
     const auto* material = static_cast<const unsigned char*>(materialPointer);
-    if (material == nullptr || g_layout != &kSteamLayout || g_executableBase == 0) {
+    if (material == nullptr || g_d2Build == D2_BUILD_UNKNOWN || g_executableBase == 0) {
         return false;
     }
     if ((material[0x4B] & 0x10) != 0) {
         out->flags |= 1;
     }
     const auto* decl = ReadAt<const unsigned char*>(
-        reinterpret_cast<const unsigned char*>(g_executableBase), 0x229CB68);
+        reinterpret_cast<const unsigned char*>(g_executableBase),
+        BuildRva(D2A_diffuseMap_parameter_decl_pointer_229CB68));
     if (decl == nullptr) {
         return false;
     }
@@ -18505,7 +18562,7 @@ std::uint32_t ArkImageViewSrvFormat(const unsigned char* view) {
 // Works mid-level for a same-map reload or another map. Returns false on a
 // build it does not know. Valid slots are the game's; nothing is checked here.
 extern "C" __declspec(dllexport) bool D2RW_LoadGame(std::int32_t slot) {
-    if (g_layout != &kSteamLayout || slot < 0) {
+    if (g_d2Build == D2_BUILD_UNKNOWN || slot < 0) {
         return false;
     }
     AcquireSRWLockExclusive(&g_loadRequestLock);

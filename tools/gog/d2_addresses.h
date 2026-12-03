@@ -735,7 +735,7 @@ static const D2Addr D2A_arkSkinnedRenderModel_1B0D628 = { {0x1B0D628, 0x1E55008}
 static const D2Addr D2A_idRenderModelStatic_1B0DD88 = { {0x1B0DD88, 0x1E55208}, {0, 0}, {{0}, {0}}, {0, 0}, {0, 0}, "vtable" };
 // reinterpret_cast<const std::uint32_t*>(g_executableBase + 0x1B11318); | used by HighFPSFix as vtable-compare
 //   GOG: GOG address 0x26C4382 is not 8-aligned: not a vtable/table start, verify
-static const D2Addr D2A_Topology_table_1B11318 = { {0x1B11318, 0x26C4382}, {0, 0}, {{0}, {0}}, {0, 0}, {0, 0}, "data" };
+static const D2Addr D2A_Topology_table_1B11318 = { {0x1B11318, 0x1D8EA40}, {0, 0}, {{0}, {0}}, {0, 0}, {0, 0}, "data" };  // GOG fixed: lea rcx,[rip-0x32508D]; mov edi,[rcx+rax*4+0x1D8EA40]
 // const auto* topologies = reinterpret_cast<const std::uint32_t*>(g_executableBase + 0x1B14D08); | used by HighFPSFix as vtable-compare
 static const D2Addr D2A_Topology_table_1B14D08 = { {0x1B14D08, 0x1D8EB68}, {0, 0}, {{0}, {0}}, {0, 0}, {0, 0}, "data" };
 // r_hbao name string (implicit: target of the lea rdx disp32 inside kExpected; not a named constant) | used by Luma-Framework-rtao, Luma-rt-reflections as byte-check
@@ -819,7 +819,7 @@ static const D2Addr D2A_idCVarSystemLocal_object_31C0640 = { {0x31C0640, 0x24F69
 static const D2Addr D2A_ShadowIdListTls_constexpr_std_uintptr_t__32D14E0 = { {0x32D14E0, 0x357B940}, {0, 0}, {{0}, {0}}, {0, 0}, {0, 0}, "cvar+0x80" };
 // ret[6] != 0x00 || ret[7] != 0x74 || cmpTarget != g_executableBase + 0x32D4EEA) { | used by HighFPSFix as data-read
 //   GOG: no GOG address (unmapped: likely inlined or removed); feature must stay off on GOG
-static const D2Addr D2A_debug_flush_after_draw_flag_32D4EEA = { {0x32D4EEA, 0x0}, {0, 0}, {{0}, {0}}, {0, 0}, {0, 0}, "unmapped" };
+static const D2Addr D2A_debug_flush_after_draw_flag_32D4EEA = { {0x32D4EEA, 0x26C4382}, {0, 0}, {{0}, {0}}, {0, 0}, {0, 0}, "data" };  // GOG fixed: cmp byte [0x26C4382],dil in all 11 recorder pairs
 // kThrMode: r_schedulerThreadingMode int | used by frameprof as data-read
 static const D2Addr D2A_kThrMode_r_schedulerThreadingMode_int_32D52F8 = { {0x32D52F8, 0x357DC48}, {0, 0}, {{0}, {0}}, {0, 0}, {0, 0}, "data" };
 // idCVar r_hbao object (kHbaoCvar): int at +0x28 read each present (ReadGameHbao); passed as this to SetBool (en | used by AOMenu, Luma-Framework-rtao, Luma-rt-reflections as data-read
