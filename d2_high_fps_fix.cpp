@@ -4143,6 +4143,8 @@ TeleportLogCounters g_teleportCounters;
 std::atomic<int> g_teleportLogLines{0};
 constexpr int kTeleportLogLineLimit = 300;
 
+unsigned long long EntityTypeRva(const void* entity);
+
 // Game thread (Teleport_r entry). One writer per serial.
 void RecordTeleport(const void* entity, int depth) {
     const std::uint64_t serial = g_teleportSerial.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -4160,6 +4162,32 @@ void RecordTeleport(const void* entity, int depth) {
     if (depth == 0) {
         g_teleportCounters.rootTeleports.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+void LogTeleportCall(const void* entity, const float* position, int depth,
+                     std::uintptr_t caller) {
+    static std::atomic<int> lines{0};
+    if (lines.fetch_add(1, std::memory_order_relaxed) >= 40) {
+        return;
+    }
+    float before[3]{};
+    float target[3]{};
+    if (IsReadableMemory(static_cast<const unsigned char*>(entity) + 0x300, sizeof(before))) {
+        memcpy(before, static_cast<const unsigned char*>(entity) + 0x300, sizeof(before));
+    }
+    if (position != nullptr) {
+        memcpy(target, position, sizeof(target));
+    }
+    const double dx = target[0] - before[0];
+    const double dy = target[1] - before[1];
+    const double dz = target[2] - before[2];
+    Log("TeleportLog call: entity %p (type RVA 0x%llX), depth %d, moves %.1f, caller RVA 0x%llX, "
+        "serial %llu, thread %lu.",
+        entity, EntityTypeRva(entity), depth, std::sqrt(dx * dx + dy * dy + dz * dz),
+        static_cast<unsigned long long>(caller >= g_executableBase ? caller - g_executableBase
+                                                                   : 0),
+        static_cast<unsigned long long>(g_presentationSerial.load(std::memory_order_relaxed)),
+        static_cast<unsigned long>(GetCurrentThreadId()));
 }
 
 // True when `owner` was teleported after serial `since`; advances `since` to
@@ -4234,7 +4262,7 @@ void NoteTeleportCheck(int kind, const void* owner, const void* model, bool tele
         return;
     }
     Log("TeleportLog %s: %s; owner %p (type RVA 0x%llX) model %p, moved %.2f, turned %.1f deg, "
-        "scale x%.3f, serial %llu.",
+        "scale x%.3f (skeleton: joint count), serial %llu.",
         kNames[kind], verdict, owner, EntityTypeRva(owner), model, distance, angleDegrees,
         scaleRatio,
         static_cast<unsigned long long>(g_presentationSerial.load(std::memory_order_relaxed)));
@@ -4252,7 +4280,7 @@ void NoteWorldIntervalSnap(double interval, bool teleported) {
 void MaybeLogTeleportSummary(std::uint64_t serial) {
     static std::uint64_t lastSerial = 0;
     static std::uint64_t lastTeleports = ~0ULL;
-    if (!g_teleportLog || serial < lastSerial + 1200) {
+    if (!g_teleportLog || serial < lastSerial + 300) {
         return;
     }
     lastSerial = serial;
@@ -4319,6 +4347,27 @@ bool JointPalettesAreContinuous(const d2_pose::JointMatrix* previous,
         }
     }
     return true;
+}
+
+// TeleportLog: the largest joint translation and rotation change between two
+// palettes, to say which limit a discontinuity tripped.
+void MaxJointDelta(const d2_pose::JointMatrix* previous, const d2_pose::JointMatrix* current,
+                   std::size_t jointCount, double& translation, double& angleDegrees) {
+    translation = 0.0;
+    angleDegrees = 0.0;
+    for (std::size_t index = 0; index < jointCount; ++index) {
+        const double dx = static_cast<double>(current[index].values[3]) - previous[index].values[3];
+        const double dy = static_cast<double>(current[index].values[7]) - previous[index].values[7];
+        const double dz =
+            static_cast<double>(current[index].values[11]) - previous[index].values[11];
+        const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const d2_pose::Quaternion a = d2_pose::RotationToQuaternion(previous[index]);
+        const d2_pose::Quaternion b = d2_pose::RotationToQuaternion(current[index]);
+        const double dot = std::abs(a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z);
+        const double angle = 2.0 * std::acos(Clamp(dot, 0.0, 1.0)) * 180.0 / kPi;
+        translation = std::isfinite(distance) ? std::max(translation, distance) : 1.0e30;
+        angleDegrees = std::isfinite(angle) ? std::max(angleDegrees, angle) : 1.0e30;
+    }
 }
 
 std::size_t OwnerlessSkeletalHash(const void* renderModel,
@@ -4745,8 +4794,14 @@ bool PrepareSkeletalPose(
                     interval <= kMaximumSkeletalStateInterval * context.intervalScale) {
                     const bool jump = !JointPalettesAreContinuous(
                         track->currentPalette.data(), palette, jointCount);
-                    NoteTeleportCheck(1, track->owner, renderModel, teleported, jump, 0.0, 0.0,
-                                      1.0);
+                    double moved = 0.0;
+                    double turned = 0.0;
+                    if (jump || teleported) {
+                        MaxJointDelta(track->currentPalette.data(), palette, jointCount, moved,
+                                      turned);
+                    }
+                    NoteTeleportCheck(1, track->owner, renderModel, teleported, jump, moved,
+                                      turned, static_cast<double>(jointCount));
                 } else if (teleported) {
                     g_teleportCounters.teleportPairs[1].fetch_add(1, std::memory_order_relaxed);
                 }
@@ -9490,6 +9545,13 @@ std::vector<std::int32_t> g_testLoadSlots;
 std::size_t g_testLoadNext = 0;
 double g_testLoadIntervalSeconds = 45.0;
 LARGE_INTEGER g_testLoadLast{};
+// [Diagnostics] TestCommands=cmd;cmd and TestCommandIntervalSeconds=10: console
+// commands buffered one per interval (the first one interval after the first
+// flush), for diagnostics that need the game to do something (a teleport).
+std::vector<std::string> g_testCommands;
+std::size_t g_testCommandNext = 0;
+double g_testCommandIntervalSeconds = 10.0;
+LARGE_INTEGER g_testCommandLast{};
 
 void ReadTestLoadSettings() {
     wchar_t path[MAX_PATH]{};
@@ -9514,6 +9576,50 @@ void ReadTestLoadSettings() {
         Log("TestLoadSlots: %zu load(s), one every %.0f s.", g_testLoadSlots.size(),
             g_testLoadIntervalSeconds);
     }
+    wchar_t commands[1024]{};
+    GetPrivateProfileStringW(L"Diagnostics", L"TestCommands", L"", commands, 1024, path);
+    std::string current;
+    for (const wchar_t* cursor = commands;; ++cursor) {
+        if (*cursor == L';' || *cursor == L'\0') {
+            const std::size_t first = current.find_first_not_of(' ');
+            if (first != std::string::npos) {
+                g_testCommands.push_back(current.substr(first));
+            }
+            current.clear();
+            if (*cursor == L'\0') {
+                break;
+            }
+        } else if (*cursor >= 0x20 && *cursor < 0x7F) {
+            current.push_back(static_cast<char>(*cursor));
+        }
+    }
+    g_testCommandIntervalSeconds = std::max<UINT>(
+        2, GetPrivateProfileIntW(L"Diagnostics", L"TestCommandIntervalSeconds", 10, path));
+    if (!g_testCommands.empty()) {
+        Log("TestCommands: %zu command(s), one every %.0f s.", g_testCommands.size(),
+            g_testCommandIntervalSeconds);
+    }
+}
+
+// The next test command when its interval has passed, else empty.
+std::string DueTestCommand() {
+    if (g_testCommandNext >= g_testCommands.size()) {
+        return {};
+    }
+    LARGE_INTEGER now{};
+    LARGE_INTEGER frequency{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    if (g_testCommandLast.QuadPart == 0) {
+        g_testCommandLast = now;
+        return {};
+    }
+    if (static_cast<double>(now.QuadPart - g_testCommandLast.QuadPart) /
+            static_cast<double>(frequency.QuadPart) < g_testCommandIntervalSeconds) {
+        return {};
+    }
+    g_testCommandLast = now;
+    return g_testCommands[g_testCommandNext++];
 }
 
 void QueueDueTestLoad() {
@@ -9551,7 +9657,8 @@ void AppendQueuedLoadCommands() {
     AcquireSRWLockExclusive(&g_loadRequestLock);
     requests.swap(g_loadRequests);
     ReleaseSRWLockExclusive(&g_loadRequestLock);
-    if (requests.empty()) {
+    const std::string command = DueTestCommand();
+    if (requests.empty() && command.empty()) {
         return;
     }
     void* cmdSystem = nullptr;
@@ -9563,7 +9670,7 @@ void AppendQueuedLoadCommands() {
         reinterpret_cast<std::uintptr_t>(vtable[kCmdAppendTextSlot / sizeof(void*)]) !=
             g_executableBase + kSteamCmdAppendTextRva) {
         Log("D2RW_LoadGame: the command system did not match this build; %zu request(s) dropped.",
-            requests.size());
+            requests.size() + (command.empty() ? 0 : 1));
         return;
     }
     using AppendTextFn = void(__fastcall*)(void*, const char*);
@@ -9573,6 +9680,12 @@ void AppendQueuedLoadCommands() {
         snprintf(text, sizeof(text), "LoadGame %d\n", slot);
         append(cmdSystem, text);
         Log("D2RW_LoadGame: buffered \"LoadGame %d\" (thread %lu).", slot, GetCurrentThreadId());
+    }
+    if (!command.empty()) {
+        const std::string line = command + "\n";
+        append(cmdSystem, line.c_str());
+        Log("TestCommands: buffered \"%s\" (%zu of %zu).", command.c_str(), g_testCommandNext,
+            g_testCommands.size());
     }
 }
 
@@ -16210,6 +16323,8 @@ extern "C" void __fastcall HookTeleport(void* entity, const float* position, con
                                         bool flag, int depth) {
     if (g_teleportLog && entity != nullptr) {
         RecordTeleport(entity, depth);
+        LogTeleportCall(entity, position, depth,
+                        reinterpret_cast<std::uintptr_t>(_ReturnAddress()));
     }
     if (g_cameraCutLog && depth == 0 && entity != nullptr && position != nullptr && entity == ReadPlayerEntity()) {
         float target[3]{};
