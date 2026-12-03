@@ -546,6 +546,7 @@ bool InstallInlineHook(std::uintptr_t rva, const unsigned char* expected, std::s
                        const void* hook, void** original, const char* description);
 void TryInstallOverlayPresentHook();
 void UpdateForcedBloodEffect();
+void UpdateSlowMotionKey();
 void SyncFpsFixCvars();
 struct Transform;
 void NoteCameraOrigins(const Transform& raw, const Transform& output);
@@ -564,6 +565,15 @@ void NoteSimulationTime(double simulationTime);
 bool RunPauseMenuDevGuiAction();
 bool g_crashLog = false;
 std::atomic<bool> g_forceBloodEffect{false};
+// [Diagnostics] SlowMotionKey: a virtual-key code (5 = mouse X1, 6 = mouse X2)
+// that toggles the power wheel's time bend without the wheel; 0 disables it.
+int g_slowMotionKey = 0;
+// The wheel's bendTimeInfo: its decl (ui/gamelogic/state_powerwheel) sets none,
+// so the constructor defaults apply (0x4F4BF6): 5 %, no easing either way.
+float g_slowMotionWorldScale = 0.05f;
+float g_slowMotionUnbentScale = 0.05f;
+float g_slowMotionEaseIn = 0.0f;
+float g_slowMotionEaseOut = 0.0f;
 int g_devGuiScale = 0;
 bool g_autoContinueLoadScreen = false;
 bool g_autoAbSchedule = false;
@@ -1261,6 +1271,24 @@ void LoadConfiguration() {
         GetPrivateProfileIntW(L"Diagnostics", L"DevGuiScale", 0, path))));
     g_forceBloodEffect.store(GetPrivateProfileIntW(
         L"Diagnostics", L"ForceBloodEffect", 0, path) != 0, std::memory_order_relaxed);
+    g_slowMotionKey = static_cast<int>(
+        GetPrivateProfileIntW(L"Diagnostics", L"SlowMotionKey", 0, path)) & 0xFF;
+    {
+        const auto readFloat = [&](const wchar_t* key, float fallback) {
+            wchar_t text[32]{};
+            GetPrivateProfileStringW(L"Diagnostics", key, L"", text, 32, path);
+            wchar_t* end = nullptr;
+            const double value = wcstod(text, &end);
+            return end != text && std::isfinite(value) ? static_cast<float>(value) : fallback;
+        };
+        g_slowMotionWorldScale =
+            static_cast<float>(d2_pose::Clamp(readFloat(L"SlowMotionWorldScale", g_slowMotionWorldScale), 0.01, 1.0));
+        g_slowMotionUnbentScale =
+            static_cast<float>(d2_pose::Clamp(readFloat(L"SlowMotionUnbentScale", g_slowMotionUnbentScale), 0.01, 1.0));
+        g_slowMotionEaseIn = static_cast<float>(d2_pose::Clamp(readFloat(L"SlowMotionEaseIn", g_slowMotionEaseIn), 0.0, 5.0));
+        g_slowMotionEaseOut =
+            static_cast<float>(d2_pose::Clamp(readFloat(L"SlowMotionEaseOut", g_slowMotionEaseOut), 0.0, 5.0));
+    }
     g_autoContinueLoadScreen = GetPrivateProfileIntW(
         L"Diagnostics", L"AutoContinueLoadScreen", 0, path) != 0;
     if (g_autoContinueLoadScreen && !g_sourceLevelTransforms) {
@@ -4166,10 +4194,15 @@ void RecordTeleport(const void* entity, int depth) {
 
 void LogTeleportCall(const void* entity, const float* position, int depth,
                      std::uintptr_t caller) {
-    static std::atomic<int> lines{0};
-    if (lines.load(std::memory_order_relaxed) >= 40) {
+    static std::atomic<int> playerLines{0};
+    static std::atomic<int> otherLines{0};
+    const bool player = entity == ReadPlayerEntity();
+    // Spawn placement at a level start makes hundreds of calls before the
+    // first present: other entities are logged only once frames are shown.
+    if (!player && g_presentationSerial.load(std::memory_order_relaxed) == 0) {
         return;
     }
+    std::atomic<int>& lines = player ? playerLines : otherLines;
     float before[3]{};
     float target[3]{};
     if (IsReadableMemory(static_cast<const unsigned char*>(entity) + 0x300, sizeof(before))) {
@@ -4182,11 +4215,6 @@ void LogTeleportCall(const void* entity, const float* position, int depth,
     const double dy = target[1] - before[1];
     const double dz = target[2] - before[2];
     const double moved = std::sqrt(dx * dx + dy * dy + dz * dz);
-    // Spawn placement at level start makes many small calls: log the player's
-    // and real moves only.
-    if (entity != ReadPlayerEntity() && moved <= 1.0) {
-        return;
-    }
     if (lines.fetch_add(1, std::memory_order_relaxed) >= 40) {
         return;
     }
@@ -7412,6 +7440,7 @@ void ApplyPrediction(void* destination, const void* source) {
     TryStabilizeMouseSensitivity();
     TryInstallOverlayPresentHook();
     UpdateForcedBloodEffect();
+    UpdateSlowMotionKey();
     SyncFpsFixCvars();
     const bool f10IsDown = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
     const bool controlIsDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -16861,6 +16890,91 @@ void ToggleForcedBloodEffect() {
     g_forceBloodEffect.store(now, std::memory_order_relaxed);
     PlayToggleCue(now ? ToggleCue::On : ToggleCue::Off);
     Log("Alt+F10: ForceBloodEffect %s.", now ? "on" : "off");
+}
+
+// ---------------------------------------------------------------------------
+// SlowMotionKey (diagnostics): the power wheel's time bend without the wheel.
+// The wheel (arkGameLogicStatePowerwheel StartBendTime 0x4F7490 / StopBendTime
+// 0x4F7530) pushes a request on the time-scale manager at gameLocal+0x1F52E8
+// (0x80EB40: world and unbent scale, ease-in; lowest request wins) and pops it
+// (0x80EDE0, ease-out). The key does the same push and pop, so only time
+// slows: no UI, no player power-wheel state. Requests compose with the game's
+// own; only our id is ever popped. Steam only, game thread (camera hook).
+// See re-corpus notes/bend-time.md.
+// ---------------------------------------------------------------------------
+constexpr std::uintptr_t kSteamGameLocalPointerRva = 0x39A5290;
+constexpr std::size_t kGameLocalTimeScaleManagerOffset = 0x1F52E8;
+constexpr std::size_t kGameLocalLogicStateOffset = 0x1F7B90;
+constexpr std::uintptr_t kSteamTimeScalePushRva = 0x80EB40;
+constexpr std::uintptr_t kSteamTimeScalePopRva = 0x80EDE0;
+constexpr std::uintptr_t kSteamBendTimeAllowedRva = 0x6482E0;
+
+using TimeScalePushFn = void(__fastcall*)(void*, std::uint32_t*, void*, float, float, float,
+                                          std::uint8_t);
+using TimeScalePopFn = void(__fastcall*)(void*, std::uint32_t, void*, float);
+using BendTimeAllowedFn = bool(__fastcall*)(void*);
+
+bool g_slowMotionKeyWasDown = false;
+bool g_slowMotionRequested = false;
+std::uint32_t g_slowMotionRequestId = 0;
+const void* g_slowMotionGameLocal = nullptr;
+
+unsigned char* ReadGameLocal() {
+    unsigned char* gameLocal = nullptr;
+    memcpy(&gameLocal, reinterpret_cast<const void*>(g_executableBase + kSteamGameLocalPointerRva),
+           sizeof(gameLocal));
+    return gameLocal;
+}
+
+void UpdateSlowMotionKey() {
+    if (g_slowMotionKey == 0 || g_layout != &kSteamLayout) {
+        return;
+    }
+    unsigned char* gameLocal = ReadGameLocal();
+    if (g_slowMotionRequested && gameLocal != g_slowMotionGameLocal) {
+        // A load replaced the game (and its manager): our request went with it.
+        g_slowMotionRequested = false;
+        Log("SlowMotionKey: the game changed; request %u dropped with it.",
+            g_slowMotionRequestId);
+    }
+    const bool down = (GetAsyncKeyState(g_slowMotionKey) & 0x8000) != 0;
+    const bool pressed = down && !g_slowMotionKeyWasDown;
+    g_slowMotionKeyWasDown = down;
+    if (!pressed) {
+        return;
+    }
+    if (gameLocal == nullptr) {
+        PlayToggleCue(ToggleCue::Unavailable);
+        return;
+    }
+    void* manager = gameLocal + kGameLocalTimeScaleManagerOffset;
+    if (g_slowMotionRequested) {
+        reinterpret_cast<TimeScalePopFn>(g_executableBase + kSteamTimeScalePopRva)(
+            manager, g_slowMotionRequestId, nullptr, g_slowMotionEaseOut);
+        g_slowMotionRequested = false;
+        PlayToggleCue(ToggleCue::Off);
+        Log("SlowMotionKey: released time bend %u (ease-out %.2f s, thread %lu).",
+            g_slowMotionRequestId, g_slowMotionEaseOut, GetCurrentThreadId());
+        return;
+    }
+    // StartBendTime's own gate: false while a blocking game-logic state runs.
+    if (!reinterpret_cast<BendTimeAllowedFn>(g_executableBase + kSteamBendTimeAllowedRva)(
+            gameLocal + kGameLocalLogicStateOffset)) {
+        PlayToggleCue(ToggleCue::Unavailable);
+        Log("SlowMotionKey: the game does not allow a time bend now.");
+        return;
+    }
+    std::uint32_t id = 0;
+    reinterpret_cast<TimeScalePushFn>(g_executableBase + kSteamTimeScalePushRva)(
+        manager, &id, nullptr, g_slowMotionWorldScale, g_slowMotionUnbentScale,
+        g_slowMotionEaseIn, 0);
+    g_slowMotionRequestId = id;
+    g_slowMotionRequested = true;
+    g_slowMotionGameLocal = gameLocal;
+    PlayToggleCue(ToggleCue::On);
+    Log("SlowMotionKey: time bend %u on (world %.3f, unbent %.3f, ease-in %.2f s, thread %lu).",
+        id, g_slowMotionWorldScale, g_slowMotionUnbentScale, g_slowMotionEaseIn,
+        GetCurrentThreadId());
 }
 
 // Runs on the game thread (camera hook). Restarts the heavy camera blood at
