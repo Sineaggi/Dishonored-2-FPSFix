@@ -16552,10 +16552,12 @@ constexpr unsigned char kSteamSetTargetModeBytes[] = {
     0x48, 0x89, 0x6C, 0x24, 0x20, 0x44, 0x89, 0x44, 0x24, 0x18, 0x56, 0x48, 0x83, 0xEC, 0x20,
 };
 constexpr std::size_t kViewJustTeleportedOffset = 0xBCFC;
-// idGameLocal's managed-object (player) list. Steam only until the GOG offset is
-// confirmed (the GOG port notes disagree on it).
+// idGameLocal's managed-object (player) list: 0x3130B0 on Steam, 0x312FF8 on
+// GOG (-0xB8; GOG's inlined GetLocalPlayer reads it, re-corpus gog-port.md).
 std::size_t GameManagedObjectsOffset() {
-    return g_d2Build == D2_BUILD_STEAM ? 0x3130B0 : 0;
+    return g_d2Build == D2_BUILD_STEAM ? 0x3130B0
+         : g_d2Build == D2_BUILD_GOG   ? 0x312FF8
+                                       : 0;
 }
 constexpr std::size_t kEntityOriginOffset = 0x300;
 constexpr std::size_t kPlayerCameraCurrentModeOffset = 0x25200;
@@ -17148,21 +17150,39 @@ void ToggleForcedBloodEffect() {
 // (0x80EB40: world and unbent scale, ease-in; lowest request wins) and pops it
 // (0x80EDE0, ease-out). The key does the same push and pop, so only time
 // slows: no UI, no player power-wheel state. Requests compose with the game's
-// own; only our id is ever popped. Steam only, game thread (camera hook).
+// own; only our id is ever popped. Steam and GOG, game thread (camera hook).
 // See re-corpus notes/bend-time.md.
 // ---------------------------------------------------------------------------
 constexpr std::size_t kGameLocalTimeScaleManagerOffset = 0x1F52E8;
 constexpr std::size_t kGameLocalLogicStateOffset = 0x1F7B90;
 // Push 0x80EB40 / Pop 0x80EDE0 come from d2_addresses.h. StartBendTime's gate
-// 0x6482E0 is inlined on GOG, so the key stays Steam only until it is rebuilt.
-constexpr std::uintptr_t kSteamBendTimeAllowedRva = 0x6482E0;
+// (Steam 0x6482E0, inlined on GOG at 0x5DE804 with the same fields) is
+// evaluated here: allowed unless a blocking logic state is active.
+bool BendTimeAllowed(const unsigned char* gameLocal) {
+    const unsigned char* state = gameLocal + kGameLocalLogicStateOffset;
+    if (state[0] == 0) {
+        return true;
+    }
+    std::uint64_t pending = 0;
+    memcpy(&pending, state + 0x8, sizeof(pending));
+    if (pending == 0) {
+        return true;
+    }
+    const unsigned char* active = nullptr;
+    memcpy(&active, state + 0x10, sizeof(active));
+    if (active == nullptr || !IsReadableMemory(active + 0xB8, sizeof(std::int32_t))) {
+        return false;
+    }
+    std::int32_t blocking = 0;
+    memcpy(&blocking, active + 0xB8, sizeof(blocking));
+    return blocking == 0;
+}
 
 // Push(manager, &id, world, unbent, easeIn, flag); Pop(manager, id, easeOut), as
 // the wheel calls them (0x4F74C7): floats take their positional slots (xmm2/3).
 using TimeScalePushFn = void(__fastcall*)(void*, std::uint32_t*, float, float, float,
                                           std::uint8_t);
 using TimeScalePopFn = void(__fastcall*)(void*, std::uint32_t, float);
-using BendTimeAllowedFn = bool(__fastcall*)(void*);
 
 bool g_slowMotionKeyWasDown = false;
 bool g_slowMotionRequested = false;
@@ -17207,7 +17227,8 @@ void ReleaseSlowMotionBeforeWorldFree() {
 }
 
 void UpdateSlowMotionKey() {
-    if (g_slowMotionKey == 0 || g_d2Build != D2_BUILD_STEAM) {
+    if (g_slowMotionKey == 0 || !BuildHas(D2A_TimeScaleManager_Push_80EB40) ||
+        !BuildHas(D2A_TimeScaleManager_Pop_80EDE0)) {
         return;
     }
     unsigned char* gameLocal = ReadGameLocal();
@@ -17216,8 +17237,7 @@ void UpdateSlowMotionKey() {
         ReleaseSlowMotionRequest("game changed");
     }
     if (g_slowMotionRequested &&
-        !reinterpret_cast<BendTimeAllowedFn>(g_executableBase + kSteamBendTimeAllowedRva)(
-            gameLocal + kGameLocalLogicStateOffset)) {
+        !BendTimeAllowed(gameLocal)) {
         ReleaseSlowMotionRequest("the game stopped allowing time bends");
         PlayToggleCue(ToggleCue::Off);
     }
@@ -17252,8 +17272,7 @@ void UpdateSlowMotionKey() {
         return;
     }
     // StartBendTime's own gate: false while a blocking game-logic state runs.
-    if (!reinterpret_cast<BendTimeAllowedFn>(g_executableBase + kSteamBendTimeAllowedRva)(
-            gameLocal + kGameLocalLogicStateOffset)) {
+    if (!BendTimeAllowed(gameLocal)) {
         PlayToggleCue(ToggleCue::Unavailable);
         Log("SlowMotionKey: the game does not allow a time bend now.");
         return;
