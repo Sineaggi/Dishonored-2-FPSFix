@@ -11052,9 +11052,20 @@ struct RwPaletteSlot {
     bool histValid = false;
     bool histPair = false;
     bool worldModel = false;  // depth hack 0: WorldSkeletons applies
+    // Build-time palette for this frame (D2RW_ReadSkinPalette): evaluated at
+    // the flush for every skinned model from its own history, never written
+    // by the upload hook.
+    std::vector<d2_pose::JointMatrix> buildRows;
+    std::uint32_t buildFrame = 0xFFFFFFFFu;
+    std::uint8_t buildSource = 0;
 };
 std::vector<RwPaletteSlot> g_rwPaletteSlots;
+// Held exclusive by the flush while it (re)sizes slots and evaluates the
+// build-time palettes; shared by D2RW_ReadSkinPalette.
+SRWLOCK g_buildPaletteLock = SRWLOCK_INIT;
+std::uint32_t g_buildPaletteFrame = 0xFFFFFFFFu;  // frameIndex of the complete build-time set
 std::uint64_t g_rwPaletteEvaluated = 0;
+std::uint64_t g_rwPaletteBuildEvaluated = 0;  // build-time only (drawn-last-frame models)
 std::uint64_t g_rwPaletteHooked = 0;
 std::unique_ptr<std::atomic<std::uint64_t>[]> g_rwPaletteChecksums;  // per handle
 std::atomic<std::uint64_t> g_rwPaletteUploadMatches{0};
@@ -11069,11 +11080,13 @@ bool SkeletalExportInterpolationEnabled() {
 
 
 std::vector<std::uint32_t> g_rwPaletteUndrawn;
+std::vector<std::uint32_t> g_rwPaletteBuildOnly;  // left to the upload hook; build-time palette only
 PresentationContext g_rwPaletteContext{};
 bool g_rwPaletteContextValid = false;
 
 // Flush thread: checks the model, sizes its slot, and either leaves it to the
-// upload hook (drawn last frame) or queues it for EvaluateUndrawnPalette.
+// upload hook (drawn last frame; build-time palette only) or queues it as undrawn
+// (both evaluated by EvaluateBuildPalette).
 void BuildSkinPalette(std::uint32_t handle, void* model) {
     const auto* bytes = static_cast<const unsigned char*>(model);
     const std::uint32_t jointCount = ReadAt<std::uint32_t>(bytes, kSkinnedTrueJointCountOffset);
@@ -11102,6 +11115,7 @@ void BuildSkinPalette(std::uint32_t handle, void* model) {
         out.rows = slot.rows[0].values;
         out.frameIndex = g_rwSnapshot.frameIndex - 1;
         out.source = slot.state == 2 ? 2 : 1;
+        g_rwPaletteBuildOnly.push_back(handle);
         return;
     }
     if (!sameModel) {
@@ -11123,12 +11137,17 @@ void BuildSkinPalette(std::uint32_t handle, void* model) {
     g_rwPaletteUndrawn.push_back(handle);
 }
 
-// Any thread, one handle each (std::execution::par from the flush).
-void EvaluateUndrawnPalette(std::uint32_t handle) {
+// Any thread, one handle each (std::execution::par from the flush): this
+// frame's build-time palette into buildRows; for a model the upload hook will
+// not see (undrawn), it is also the exported palette (rows).
+void EvaluateBuildPalette(std::uint32_t handle, bool undrawn) {
     RwPaletteSlot& slot = g_rwPaletteSlots[handle];
     const auto* cpu = static_cast<const d2_pose::JointMatrix*>(slot.cpu);
     const std::uint32_t joints = slot.jointCount;
     const std::size_t padded = slot.padded;
+    if (slot.buildRows.size() != padded) {
+        slot.buildRows.resize(padded);
+    }
     bool interpolated = false;
     if (g_rwPaletteContextValid && slot.worldModel && g_interpolateWorldSkeletons &&
         RuntimeSkeletalInterpolationEnabled()) {
@@ -11170,7 +11189,7 @@ void EvaluateUndrawnPalette(std::uint32_t handle) {
                 Clamp((context.scaledTime - slot.histPrevTime) / pairInterval, kMinimumAlpha,
                       kMaximumAlpha);
             interpolated = d2_pose::InterpolateJointPalettes(
-                slot.histPrev.data(), slot.histCur.data(), joints, alpha, slot.rows.data(),
+                slot.histPrev.data(), slot.histCur.data(), joints, alpha, slot.buildRows.data(),
                 false);
             if (!interpolated) {
                 slot.histPair = false;
@@ -11181,11 +11200,16 @@ void EvaluateUndrawnPalette(std::uint32_t handle) {
     // not interpolating) is the CPU pose, as the upload would send it.
     const std::size_t fromCpu = interpolated ? joints : 0;
     if (padded > fromCpu) {
-        memcpy(slot.rows.data() + fromCpu, cpu + fromCpu,
+        memcpy(slot.buildRows.data() + fromCpu, cpu + fromCpu,
                (padded - fromCpu) * sizeof(d2_pose::JointMatrix));
     }
-    slot.state = interpolated ? 1 : 2;
-    g_rwSkinPalettes[handle].source = interpolated ? 1 : 2;
+    slot.buildFrame = g_rwSnapshot.frameIndex;
+    slot.buildSource = interpolated ? 1 : 2;
+    if (undrawn) {
+        memcpy(slot.rows.data(), slot.buildRows.data(), padded * sizeof(d2_pose::JointMatrix));
+        slot.state = interpolated ? 1 : 2;
+        g_rwSkinPalettes[handle].source = interpolated ? 1 : 2;
+    }
 }
 
 // Render jobs, after this frame's flush: the palette the upload hook just
@@ -12157,6 +12181,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwSkinPalettes.resize(g_rwModels.size());
     D2_ZONE_BEGIN(zPalettes, "export: skinned palettes");
     g_rwPaletteUndrawn.clear();
+    g_rwPaletteBuildOnly.clear();
+    AcquireSRWLockExclusive(&g_buildPaletteLock);
+    g_buildPaletteFrame = 0xFFFFFFFFu;
     g_rwPaletteContextValid = ReadPresentationContext(g_rwPaletteContext);
     for (std::uint32_t handle : g_rwSkinnedHandles) {
         D2RWModel& entry = g_rwModels[handle];
@@ -12168,7 +12195,12 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwPaletteEvaluated += g_rwPaletteUndrawn.size();
     const std::uint64_t paletteParallelStart = ReadPerformanceCounter();
     std::for_each(std::execution::par, g_rwPaletteUndrawn.begin(), g_rwPaletteUndrawn.end(),
-                  [](std::uint32_t handle) { EvaluateUndrawnPalette(handle); });
+                  [](std::uint32_t handle) { EvaluateBuildPalette(handle, true); });
+    std::for_each(std::execution::par, g_rwPaletteBuildOnly.begin(), g_rwPaletteBuildOnly.end(),
+                  [](std::uint32_t handle) { EvaluateBuildPalette(handle, false); });
+    g_rwPaletteBuildEvaluated += g_rwPaletteBuildOnly.size();
+    g_buildPaletteFrame = g_rwSnapshot.frameIndex;
+    ReleaseSRWLockExclusive(&g_buildPaletteLock);
     D2_ZONE_END(zPalettes);
     const std::uint64_t phaseSkinned = ReadPerformanceCounter();
     D2_ZONE_END(zSkinned);
@@ -12282,11 +12314,13 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     "prep (serial) %.3f, off-screen evaluation (parallel) %.3f.",
                     t[6] * toMs, t[7] * toMs, t[8] * toMs);
                 Log("RenderWorldExport palettes: last second %llu evaluated off screen "
-                    "(parallel), %llu left to the upload hook; skinned walks %llu, "
+                    "(parallel), %llu left to the upload hook (%llu build-time palettes for "
+                    "them); skinned walks %llu, "
                     "skipped (not committed, cloth unchanged) %llu; skip checks %llu, "
                     "mismatches %llu (since start).",
                     static_cast<unsigned long long>(g_rwPaletteEvaluated),
                     static_cast<unsigned long long>(g_rwPaletteHooked),
+                    static_cast<unsigned long long>(g_rwPaletteBuildEvaluated),
                     static_cast<unsigned long long>(g_rwSkinWalks),
                     static_cast<unsigned long long>(g_rwSkinWalkSkips),
                     static_cast<unsigned long long>(g_rwSkinSkipChecks),
@@ -12554,6 +12588,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             g_rwStats = {};
             g_rwPaletteEvaluated = 0;
             g_rwPaletteHooked = 0;
+            g_rwPaletteBuildEvaluated = 0;
             g_rwSkinWalks = 0;
             g_rwSkinWalkSkips = 0;
             g_rwStats.lastLog = buildEnd;
@@ -17208,6 +17243,46 @@ extern "C" __declspec(dllexport) bool D2RW_CurrentPass(void* out, std::uint32_t 
     }
     memcpy(out, &t_pass, std::min<std::size_t>(size, sizeof(D2RWPass)));
     return true;
+}
+
+// This frame's build-time skin palette for a skinned model (evaluated at
+// the flush for every skinned model, never touched by the upload hook):
+// copies min(maxJoints, padded) idJointMat rows (12 floats each) and returns
+// true only if the complete set for `frameIndex` (D2RWSnapshot::frameIndex)
+// is current and holds this model. source: 1 interpolated, 2 CPU pose.
+extern "C" __declspec(dllexport) bool D2RW_ReadSkinPalette(const void* model, std::uint32_t frameIndex,
+                                                          float* outRows, std::uint32_t maxJoints,
+                                                          std::uint32_t* paddedJointCount,
+                                                          std::uint8_t* source) {
+    if (model == nullptr) {
+        return false;
+    }
+    AcquireSRWLockShared(&g_buildPaletteLock);
+    bool ok = false;
+    if (g_buildPaletteFrame == frameIndex) {
+        std::uint16_t handle = 0;
+        memcpy(&handle, static_cast<const unsigned char*>(model) + kRenderModelHandleOffset,
+               sizeof(handle));
+        if (handle < g_rwPaletteSlots.size()) {
+            const RwPaletteSlot& slot = g_rwPaletteSlots[handle];
+            if (slot.state != 0 && slot.model == model && slot.buildFrame == frameIndex &&
+                slot.buildRows.size() == slot.padded) {
+                if (outRows != nullptr) {
+                    const std::uint32_t count = std::min(maxJoints, slot.padded);
+                    memcpy(outRows, slot.buildRows.data(), count * sizeof(d2_pose::JointMatrix));
+                }
+                if (paddedJointCount != nullptr) {
+                    *paddedJointCount = slot.padded;
+                }
+                if (source != nullptr) {
+                    *source = slot.buildSource;
+                }
+                ok = true;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_buildPaletteLock);
+    return ok;
 }
 
 // A global parameter index (D2RWViewParms::envIndex, material blocks) -> its
