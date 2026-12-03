@@ -10427,6 +10427,8 @@ std::uintptr_t MainViewSetupReturnRva() {
 // Only the main view's setup (called from 0x351780 on the main thread) is
 // copied; the backend calls it again ~65 times a frame from job threads
 // (0x2C5E60), which are passed straight through.
+void UpdateStaticLodView(const unsigned char* viewDef);
+
 extern "C" std::uint64_t __fastcall HookViewParmSetup(void* context, void* viewDef, void* c, void* d) {
     if (reinterpret_cast<std::uintptr_t>(_ReturnAddress()) ==
             g_executableBase + MainViewSetupReturnRva() &&
@@ -10478,6 +10480,9 @@ extern "C" std::uint64_t __fastcall HookViewParmSetup(void* context, void* viewD
         ++g_viewSetups;
         ++g_viewSetupsSinceFlush;
         D2_ZONE_END(zView);
+        const std::uint64_t result = g_originalViewParmSetup(context, viewDef, c, d);
+        UpdateStaticLodView(static_cast<const unsigned char*>(viewDef));
+        return result;
     }
     return g_originalViewParmSetup(context, viewDef, c, d);
 }
@@ -13777,6 +13782,8 @@ std::vector<D2RWStaticStream> g_staticStreams;
 void* g_staticWorldModelSeen = nullptr;
 std::uint32_t g_staticWorldGenerationSeen = 0;
 
+void BuildStaticLodExport(const D2RWStaticWorld& world);
+
 // Flush thread, after the snapshot is built for the game's own world.
 void BuildStaticWorldExport(void* world) {
     if (g_d2Build == D2_BUILD_UNKNOWN ||
@@ -13981,6 +13988,153 @@ void BuildStaticWorldExport(void* world) {
     g_staticWorld = next;
     MemoryBarrier();
     g_staticWorld.sequence = g_staticWorld.sequence + 1;  // even: stable
+    BuildStaticLodExport(g_staticWorld);
+}
+
+// ---------------------------------------------------------------------------
+// Static world LOD ranges (D2RW_GetStaticLod v1; re-corpus notes/static-lod.md,
+// copy in tools/gog/static-lod/). A static LOD is its own instance in its own
+// Umbra object; the Umbra query drops objects whose tome distance record is
+// out of range: in range iff near2 <= D < far2, D = |clamp(cam, min, max) -
+// cam|^2 * scale^2. objects are the tome's own records (valid for the world
+// generation), instanceObject maps static instance -> Umbra object (from
+// arkStaticWorldModel+0x408), scale/camera are the main view's, per frame.
+// ---------------------------------------------------------------------------
+struct D2RWStaticLodObject {
+    float boxMin[3];
+    float near2;   // squared, unscaled
+    float boxMax[3];
+    float far2;    // squared, unscaled; +inf or FLT_MAX = no far limit
+};
+static_assert(sizeof(D2RWStaticLodObject) == 32, "D2RWStaticLodObject layout");
+struct D2RWStaticLod {
+    std::uint32_t version;          // 1
+    std::uint32_t worldGeneration;  // = D2RWStaticWorld::worldGeneration
+    std::uint32_t objectCount;      // [tome+0x40]; 0 = no ranges (every instance in range)
+    std::uint32_t instanceCount;    // = D2RWStaticWorld::instanceCount
+    const D2RWStaticLodObject* objects;   // [objectCount]
+    const std::uint32_t* instanceObject;  // [instanceCount], 0xFFFFFFFF = none
+    volatile std::uint32_t sequence;      // odd while being written
+    float scale;                    // main view LOD scale (param+0x38), 1 when unknown
+    float camera[3];                // main view Umbra reference point
+};
+static_assert(sizeof(D2RWStaticLod) == 56, "D2RWStaticLod layout");
+constexpr std::uint32_t kStaticLodVersion = 1;
+constexpr std::size_t kWorldTomeOffset = 0x20530;
+
+D2RWStaticLod g_staticLod{0, 0, 0, 0, nullptr, nullptr, 0, 1.0f, {0.0f, 0.0f, 0.0f}};
+std::vector<std::uint32_t> g_staticLodInstanceObject;
+std::atomic<std::uint64_t> g_staticLodViews{0};
+
+// Main thread, after the main view's parameter setup (RenderSingleView then
+// computes the same scale at Steam 0x3522A6 / GOG 0x3E78C4).
+void UpdateStaticLodView(const unsigned char* view) {
+    if (view == nullptr || g_executableBase == 0) {
+        return;
+    }
+    float scale = 1.0f;
+    float camera[3]{};
+    __try {
+        const auto* exe = reinterpret_cast<const unsigned char*>(g_executableBase);
+        const float fovDegrees = ReadAt<float>(exe, BuildRva(D2A_kFov_fov_float_39A40CC));
+        const float degToRad = ReadAt<float>(exe, BuildRva(D2A_kFovK_fov_const_1AD188C));
+        const float zoom = ReadAt<float>(exe, BuildRva(D2A_kLodZoom_lod_zoom_float_32FBF4C));
+        const float epsilon = ReadAt<float>(exe, BuildRva(D2A_kEps_epsilon_const_1AE8A78));
+        float lod = ReadAt<float>(view, 0x3A6C) / (fovDegrees * degToRad);
+        lod = lod < 1.0f ? lod : 1.0f;  // minss: NaN gives 1
+        lod = lod * zoom;
+        if (fabsf(lod - 1.0f) < epsilon) {
+            lod = 1.0f;
+        }
+        scale = lod;
+        for (int axis = 0; axis < 3; ++axis) {
+            camera[axis] = ReadAt<float>(view, 0x749C + 0x10 * static_cast<std::size_t>(axis)) +
+                           ReadAt<float>(view, 0x3B14 + 4 * static_cast<std::size_t>(axis));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    g_staticLod.sequence = g_staticLod.sequence + 1;  // odd: writing
+    MemoryBarrier();
+    g_staticLod.scale = scale;
+    memcpy(g_staticLod.camera, camera, sizeof(camera));
+    MemoryBarrier();
+    g_staticLod.sequence = g_staticLod.sequence + 1;  // even: stable
+    g_staticLodViews.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Reads the tome and model+0x408; no C++ objects here (SEH).
+bool ReadStaticLodTables(const unsigned char* world, const unsigned char* worldModel,
+                         std::uint32_t instanceCount, std::uint32_t* instanceObject,
+                         const D2RWStaticLodObject** objects, std::uint32_t* objectCount,
+                         std::uint32_t* mapped) {
+    *objects = nullptr;
+    *objectCount = 0;
+    *mapped = 0;
+    __try {
+        const auto* tome = ReadAt<const unsigned char*>(world, kWorldTomeOffset);
+        if (tome == nullptr) {
+            return true;
+        }
+        const std::uint32_t recordOffset = ReadAt<std::uint32_t>(tome, 0x48);
+        const std::int32_t count = ReadAt<std::int32_t>(tome, 0x40);
+        if (recordOffset == 0 || count <= 0) {
+            return true;
+        }
+        const auto* elements = ReadAt<const unsigned char*>(worldModel, 0x408);
+        const std::uint32_t elementCount = ReadAt<std::uint32_t>(worldModel, 0x410) & 0xFFFFFF;
+        const std::uint32_t objectTotal = static_cast<std::uint32_t>(count);
+        for (std::uint32_t object = 0; elements != nullptr && object < elementCount &&
+                                       object < objectTotal; ++object) {
+            const unsigned char* element = elements + 0x20 * static_cast<std::size_t>(object);
+            const auto* ids = ReadAt<const std::int32_t*>(element, 0);
+            const std::uint32_t n = ReadAt<std::uint32_t>(element, 8) & 0xFFFFFF;
+            for (std::uint32_t k = 0; ids != nullptr && k < n; ++k) {
+                const std::int32_t id = ids[k];
+                if (id >= 0 && static_cast<std::uint32_t>(id) < instanceCount) {
+                    instanceObject[id] = object;
+                    ++*mapped;
+                }
+            }
+        }
+        *objects = reinterpret_cast<const D2RWStaticLodObject*>(tome + recordOffset);
+        *objectCount = objectTotal;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Main thread, with the static world (same generation and lifetime).
+void BuildStaticLodExport(const D2RWStaticWorld& world) {
+    g_staticLodInstanceObject.assign(world.instanceCount, 0xFFFFFFFFu);
+    const D2RWStaticLodObject* objects = nullptr;
+    std::uint32_t objectCount = 0;
+    std::uint32_t mapped = 0;
+    bool ok = world.world != nullptr && world.worldModel != nullptr &&
+              ReadStaticLodTables(static_cast<const unsigned char*>(world.world),
+                                  static_cast<const unsigned char*>(world.worldModel),
+                                  world.instanceCount, g_staticLodInstanceObject.data(), &objects,
+                                  &objectCount, &mapped);
+    if (!ok) {
+        std::fill(g_staticLodInstanceObject.begin(), g_staticLodInstanceObject.end(), 0xFFFFFFFFu);
+        objects = nullptr;
+        objectCount = 0;
+    }
+    g_staticLod.sequence = g_staticLod.sequence + 1;  // odd: writing
+    MemoryBarrier();
+    g_staticLod.version = kStaticLodVersion;
+    g_staticLod.worldGeneration = world.worldGeneration;
+    g_staticLod.objectCount = objectCount;
+    g_staticLod.instanceCount = world.instanceCount;
+    g_staticLod.objects = objects;
+    g_staticLod.instanceObject = g_staticLodInstanceObject.data();
+    MemoryBarrier();
+    g_staticLod.sequence = g_staticLod.sequence + 1;  // even: stable
+    Log("RenderWorldExport static LOD: generation %u, %u Umbra objects with ranges, %u of %u "
+        "instances mapped%s.",
+        world.worldGeneration, objectCount, mapped, world.instanceCount,
+        ok ? "" : " (read fault: exported as no ranges)");
 }
 
 const D2RWStaticWorld* GetStaticWorld(std::uint32_t wantVersion) {
@@ -18555,6 +18709,16 @@ extern "C" __declspec(dllexport) const void* D2RW_GetSnapshot(std::uint32_t want
 
 extern "C" __declspec(dllexport) const void* D2RW_GetStaticWorld(std::uint32_t wantVersion) {
     return GetStaticWorld(wantVersion);
+}
+
+// Static LOD ranges (D2RWStaticLod v1); built with the static world, so the
+// first call also requests it. Null on a version mismatch or before the first
+// static world.
+extern "C" __declspec(dllexport) const void* D2RW_GetStaticLod(std::uint32_t wantVersion) {
+    if (wantVersion != kStaticLodVersion || GetStaticWorld(kStaticWorldVersion) == nullptr) {
+        return nullptr;
+    }
+    return g_staticLod.version == kStaticLodVersion ? &g_staticLod : nullptr;
 }
 
 // A material's parameter value (16 bytes, e.g. vegetanim/leafamplitude 972)
