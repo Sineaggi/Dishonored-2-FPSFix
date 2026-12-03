@@ -11337,6 +11337,7 @@ void ForgetRenderWorldExportModels(const std::vector<void*>& freedSorted) {
 }
 
 void BuildStaticWorldExport(void* world);
+void CollectStaticWorldMaterials(std::unordered_set<const void*>& materials);
 const void* StaticWorldInstanceBuffer();
 
 // The ID3D11Buffer vtable, learned from the static world's instance buffer.
@@ -12426,6 +12427,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                             materials.insert(surface.material);
                         }
                     }
+                    // Static world materials too (the RT side reads both).
+                    CollectStaticWorldMaterials(materials);
                     std::uint32_t resolved = 0, defaults = 0, alphaTest = 0, noSrv = 0, noResource = 0;
                     std::uint32_t noImage = 0, noFormat = 0, srvNoResource = 0;
                     std::uint32_t formatChecked = 0, formatMismatch = 0;
@@ -12707,6 +12710,13 @@ std::atomic<bool> g_staticWorldRequested{false};
 D2RWStaticWorld g_staticWorld{};
 const void* StaticWorldInstanceBuffer() { return g_staticWorld.instanceBuffer; }
 std::vector<D2RWStaticDraw> g_staticDraws;
+void CollectStaticWorldMaterials(std::unordered_set<const void*>& materials) {
+    for (const D2RWStaticDraw& draw : g_staticDraws) {
+        if (draw.material != nullptr) {
+            materials.insert(draw.material);
+        }
+    }
+}
 
 // Export log, once per static world: the parameter blocks of a few wind
 // materials (needsWind), to name the vegetation inputs the shaders read.
