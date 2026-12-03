@@ -14519,7 +14519,7 @@ void LogOffsetCheck(std::uint64_t flushes) {
     const unsigned char* shiftedOwner = nullptr;
     memcpy(&shiftedOwner, manager - 0xB8 + kGameLogicOwnerOffset, sizeof(shiftedOwner));
     const GameLogicStackSnapshot stack = ReadGameLogicStack();
-    const unsigned char* state = game + kGameLocalLogicStateOffset;
+    const unsigned char* state = game + 0x1F7B90;  // kGameLocalLogicStateOffset (declared later)
     std::uint64_t pending = 0;
     const void* active = nullptr;
     memcpy(&pending, state + 0x8, sizeof(pending));
