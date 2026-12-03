@@ -10040,8 +10040,11 @@ struct D2RWDrawOwner {
     // into instanceBufferIndex. Valid during the draw callback only; null when
     // unknown.
     const std::uint32_t* instanceIds;
-    std::uint32_t staticPass;     // kind 2: 0 worldOpaque, 1 worldOpaqueWind, 2 worldDecal
-    std::uint32_t reserved;
+    std::uint32_t staticPass;     // kind 2: 0 worldOpaque, 1 worldOpaqueWind, 2 worldDecal,
+                                  // 3 sun shadow (0x2A3C70), 4-6 local-light shadow
+                                  // (0x2A3080 / 0x2A2490 / 0x2A4850)
+    std::uint16_t view;           // 0 main view, 1 sun shadow cascade, 2 local-light shadow
+    std::uint16_t viewIndex;      // view 1: cascade; view 2: local-light shadow slot
 };
 static_assert(sizeof(D2RWDrawOwner) == 64, "D2RWDrawOwner layout");
 constexpr std::size_t kD2RWDrawOwnerV1Size = 48;
@@ -10078,7 +10081,8 @@ void SetModelDrawOwner(const void* drawSurface) {
     owner.instanceCount = 0;
     owner.instanceIds = nullptr;
     owner.staticPass = 0;
-    owner.reserved = 0;
+    owner.view = 0;
+    owner.viewIndex = 0;
     t_drawOwnerSet = true;
     g_drawOwnerSets.fetch_add(1, std::memory_order_relaxed);
 }
@@ -10231,7 +10235,8 @@ void SetStaticDrawOwnerUnguarded(const unsigned char* frame, const StaticDrawSit
     owner.instanceCount = ReadAt<std::uint32_t>(frame, site.countOffset);
     owner.instanceIds = nullptr;
     owner.staticPass = pass;
-    owner.reserved = 0;
+    owner.view = 0;
+    owner.viewIndex = 0;
     if (item != nullptr) {
         owner.firstInstance =
             ReadAt<std::uint16_t>(item, 4) + ReadAt<std::uint32_t>(frame, site.baseOffset);
@@ -10390,6 +10395,362 @@ void InstallStaticDrawOwnerHooks() {
     for (std::uint32_t pass = 0; pass < kStaticDrawSiteCount; ++pass) {
         InstallStaticDrawSite(pass);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Shadow-map draw owners (re-corpus notes/shadow-draws.md).
+//
+// SHADOWS_WORLD/SHADOWS_DYNAMIC jobs jmp to 0x32D4B0(job, dyn); the job's
+// slot [job+0xF8] picks the view: slot < sun cascade count (u32
+// exe+0x397A2F8) is sun cascade `slot`, else local-light slot
+// `slot - cascades`. A C++ wrapper on 0x32D4B0 stashes that per thread for
+// the job's duration; every shadow draw of the job runs inside it on the
+// same thread.
+//
+// Dynamic and skinned casters: 0x328C60 and 0x329120 loop over 0x30-byte
+// caster records (COLLECT_DYNAMIC_CASTERS 0x330020) at rsi+rbx and call
+// 0x2BB550 once per record (E8 at 0x329079 / 0x3294B7). Record +0 is the
+// model surface entry (0x2BB550's r8), +8 is model+0x20. The call is
+// retargeted to a set stub that tail-jumps to 0x2BB550, so 0x2BB550 returns
+// straight into the exe; the return site (mov rdx,[rbx+rsi+18h], 5 bytes)
+// jumps to a clear stub that replays it.
+//
+// Static world: 0x2A3C70 (sun) and 0x2A3080 / 0x2A2490 / 0x2A4850 (local
+// lights) draw one DrawIndexedInstanced per batch (call [rax+0A0h] at the
+// site, rcx/rdx/r8/r9/rax live). Batch cursor r12: entry i32 [r12-0Eh],
+// first u32 [r12-0Ah], end u32 [r12-6]; count = end - first; model r13;
+// instanceBufferOffset = [rbp+10h] (0: +0x178 is zeroed before the upload)
+// + first. The uploaded ids are the thread's scratch idList
+// TlsGetValue(*(u32*)(exe+0x32D14E0)) (data +0, count +8 & 0xFFFFFF, u32),
+// read from the TEB so LastError is untouched. The site jumps to a stub that
+// sets the owner and issues the draw as push [return]; jmp [rax+0A0h]; the
+// return site (cmp byte [rip+x],0, 7 bytes; je follows) jumps to a stub
+// that clears the owner and replays the cmp with its absolute address.
+// ---------------------------------------------------------------------------
+constexpr std::uintptr_t kSteamShadowJobRva = 0x32D4B0;
+constexpr unsigned char kSteamShadowJobBytes[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x60, 0x48, 0x8B, 0x41, 0x70, 0x48, 0x8B, 0xD9, 0x48, 0x85, 0xC0};
+constexpr std::uintptr_t kSteamShadowCascadeCountRva = 0x397A2F8;
+constexpr std::uintptr_t kSteamShadowIdListTlsRva = 0x32D14E0;
+constexpr std::uintptr_t kSteamShadowDrawRva = 0x2BB550;
+
+thread_local std::uint16_t t_shadowView = 0;       // 0 none, 1 sun cascade, 2 local light
+thread_local std::uint16_t t_shadowViewIndex = 0;
+
+using ShadowJobFn = std::uint64_t(__fastcall*)(void*, std::uint64_t);
+ShadowJobFn g_originalShadowJob = nullptr;
+std::atomic<std::uint64_t> g_shadowJobs{0};
+
+extern "C" std::uint64_t __fastcall HookShadowJob(void* job, std::uint64_t dynamic) {
+    std::uint16_t view = 0;
+    std::uint16_t index = 0;
+    __try {
+        const std::uint32_t slot = ReadAt<std::uint32_t>(static_cast<const unsigned char*>(job), 0xF8);
+        const std::uint32_t cascades = ReadAt<std::uint32_t>(
+            reinterpret_cast<const unsigned char*>(g_executableBase), kSteamShadowCascadeCountRva);
+        view = slot < cascades ? 1 : 2;
+        index = static_cast<std::uint16_t>(slot < cascades ? slot : slot - cascades);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        view = 0;
+    }
+    t_shadowView = view;
+    t_shadowViewIndex = index;
+    g_shadowJobs.fetch_add(1, std::memory_order_relaxed);
+    const std::uint64_t result = g_originalShadowJob(job, dynamic);
+    t_shadowView = 0;
+    t_shadowViewIndex = 0;
+    return result;
+}
+
+std::atomic<std::uint64_t> g_shadowOwnerSets[2]{};  // [0] dynamic casters, [1] static batches
+std::atomic<std::uint64_t> g_shadowOwnerNoView{0};
+std::atomic<std::uint64_t> g_shadowOwnerNoIds{0};
+std::atomic<std::uint64_t> g_shadowOwnerNoModel{0};
+
+void SetShadowView(D2RWDrawOwner& owner) {
+    owner.view = t_shadowView;
+    owner.viewIndex = t_shadowViewIndex;
+    if (owner.view == 0) {
+        g_shadowOwnerNoView.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+extern "C" void __fastcall SetShadowCasterOwner(const unsigned char* record) {
+    __try {
+        D2RWDrawOwner& owner = t_drawOwner;
+        const unsigned char* surface = ReadAt<const unsigned char*>(record, 0);
+        const unsigned char* model20 = ReadAt<const unsigned char*>(record, 8);
+        const unsigned char* model = model20 != nullptr ? model20 - 0x20 : nullptr;
+        owner.version = 2;
+        owner.kind = 1;
+        owner.model = model;
+        owner.drawSurface = surface;
+        owner.handle = model != nullptr ? ReadAt<std::uint16_t>(model, kRenderModelHandleOffset) : 0;
+        owner.flushSerial = g_drawSerial.load(std::memory_order_relaxed);
+        owner.viewSerial = 0;
+        owner.entry = 0;
+        owner.firstInstance = 0;
+        owner.instanceCount = 0;
+        owner.instanceIds = nullptr;
+        owner.staticPass = 0;
+        SetShadowView(owner);
+        if (model == nullptr) {
+            g_shadowOwnerNoModel.fetch_add(1, std::memory_order_relaxed);
+        }
+        t_drawOwnerSet = true;
+        g_shadowOwnerSets[0].fetch_add(1, std::memory_order_relaxed);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        t_drawOwnerSet = false;
+    }
+}
+
+const unsigned char* ThreadTlsValue(std::uint32_t index) {
+    // TEB TlsSlots (+0x1480, 64 entries) / TlsExpansionSlots (+0x1780).
+    const auto* teb = reinterpret_cast<const unsigned char*>(NtCurrentTeb());
+    if (index < 64) {
+        return ReadAt<const unsigned char*>(teb, 0x1480 + 8 * static_cast<std::size_t>(index));
+    }
+    const auto* expansion = ReadAt<const unsigned char* const*>(teb, 0x1780);
+    return expansion != nullptr && index < 64 + 1024 ? expansion[index - 64] : nullptr;
+}
+
+extern "C" void __fastcall SetShadowStaticOwner(const unsigned char* frame, const unsigned char* cursor,
+                                                const void* model, std::uint32_t pass) {
+    __try {
+        D2RWDrawOwner& owner = t_drawOwner;
+        const std::uint32_t first = ReadAt<std::uint32_t>(cursor - 0xA, 0);
+        const std::uint32_t end = ReadAt<std::uint32_t>(cursor - 6, 0);
+        owner.version = 2;
+        owner.kind = 2;
+        owner.model = model;
+        owner.drawSurface = cursor;
+        owner.handle = 0;
+        owner.flushSerial = g_drawSerial.load(std::memory_order_relaxed);
+        owner.viewSerial = 0;
+        owner.entry = static_cast<std::uint32_t>(ReadAt<std::int32_t>(cursor - 0xE, 0));
+        owner.instanceCount = end - first;
+        owner.firstInstance = ReadAt<std::uint32_t>(frame, 0x10) + first;
+        owner.instanceIds = nullptr;
+        owner.staticPass = pass;
+        SetShadowView(owner);
+        const std::uint32_t tlsIndex = ReadAt<std::uint32_t>(
+            reinterpret_cast<const unsigned char*>(g_executableBase), kSteamShadowIdListTlsRva);
+        const unsigned char* list = ThreadTlsValue(tlsIndex);
+        const auto* ids = list != nullptr ? ReadAt<const std::uint32_t*>(list, 0) : nullptr;
+        const std::uint32_t idCount = list != nullptr ? ReadAt<std::uint32_t>(list, 8) & 0xFFFFFF : 0;
+        if (ids != nullptr && owner.firstInstance + owner.instanceCount <= idCount) {
+            owner.instanceIds = ids + owner.firstInstance;
+        } else {
+            g_shadowOwnerNoIds.fetch_add(1, std::memory_order_relaxed);
+        }
+        t_drawOwnerSet = true;
+        g_shadowOwnerSets[1].fetch_add(1, std::memory_order_relaxed);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        t_drawOwnerSet = false;
+    }
+}
+
+struct StubBuilder {
+    std::vector<unsigned char> code;
+    std::vector<std::pair<std::size_t, std::size_t>> fixups;  // (disp32 position, slot)
+    void emit(std::initializer_list<unsigned char> bytes) { code.insert(code.end(), bytes); }
+    void emitImm32(std::uint32_t value) {
+        for (int i = 0; i < 4; ++i) {
+            code.push_back(static_cast<unsigned char>(value >> (8 * i)));
+        }
+    }
+    void emitImm64(std::uint64_t value) {
+        for (int i = 0; i < 8; ++i) {
+            code.push_back(static_cast<unsigned char>(value >> (8 * i)));
+        }
+    }
+    void emitRip(std::initializer_list<unsigned char> opcode, std::size_t slot) {
+        emit(opcode);
+        fixups.emplace_back(code.size(), slot);
+        emitImm32(0);
+    }
+    // Writes code then 8-byte slots; returns the stub or nullptr.
+    unsigned char* Commit(std::uintptr_t nearAddress, const std::uintptr_t* slots, std::size_t slotCount) {
+        const std::size_t slotBase = AlignUp(code.size(), 8);
+        if (slotBase + 8 * slotCount > 0x1000) {
+            return nullptr;
+        }
+        for (const auto& [at, slot] : fixups) {
+            const std::int32_t disp = static_cast<std::int32_t>(slotBase + 8 * slot - (at + 4));
+            memcpy(code.data() + at, &disp, sizeof(disp));
+        }
+        auto* stub = static_cast<unsigned char*>(AllocateRelayNear(nearAddress));
+        if (stub == nullptr) {
+            return nullptr;
+        }
+        memcpy(stub, code.data(), code.size());
+        memcpy(stub + slotBase, slots, 8 * slotCount);
+        FlushInstructionCache(GetCurrentProcess(), stub, slotBase + 8 * slotCount);
+        return stub;
+    }
+};
+
+bool PatchCallRel32(unsigned char* at, const void* target) {
+    const std::int64_t rel = reinterpret_cast<std::intptr_t>(target) -
+                             (reinterpret_cast<std::intptr_t>(at) + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        return false;
+    }
+    unsigned char patch[5] = {0xE8};
+    const std::int32_t rel32 = static_cast<std::int32_t>(rel);
+    memcpy(patch + 1, &rel32, sizeof(rel32));
+    DWORD oldProtection = 0;
+    if (!VirtualProtect(at, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProtection)) {
+        return false;
+    }
+    memcpy(at, patch, sizeof(patch));
+    FlushInstructionCache(GetCurrentProcess(), at, sizeof(patch));
+    DWORD ignored = 0;
+    VirtualProtect(at, sizeof(patch), oldProtection, &ignored);
+    return true;
+}
+
+// Dynamic caster loop: site = E8 call 0x2BB550, return = mov rdx,[rbx+rsi+18h].
+bool InstallShadowCasterSite(const char* name, std::uintptr_t siteRva) {
+    auto* site = reinterpret_cast<unsigned char*>(g_executableBase + siteRva);
+    auto* ret = site + 5;
+    const unsigned char returnBytes[5] = {0x48, 0x8B, 0x54, 0x33, 0x18};
+    std::int32_t rel = 0;
+    memcpy(&rel, site + 1, sizeof(rel));
+    if (site[0] != 0xE8 ||
+        reinterpret_cast<std::uintptr_t>(ret) + rel != g_executableBase + kSteamShadowDrawRva ||
+        memcmp(ret, returnBytes, sizeof(returnBytes)) != 0) {
+        Log("Shadow owner hook (%s) not installed: bytes do not match this build.", name);
+        return false;
+    }
+    enum : std::size_t { kSet, kClear, kDraw, kBack, kSlots };
+    StubBuilder b;
+    // Set stub: called in place of 0x2BB550 (rsp = 8 mod 16, args in
+    // rcx/rdx/r8/r9 and [rsp+28h]/[rsp+30h]); tail-jumps to it.
+    const std::size_t setStub = b.code.size();
+    b.emit({0x51, 0x52, 0x41, 0x50, 0x41, 0x51});  // push rcx, rdx, r8, r9
+    b.emit({0x48, 0x83, 0xEC, 0x28});              // sub rsp,28h  (aligned)
+    b.emit({0x48, 0x8D, 0x0C, 0x1E});              // lea rcx,[rsi+rbx]  (caster record)
+    b.emitRip({0xFF, 0x15}, kSet);                 // call [rip+SetShadowCasterOwner]
+    b.emit({0x48, 0x83, 0xC4, 0x28});              // add rsp,28h
+    b.emit({0x41, 0x59, 0x41, 0x58, 0x5A, 0x59});  // pop r9, r8, rdx, rcx
+    b.emitRip({0xFF, 0x25}, kDraw);                // jmp [rip+0x2BB550]
+    // Clear stub at the return site (rsp aligned); keeps rax.
+    const std::size_t clearStub = b.code.size();
+    b.emit({0x50});                                // push rax
+    b.emit({0x48, 0x83, 0xEC, 0x28});              // sub rsp,28h  (aligned after the push)
+    b.emitRip({0xFF, 0x15}, kClear);               // call [rip+ClearStaticDrawOwner]
+    b.emit({0x48, 0x83, 0xC4, 0x28});              // add rsp,28h
+    b.emit({0x58});                                // pop rax
+    b.emit({0x48, 0x8B, 0x54, 0x33, 0x18});        // mov rdx,[rbx+rsi+18h]  (replayed)
+    b.emitRip({0xFF, 0x25}, kBack);                // jmp [rip+return+5]
+    const std::uintptr_t slots[kSlots] = {
+        reinterpret_cast<std::uintptr_t>(&SetShadowCasterOwner),
+        reinterpret_cast<std::uintptr_t>(&ClearStaticDrawOwner),
+        g_executableBase + kSteamShadowDrawRva,
+        reinterpret_cast<std::uintptr_t>(ret) + sizeof(returnBytes),
+    };
+    unsigned char* stub = b.Commit(reinterpret_cast<std::uintptr_t>(site), slots, kSlots);
+    if (stub == nullptr) {
+        Log("Shadow owner hook (%s) not installed: no stub memory near the site.", name);
+        return false;
+    }
+    if (!PatchJumpRel32(ret, sizeof(returnBytes), stub + clearStub)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        Log("Shadow owner hook (%s) not installed: return site patch failed.", name);
+        return false;
+    }
+    if (!PatchCallRel32(site, stub + setStub)) {
+        Log("Shadow owner hook (%s): call patch failed; return site stays hooked (clears only).", name);
+        return false;
+    }
+    Log("Installed the shadow owner hook (%s) at RVA 0x%llX.", name,
+        static_cast<unsigned long long>(siteRva));
+    return true;
+}
+
+// Static shadow recorder: site = call [rax+0A0h], return = cmp byte [rip+x],0.
+bool InstallShadowStaticSite(const char* name, std::uintptr_t siteRva, std::uint32_t pass) {
+    auto* site = reinterpret_cast<unsigned char*>(g_executableBase + siteRva);
+    auto* ret = site + 6;
+    const unsigned char before[7] = {0x48, 0x8B, 0x55, 0x08, 0x8B, 0x52, 0x40};
+    const unsigned char siteBytes[6] = {0xFF, 0x90, 0xA0, 0x00, 0x00, 0x00};
+    std::int32_t disp = 0;
+    memcpy(&disp, ret + 2, sizeof(disp));
+    const std::uintptr_t cmpTarget = reinterpret_cast<std::uintptr_t>(ret) + 7 + disp;
+    if (memcmp(site - sizeof(before), before, sizeof(before)) != 0 ||
+        memcmp(site, siteBytes, sizeof(siteBytes)) != 0 || ret[0] != 0x80 || ret[1] != 0x3D ||
+        ret[6] != 0x00 || ret[7] != 0x74 || cmpTarget != g_executableBase + 0x32D4EEA) {
+        Log("Shadow owner hook (%s) not installed: bytes do not match this build.", name);
+        return false;
+    }
+    enum : std::size_t { kSet, kClear, kReturn, kBack, kSlots };
+    StubBuilder b;
+    // Set stub, entered by jmp (rsp aligned, draw args live in
+    // rax/rcx/rdx/r8/r9 and [rsp+20h]/[rsp+28h]).
+    const std::size_t setStub = b.code.size();
+    b.emit({0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51});  // push rax, rcx, rdx, r8, r9
+    b.emit({0x48, 0x83, 0xEC, 0x28});                    // sub rsp,28h  (aligned)
+    b.emit({0x48, 0x89, 0xE9});                          // mov rcx,rbp
+    b.emit({0x4C, 0x89, 0xE2});                          // mov rdx,r12  (batch cursor)
+    b.emit({0x4D, 0x89, 0xE8});                          // mov r8,r13   (static world model)
+    b.emit({0x41, 0xB9});                                // mov r9d,pass
+    b.emitImm32(pass);
+    b.emitRip({0xFF, 0x15}, kSet);                       // call [rip+SetShadowStaticOwner]
+    b.emit({0x48, 0x83, 0xC4, 0x28});                    // add rsp,28h
+    b.emit({0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58});  // pop r9, r8, rdx, rcx, rax
+    b.emitRip({0xFF, 0x35}, kReturn);                    // push [rip+return]
+    b.emit({0xFF, 0xA0, 0xA0, 0x00, 0x00, 0x00});        // jmp [rax+0A0h]
+    // Clear stub at the return site (rsp aligned; volatile registers dead
+    // after the void draw), then the replayed cmp; the je follows in the exe.
+    const std::size_t clearStub = b.code.size();
+    b.emit({0x48, 0x83, 0xEC, 0x20});                    // sub rsp,20h
+    b.emitRip({0xFF, 0x15}, kClear);                     // call [rip+ClearStaticDrawOwner]
+    b.emit({0x48, 0x83, 0xC4, 0x20});                    // add rsp,20h
+    b.emit({0x49, 0xBB});                                // mov r11,imm64 (cmp target)
+    b.emitImm64(cmpTarget);
+    b.emit({0x41, 0x80, 0x3B, 0x00});                    // cmp byte [r11],0
+    b.emitRip({0xFF, 0x25}, kBack);                      // jmp [rip+return+7]
+    const std::uintptr_t slots[kSlots] = {
+        reinterpret_cast<std::uintptr_t>(&SetShadowStaticOwner),
+        reinterpret_cast<std::uintptr_t>(&ClearStaticDrawOwner),
+        reinterpret_cast<std::uintptr_t>(ret),
+        reinterpret_cast<std::uintptr_t>(ret) + 7,
+    };
+    unsigned char* stub = b.Commit(reinterpret_cast<std::uintptr_t>(site), slots, kSlots);
+    if (stub == nullptr) {
+        Log("Shadow owner hook (%s) not installed: no stub memory near the site.", name);
+        return false;
+    }
+    if (!PatchJumpRel32(ret, 7, stub + clearStub)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        Log("Shadow owner hook (%s) not installed: return site patch failed.", name);
+        return false;
+    }
+    if (!PatchJumpRel32(site, sizeof(siteBytes), stub + setStub)) {
+        Log("Shadow owner hook (%s): site patch failed; return site stays hooked (clears only).", name);
+        return false;
+    }
+    Log("Installed the shadow owner hook (%s) at RVA 0x%llX.", name,
+        static_cast<unsigned long long>(siteRva));
+    return true;
+}
+
+void InstallShadowOwnerHooks() {
+    if (g_layout != &kSteamLayout) {
+        return;
+    }
+    if (!InstallInlineHook(kSteamShadowJobRva, kSteamShadowJobBytes, sizeof(kSteamShadowJobBytes),
+                           reinterpret_cast<const void*>(&HookShadowJob),
+                           reinterpret_cast<void**>(&g_originalShadowJob), "shadow job")) {
+        return;  // no view identity without it
+    }
+    InstallShadowCasterSite("dynamic casters 0x328C60", 0x329079);
+    InstallShadowCasterSite("dynamic casters 0x329120", 0x3294B7);
+    InstallShadowStaticSite("static sun 0x2A3C70", 0x2A4779, 3);
+    InstallShadowStaticSite("static local 0x2A3080", 0x2A3B99, 4);
+    InstallShadowStaticSite("static local 0x2A2490", 0x2A2FA9, 5);
+    InstallShadowStaticSite("static local 0x2A4850", 0x2A5369, 6);
 }
 
 const char* ParmName(std::uint32_t index) {
@@ -11830,6 +12191,15 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_staticOwnerSets[2].load()),
                     static_cast<unsigned long long>(g_staticOwnerNoInstanceSlot.load()),
                     static_cast<unsigned long long>(g_staticOwnerNoIds.load()));
+                Log("RenderWorldExport shadow owners (since start): shadow jobs %llu, "
+                    "dynamic caster draws tagged %llu, static batches tagged %llu (no view "
+                    "%llu, no model %llu, no ids %llu).",
+                    static_cast<unsigned long long>(g_shadowJobs.load()),
+                    static_cast<unsigned long long>(g_shadowOwnerSets[0].load()),
+                    static_cast<unsigned long long>(g_shadowOwnerSets[1].load()),
+                    static_cast<unsigned long long>(g_shadowOwnerNoView.load()),
+                    static_cast<unsigned long long>(g_shadowOwnerNoModel.load()),
+                    static_cast<unsigned long long>(g_shadowOwnerNoIds.load()));
                 Log("RenderWorldExport draw matrices (since start): 0x319BB0 builds %llu, "
                     "main view %llu (last other view %p, main %p), same model again in "
                     "a frame %llu, calls from other sites %llu.",
@@ -16536,6 +16906,7 @@ DWORD WINAPI InstallThread(void*) {
             InstallModelMatricesHook();
             InstallModelSurfaceDrawHook();
             InstallStaticDrawOwnerHooks();
+            InstallShadowOwnerHooks();
         }
         if (g_overlay) {
             InstallDevGuiTextLogHook();
