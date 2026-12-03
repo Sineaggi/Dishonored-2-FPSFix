@@ -10738,9 +10738,15 @@ using ModelSurfaceDrawFn = void(__fastcall*)(void*, void*, void*, void*, std::ui
                                             std::uint64_t, std::uint64_t, std::uint64_t);
 ModelSurfaceDrawFn g_originalModelSurfaceDraw = nullptr;
 
+bool InShadowJob();
+std::atomic<std::uint64_t> g_modelDrawsInShadowJobs{0};
+
 extern "C" void __fastcall HookModelSurfaceDraw(void* state, void* b, void* drawSurface, void* d,
                                                 std::uint64_t e, std::uint64_t f,
                                                 std::uint64_t g, std::uint64_t h) {
+    if (InShadowJob()) {
+        g_modelDrawsInShadowJobs.fetch_add(1, std::memory_order_relaxed);
+    }
     if (drawSurface != nullptr) {
         SetModelDrawOwner(drawSurface);
     }
@@ -11141,6 +11147,11 @@ thread_local std::uint16_t t_shadowViewIndex = 0;
 using ShadowJobFn = std::uint64_t(__fastcall*)(void*, std::uint64_t);
 ShadowJobFn g_originalShadowJob = nullptr;
 std::atomic<std::uint64_t> g_shadowJobs{0};
+std::atomic<std::uint64_t> g_shadowJobsDynamic{0};  // jobs entered with dynamic (dl) != 0
+
+bool InShadowJob() {
+    return t_shadowView != 0;
+}
 
 extern "C" std::uint64_t __fastcall HookShadowJob(void* job, std::uint64_t dynamic) {
     std::uint16_t view = 0;
@@ -11157,6 +11168,9 @@ extern "C" std::uint64_t __fastcall HookShadowJob(void* job, std::uint64_t dynam
     t_shadowView = view;
     t_shadowViewIndex = index;
     g_shadowJobs.fetch_add(1, std::memory_order_relaxed);
+    if ((dynamic & 0xFF) != 0) {
+        g_shadowJobsDynamic.fetch_add(1, std::memory_order_relaxed);
+    }
     const std::uint64_t result = g_originalShadowJob(job, dynamic);
     t_shadowView = 0;
     t_shadowViewIndex = 0;
@@ -13111,7 +13125,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_shadowOwnerNoIds.load()));
                 Log("RenderWorldExport shadow owner entries (since start): casters %llu (faults "
                     "%llu, first 0x%08X at %p), static %llu = sun %llu / local %llu %llu %llu "
-                    "(faults %llu, first 0x%08X at %p).",
+                    "(faults %llu, first 0x%08X at %p); dynamic jobs %llu; model surface draws "
+                    "inside shadow jobs %llu.",
                     static_cast<unsigned long long>(g_shadowOwnerCalls[0].load()),
                     static_cast<unsigned long long>(g_shadowOwnerFaults[0].load()),
                     g_shadowOwnerFirstFault[0].load(), g_shadowOwnerFirstFaultInput[0].load(),
@@ -13121,7 +13136,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_shadowStaticPassCalls[5].load()),
                     static_cast<unsigned long long>(g_shadowStaticPassCalls[6].load()),
                     static_cast<unsigned long long>(g_shadowOwnerFaults[1].load()),
-                    g_shadowOwnerFirstFault[1].load(), g_shadowOwnerFirstFaultInput[1].load());
+                    g_shadowOwnerFirstFault[1].load(), g_shadowOwnerFirstFaultInput[1].load(),
+                    static_cast<unsigned long long>(g_shadowJobsDynamic.load()),
+                    static_cast<unsigned long long>(g_modelDrawsInShadowJobs.load()));
                 Log("RenderWorldExport pass tasks (since start): SSAO %llu, SCREENSHADOWS %llu, "
                     "RENDER_WATER %llu.",
                     static_cast<unsigned long long>(g_passCalls[1].load()),
