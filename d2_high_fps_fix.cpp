@@ -17054,16 +17054,28 @@ void LogUnloadedModules(std::uintptr_t faultAddress) {
 // folder next to the plugin.
 void CrashDumpFolder(wchar_t* output, DWORD capacity) {
     output[0] = L'\0';
-    wchar_t raw[MAX_PATH]{};
-    DWORD bytes = sizeof(raw);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE,
-                     L"SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps",
-                     L"DumpFolder", RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
-                     nullptr, raw, &bytes) == ERROR_SUCCESS &&
-        raw[0] != L'\0' &&
-        ExpandEnvironmentStringsW(raw, output, capacity) > 0 && output[0] != L'\0') {
-        CreateDirectoryW(output, nullptr);
-        return;
+    // The per-executable key (LocalDumps\<exe name>) wins over the global one,
+    // as it does for WER.
+    wchar_t exePath[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    const wchar_t* exeName = wcsrchr(exePath, L'\\');
+    exeName = exeName != nullptr ? exeName + 1 : exePath;
+    wchar_t keys[2][MAX_PATH]{};
+    swprintf_s(keys[0],
+               L"SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps\\%ls",
+               exeName);
+    wcscpy_s(keys[1], L"SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps");
+    for (const auto& key : keys) {
+        wchar_t raw[MAX_PATH]{};
+        DWORD bytes = sizeof(raw);
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, key, L"DumpFolder",
+                         RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, raw,
+                         &bytes) == ERROR_SUCCESS &&
+            raw[0] != L'\0' &&
+            ExpandEnvironmentStringsW(raw, output, capacity) > 0 && output[0] != L'\0') {
+            CreateDirectoryW(output, nullptr);
+            return;
+        }
     }
     BuildSiblingPath(output, capacity, L"crashdumps");
     CreateDirectoryW(output, nullptr);
