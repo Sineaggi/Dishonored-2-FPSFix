@@ -12656,7 +12656,8 @@ enum : std::uint32_t {
     // Bits 16-23: the engine vertex decl id the draw is drawn with
     // ([[surfaceInfo+0x30]+0x12], 0x2BAE80 -> 0x2C3630 input layout), an index
     // into the snapshot's vertexDecls; 0xFF = unknown.
-    kStaticDrawSkipped = 0x08,     // material +0x48 bit 0 clear: the game does not draw it
+    kStaticDrawNoShadow = 0x08,    // material +0x48 bit 0 (castsShadow) clear, or no material:
+                                   // not a shadow caster. It is still drawn in every other pass.
     kStaticDrawAlphaTest = 0x10,   // material +0x4B bit 4: the "alphatest" program option, ref 0.5
 };
 
@@ -12823,7 +12824,7 @@ void BuildStaticWorldExport(void* world) {
                 const auto* material = ReadAt<const unsigned char*>(entry, 0x18);
                 draw.material = material;
                 if (material == nullptr || (material[0x48] & 0x01) == 0) {
-                    draw.flags |= kStaticDrawSkipped;
+                    draw.flags |= kStaticDrawNoShadow;
                 }
                 if (material != nullptr && (material[0x48] & 0x40) != 0) {
                     draw.flags |= kStaticDrawWind | kStaticDrawAllStreams;
@@ -12901,13 +12902,13 @@ void BuildStaticWorldExport(void* world) {
                     vtableOf(next.splineBuffer), vtableOf(next.windBuffer),
                     vtableOf(next.indexBuffer),
                     vtableOf(next.streamCount != 0 ? g_staticStreams[0].buffer : nullptr));
-                std::uint32_t skipped = 0;
+                std::uint32_t noShadow = 0;
                 std::uint32_t wind = 0;
                 std::uint32_t declCounts[std::size(kD2VertexDecls) + 1]{};
                 std::uint32_t windDeclCounts[std::size(kD2VertexDecls) + 1]{};
                 std::uint32_t streamMismatch = 0;
                 for (const D2RWStaticDraw& draw : g_staticDraws) {
-                    skipped += (draw.flags & kStaticDrawSkipped) != 0;
+                    noShadow += (draw.flags & kStaticDrawNoShadow) != 0;
                     wind += (draw.flags & kStaticDrawWind) != 0;
                     const std::uint32_t declId = (draw.flags >> 16) & 0xFF;
                     const std::size_t slot =
@@ -12942,8 +12943,8 @@ void BuildStaticWorldExport(void* world) {
                 Log("StaticWorldExport vertex decls per draw:%s; draws whose decl needs an "
                     "unbound stream %u.", declText, streamMismatch);
                 Log("StaticWorldExport: %u vertex streams in the world, %u stream slices, "
-                    "%u draws skipped by material, %u wind draws.", worldStreamCount,
-                    next.streamCount, skipped, wind);
+                    "%u draws that cast no shadow, %u wind draws.", worldStreamCount,
+                    next.streamCount, noShadow, wind);
                 for (std::size_t index = 0; index < g_staticDraws.size() && index < 4; ++index) {
                     const D2RWStaticDraw& draw = g_staticDraws[index];
                     Log("StaticWorldExport draw %zu: instances [%u, %u) surface %u flags %X "
