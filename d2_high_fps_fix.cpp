@@ -11328,6 +11328,91 @@ void InstallShadowProbes() {
     }
 }
 
+
+// [Diagnostics] ShadowDrawTrace=1: per-record branch counters inside the rigid
+// caster loop (GOG 0x3CACE0 / Steam 0x328C60), to see which test rejects every
+// record on GOG. Each site jumps to a stub that does pushfq; lock inc [counter];
+// popfq, replays the displaced whole instructions (none RIP-relative, no branch
+// targets inside) and jumps back. Sites: loop top (records), after the cull test
+// (0x1560A0/0x155E20 false), after the range test (0xC3E770 true), after the
+// mask bit test, after the shadow program is non-null (just before the draw setup).
+constexpr std::size_t kCasterBranches = 5;
+std::atomic<std::uint64_t> g_casterBranchCounts[kCasterBranches]{};
+bool g_casterBranchInstalled = false;
+
+void InstallCasterBranchCounters() {
+    struct Site {
+        std::uintptr_t rva;
+        std::size_t length;
+        unsigned char bytes[8];
+    };
+    static const Site kGog[kCasterBranches] = {
+        {0x3CAD90, 7, {0x4D, 0x8B, 0x30, 0x4C, 0x8D, 0x45, 0xA0}},
+        {0x3CADD5, 5, {0xF3, 0x0F, 0x10, 0x4A, 0x04}},
+        {0x3CAE35, 7, {0x8B, 0x44, 0x24, 0x58, 0x8B, 0x4D, 0x60}},
+        {0x3CAE45, 5, {0x4E, 0x8B, 0x44, 0x36, 0x08}},
+        {0x3CAFA1, 6, {0x4D, 0x8B, 0x47, 0x10, 0x33, 0xD2}},
+    };
+    static const Site kSteam[kCasterBranches] = {
+        {0x328D00, 7, {0x49, 0x8B, 0x30, 0x4C, 0x8D, 0x45, 0x90}},
+        {0x328D40, 5, {0x48, 0x8B, 0x44, 0x33, 0x10}},
+        {0x328DA5, 7, {0x8B, 0x44, 0x24, 0x58, 0x8B, 0x4D, 0x50}},
+        {0x328DB5, 7, {0x49, 0x63, 0x86, 0xE4, 0x23, 0x01, 0x00}},
+        {0x328F0C, 8, {0x49, 0x8B, 0xCF, 0xC6, 0x44, 0x24, 0x31, 0x01}},
+    };
+    const Site* sites = g_d2Build == D2_BUILD_GOG ? kGog : g_d2Build == D2_BUILD_STEAM ? kSteam : nullptr;
+    if (sites == nullptr) {
+        return;
+    }
+    for (std::size_t i = 0; i < kCasterBranches; ++i) {
+        auto* site = reinterpret_cast<unsigned char*>(g_executableBase + sites[i].rva);
+        if (memcmp(site, sites[i].bytes, sites[i].length) != 0) {
+            Log("Caster branch counters not installed: bytes at RVA 0x%llX do not match.",
+                static_cast<unsigned long long>(sites[i].rva));
+            return;
+        }
+    }
+    for (std::size_t i = 0; i < kCasterBranches; ++i) {
+        auto* site = reinterpret_cast<unsigned char*>(g_executableBase + sites[i].rva);
+        enum : std::size_t { kCounter, kBack, kSlots };
+        StubBuilder b;
+        b.emit({0x9C, 0x50});                       // pushfq; push rax
+        b.emitRip({0x48, 0x8B, 0x05}, kCounter);    // mov rax,[rip+counter address]
+        b.emit({0xF0, 0x48, 0xFF, 0x00});           // lock inc qword [rax]
+        b.emit({0x58, 0x9D});                       // pop rax; popfq
+        for (std::size_t k = 0; k < sites[i].length; ++k) {
+            b.code.push_back(sites[i].bytes[k]);    // displaced instructions
+        }
+        b.emitRip({0xFF, 0x25}, kBack);             // jmp [rip+back]
+        const std::uintptr_t slots[kSlots] = {
+            reinterpret_cast<std::uintptr_t>(&g_casterBranchCounts[i]),
+            reinterpret_cast<std::uintptr_t>(site + sites[i].length),
+        };
+        unsigned char* stub = b.Commit(reinterpret_cast<std::uintptr_t>(site), slots, kSlots);
+        if (stub == nullptr || !PatchJumpRel32(site, sites[i].length, stub)) {
+            Log("Caster branch counter at RVA 0x%llX not installed.",
+                static_cast<unsigned long long>(sites[i].rva));
+            return;
+        }
+    }
+    g_casterBranchInstalled = true;
+    Log("Installed the caster loop branch counters (%s, 5 sites from RVA 0x%llX).", BuildName(),
+        static_cast<unsigned long long>(sites[0].rva));
+}
+
+void LogCasterBranches() {
+    if (!g_casterBranchInstalled) {
+        return;
+    }
+    Log("ShadowDrawTrace caster loop records: %llu, passed cull %llu, passed range %llu, "
+        "passed mask %llu, shadow program non-null %llu.",
+        static_cast<unsigned long long>(g_casterBranchCounts[0].load()),
+        static_cast<unsigned long long>(g_casterBranchCounts[1].load()),
+        static_cast<unsigned long long>(g_casterBranchCounts[2].load()),
+        static_cast<unsigned long long>(g_casterBranchCounts[3].load()),
+        static_cast<unsigned long long>(g_casterBranchCounts[4].load()));
+}
+
 void LogShadowProbes() {
     std::string line;
     for (const ShadowProbe& probe : g_shadowProbes) {
@@ -11353,6 +11438,7 @@ void LogShadowProbes() {
     if (!line.empty()) {
         Log("ShadowDrawTrace entries (in-shadow-job/outside): %s", line.c_str());
     }
+    LogCasterBranches();
 }
 
 
@@ -11732,6 +11818,7 @@ void InstallShadowDrawTraceHooks() {
                      reinterpret_cast<const void*>(&HookShadowDrawTrace),
                      reinterpret_cast<void**>(&g_originalShadowDraw), "shadow draw trace");
     InstallShadowProbes();
+    InstallCasterBranchCounters();
 }
 
 void InstallShadowOwnerHooks() {
