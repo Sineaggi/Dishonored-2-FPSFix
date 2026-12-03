@@ -11376,6 +11376,67 @@ void DumpCullInputs(std::uint64_t list, std::uint64_t matrix, std::uint64_t arg6
         reinterpret_cast<void*>(dump.transformPointer), x);
 }
 
+// Re-run the game's cull ourselves on every record of the rigid caster loop
+// (same matrix arg5, bounds [record+0x10], arg6) and histogram its out byte
+// (bit k set = plane k failed). Tells "the data never intersects" from "the
+// game's own call differs".
+std::atomic<std::uint64_t> g_ownCullVisible{0};
+std::atomic<std::uint64_t> g_ownCullCulled{0};
+std::atomic<std::uint64_t> g_ownCullFaults{0};
+std::atomic<std::uint64_t> g_ownCullOut[64]{};
+int OwnCullRecords(std::uint64_t list, std::uint64_t matrix, float scale, std::uint32_t count) {
+    const std::uintptr_t rva = ByBuild(0x109E40, 0x1560A0);
+    if (rva == 0) {
+        return 0;
+    }
+    const auto cull = reinterpret_cast<CullFn>(g_executableBase + rva);
+    __try {
+        alignas(16) float m[16];
+        memcpy(m, reinterpret_cast<const void*>(matrix), sizeof(m));
+        const auto* records = ReadAt<const unsigned char*>(reinterpret_cast<const unsigned char*>(list), 0);
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const auto* bounds = ReadAt<const float*>(records + 0x30 * static_cast<std::size_t>(i), 0x10);
+            alignas(16) float b[8];
+            memcpy(b, bounds, sizeof(b));
+            unsigned char out = 0;
+            const bool culled = cull(m, b, &out, scale);
+            (culled ? g_ownCullCulled : g_ownCullVisible).fetch_add(1, std::memory_order_relaxed);
+            g_ownCullOut[out & 63].fetch_add(1, std::memory_order_relaxed);
+        }
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_ownCullFaults.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+}
+void LogOwnCull() {
+    std::string top;
+    std::uint64_t counts[64];
+    for (int i = 0; i < 64; ++i) {
+        counts[i] = g_ownCullOut[i].load(std::memory_order_relaxed);
+    }
+    for (int k = 0; k < 8; ++k) {
+        int best = -1;
+        for (int i = 0; i < 64; ++i) {
+            if (counts[i] != 0 && (best < 0 || counts[i] > counts[best])) {
+                best = i;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        char item[48];
+        snprintf(item, sizeof(item), "0x%02X:%llu ", best, static_cast<unsigned long long>(counts[best]));
+        top += item;
+        counts[best] = 0;
+    }
+    Log("ShadowDrawTrace own cull of every caster record: visible %llu, culled %llu, faults %llu; "
+        "out byte (failed-plane bits) top: %s",
+        static_cast<unsigned long long>(g_ownCullVisible.load()),
+        static_cast<unsigned long long>(g_ownCullCulled.load()),
+        static_cast<unsigned long long>(g_ownCullFaults.load()), top.c_str());
+}
+
 template <int N>
 std::uint64_t __fastcall HookShadowProbe(std::uint64_t a, std::uint64_t b, std::uint64_t c,
                                          std::uint64_t d, std::uint64_t e, std::uint64_t f,
@@ -11395,6 +11456,10 @@ std::uint64_t __fastcall HookShadowProbe(std::uint64_t a, std::uint64_t b, std::
             probe.records.fetch_add(count, std::memory_order_relaxed);
             if (N == 2) {
                 DumpCullInputs(c, e, f);
+                float scale = 0.0f;
+                const std::uint32_t bits = static_cast<std::uint32_t>(f);
+                memcpy(&scale, &bits, sizeof(scale));
+                OwnCullRecords(c, e, scale, count);
             }
         }
     }
@@ -11562,6 +11627,9 @@ void LogShadowProbes() {
         Log("ShadowDrawTrace entries (in-shadow-job/outside): %s", line.c_str());
     }
     LogCasterBranches();
+    if (g_casterBranchInstalled) {
+        LogOwnCull();
+    }
 }
 
 
