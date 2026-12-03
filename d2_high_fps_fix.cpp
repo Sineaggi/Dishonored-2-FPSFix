@@ -1290,6 +1290,11 @@ void LoadConfiguration() {
         L"Fix", L"StabilizeFirstPersonHands", 0, path) != 0;
     g_realTimeTurnPrediction = GetPrivateProfileIntW(
         L"Fix", L"RealTimeTurnPrediction", 1, path) != 0;
+    // [Diagnostics] CameraStartsOff=1: start with the F10 camera correction off (tests).
+    if (GetPrivateProfileIntW(L"Diagnostics", L"CameraStartsOff", 0, path) != 0) {
+        g_enabled.store(false, std::memory_order_relaxed);
+        Log("CameraStartsOff=1: the high-FPS camera and first-person prediction start disabled (F10).");
+    }
     g_interpolateWorldTransforms = GetPrivateProfileIntW(
         L"Interpolation", L"WorldTransforms", 0, path) != 0;
     g_interpolateCinematicTransforms = GetPrivateProfileIntW(
