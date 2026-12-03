@@ -1,0 +1,125 @@
+; shadow_job (Steam 0x32D4B0)
+; Steam function 0x32D4B0..0x32D6DC (556 bytes), RVAs relative to the image base
+0032D4B0  40 53                          push rbx
+0032D4B2  48 83 ec 60                    sub rsp, 0x60
+0032D4B6  48 8b 41 70                    mov rax, qword ptr [rcx + 0x70]
+0032D4BA  48 8b d9                       mov rbx, rcx
+0032D4BD  48 85 c0                       test rax, rax
+0032D4C0  75 14                          jne 0x32d4d6
+0032D4C2  e8 99 87 f9 ff                 call 0x2c5c60
+0032D4C7  c6 80 d4 2a 01 00 01           mov byte ptr [rax + 0x12ad4], 1
+0032D4CE  32 c0                          xor al, al
+0032D4D0  48 83 c4 60                    add rsp, 0x60
+0032D4D4  5b                             pop rbx
+0032D4D5  c3                             ret 
+0032D4D6  48 89 7c 24 70                 mov qword ptr [rsp + 0x70], rdi
+0032D4DB  48 8d b8 90 45 00 00           lea rdi, [rax + 0x4590]
+0032D4E2  45 33 c0                       xor r8d, r8d
+0032D4E5  44 39 05 3c b8 fc 02           cmp dword ptr [rip + 0x2fcb83c], r8d
+0032D4EC  0f 29 74 24 50                 movaps xmmword ptr [rsp + 0x50], xmm6
+0032D4F1  c6 44 24 40 00                 mov byte ptr [rsp + 0x40], 0
+0032D4F6  48 8b cf                       mov rcx, rdi
+0032D4F9  88 54 24 41                    mov byte ptr [rsp + 0x41], dl
+0032D4FD  0f 84 bc 00 00 00              je 0x32d5bf
+0032D503  48 8b 15 46 66 f8 01           mov rdx, qword ptr [rip + 0x1f86646]
+0032D50A  e8 31 51 01 00                 call 0x342640
+0032D50F  48 8b 15 5a 66 f8 01           mov rdx, qword ptr [rip + 0x1f8665a]
+0032D516  45 33 c0                       xor r8d, r8d
+0032D519  f3 0f 10 35 db ba 79 01        movss xmm6, dword ptr [rip + 0x179badb]
+0032D521  48 8b cf                       mov rcx, rdi
+0032D524  f3 0f 59 c6                    mulss xmm0, xmm6
+0032D528  f3 0f 11 44 24 20              movss dword ptr [rsp + 0x20], xmm0
+0032D52E  e8 0d 51 01 00                 call 0x342640
+0032D533  48 8b 15 56 66 f8 01           mov rdx, qword ptr [rip + 0x1f86656]
+0032D53A  45 33 c0                       xor r8d, r8d
+0032D53D  48 8b cf                       mov rcx, rdi
+0032D540  f3 0f 11 44 24 24              movss dword ptr [rsp + 0x24], xmm0
+0032D546  e8 f5 50 01 00                 call 0x342640
+0032D54B  48 8b 15 5e 66 f8 01           mov rdx, qword ptr [rip + 0x1f8665e]
+0032D552  45 33 c0                       xor r8d, r8d
+0032D555  48 8b cf                       mov rcx, rdi
+0032D558  f3 0f 59 c6                    mulss xmm0, xmm6
+0032D55C  f3 0f 11 44 24 28              movss dword ptr [rsp + 0x28], xmm0
+0032D562  e8 d9 50 01 00                 call 0x342640
+0032D567  48 8b 15 62 66 f8 01           mov rdx, qword ptr [rip + 0x1f86662]
+0032D56E  45 33 c0                       xor r8d, r8d
+0032D571  48 8b cf                       mov rcx, rdi
+0032D574  f3 0f 11 44 24 2c              movss dword ptr [rsp + 0x2c], xmm0
+0032D57A  e8 c1 50 01 00                 call 0x342640
+0032D57F  48 8b 15 6a 66 f8 01           mov rdx, qword ptr [rip + 0x1f8666a]
+0032D586  45 33 c0                       xor r8d, r8d
+0032D589  48 8b cf                       mov rcx, rdi
+0032D58C  f3 0f 59 c6                    mulss xmm0, xmm6
+0032D590  f3 0f 11 44 24 30              movss dword ptr [rsp + 0x30], xmm0
+0032D596  e8 a5 50 01 00                 call 0x342640
+0032D59B  48 8b 15 6e 66 f8 01           mov rdx, qword ptr [rip + 0x1f8666e]
+0032D5A2  45 33 c0                       xor r8d, r8d
+0032D5A5  48 8b cf                       mov rcx, rdi
+0032D5A8  f3 0f 11 44 24 34              movss dword ptr [rsp + 0x34], xmm0
+0032D5AE  e8 8d 50 01 00                 call 0x342640
+0032D5B3  48 8b 15 76 66 f8 01           mov rdx, qword ptr [rip + 0x1f86676]
+0032D5BA  e9 b7 00 00 00                 jmp 0x32d676
+0032D5BF  48 8b 15 8a 64 f8 01           mov rdx, qword ptr [rip + 0x1f8648a]
+0032D5C6  e8 75 50 01 00                 call 0x342640
+0032D5CB  48 8b 15 9e 64 f8 01           mov rdx, qword ptr [rip + 0x1f8649e]
+0032D5D2  45 33 c0                       xor r8d, r8d
+0032D5D5  f3 0f 10 35 1f ba 79 01        movss xmm6, dword ptr [rip + 0x179ba1f]
+0032D5DD  48 8b cf                       mov rcx, rdi
+0032D5E0  f3 0f 59 c6                    mulss xmm0, xmm6
+0032D5E4  f3 0f 11 44 24 20              movss dword ptr [rsp + 0x20], xmm0
+0032D5EA  e8 51 50 01 00                 call 0x342640
+0032D5EF  48 8b 15 9a 64 f8 01           mov rdx, qword ptr [rip + 0x1f8649a]
+0032D5F6  45 33 c0                       xor r8d, r8d
+0032D5F9  48 8b cf                       mov rcx, rdi
+0032D5FC  f3 0f 11 44 24 24              movss dword ptr [rsp + 0x24], xmm0
+0032D602  e8 39 50 01 00                 call 0x342640
+0032D607  48 8b 15 a2 64 f8 01           mov rdx, qword ptr [rip + 0x1f864a2]
+0032D60E  45 33 c0                       xor r8d, r8d
+0032D611  48 8b cf                       mov rcx, rdi
+0032D614  f3 0f 59 c6                    mulss xmm0, xmm6
+0032D618  f3 0f 11 44 24 28              movss dword ptr [rsp + 0x28], xmm0
+0032D61E  e8 1d 50 01 00                 call 0x342640
+0032D623  48 8b 15 a6 64 f8 01           mov rdx, qword ptr [rip + 0x1f864a6]
+0032D62A  45 33 c0                       xor r8d, r8d
+0032D62D  48 8b cf                       mov rcx, rdi
+0032D630  f3 0f 11 44 24 2c              movss dword ptr [rsp + 0x2c], xmm0
+0032D636  e8 05 50 01 00                 call 0x342640
+0032D63B  48 8b 15 ae 64 f8 01           mov rdx, qword ptr [rip + 0x1f864ae]
+0032D642  45 33 c0                       xor r8d, r8d
+0032D645  48 8b cf                       mov rcx, rdi
+0032D648  f3 0f 59 c6                    mulss xmm0, xmm6
+0032D64C  f3 0f 11 44 24 30              movss dword ptr [rsp + 0x30], xmm0
+0032D652  e8 e9 4f 01 00                 call 0x342640
+0032D657  48 8b 15 b2 64 f8 01           mov rdx, qword ptr [rip + 0x1f864b2]
+0032D65E  45 33 c0                       xor r8d, r8d
+0032D661  48 8b cf                       mov rcx, rdi
+0032D664  f3 0f 11 44 24 34              movss dword ptr [rsp + 0x34], xmm0
+0032D66A  e8 d1 4f 01 00                 call 0x342640
+0032D66F  48 8b 15 ba 64 f8 01           mov rdx, qword ptr [rip + 0x1f864ba]
+0032D676  f3 0f 59 c6                    mulss xmm0, xmm6
+0032D67A  45 33 c0                       xor r8d, r8d
+0032D67D  48 8b cf                       mov rcx, rdi
+0032D680  f3 0f 11 44 24 38              movss dword ptr [rsp + 0x38], xmm0
+0032D686  e8 b5 4f 01 00                 call 0x342640
+0032D68B  8b 05 67 cc 64 03              mov eax, dword ptr [rip + 0x364cc67]
+0032D691  44 8b 83 f8 00 00 00           mov r8d, dword ptr [rbx + 0xf8]
+0032D698  0f 28 74 24 50                 movaps xmm6, xmmword ptr [rsp + 0x50]
+0032D69D  48 8b 7c 24 70                 mov rdi, qword ptr [rsp + 0x70]
+0032D6A2  f3 0f 11 44 24 3c              movss dword ptr [rsp + 0x3c], xmm0
+0032D6A8  48 8d 54 24 20                 lea rdx, [rsp + 0x20]
+0032D6AD  48 8b cb                       mov rcx, rbx
+0032D6B0  44 3b c0                       cmp r8d, eax
+0032D6B3  7d 0d                          jge 0x32d6c2
+0032D6B5  e8 96 17 00 00                 call 0x32ee50
+0032D6BA  32 c0                          xor al, al
+0032D6BC  48 83 c4 60                    add rsp, 0x60
+0032D6C0  5b                             pop rbx
+0032D6C1  c3                             ret 
+0032D6C2  44 8b 8b fc 00 00 00           mov r9d, dword ptr [rbx + 0xfc]
+0032D6C9  44 2b c0                       sub r8d, eax
+0032D6CC  44 2b c8                       sub r9d, eax
+0032D6CF  e8 0c 00 00 00                 call 0x32d6e0
+0032D6D4  32 c0                          xor al, al
+0032D6D6  48 83 c4 60                    add rsp, 0x60
+0032D6DA  5b                             pop rbx
+0032D6DB  c3                             ret 

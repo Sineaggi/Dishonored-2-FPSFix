@@ -1,0 +1,314 @@
+; pass_task_RENDER_WATER (GOG for Steam 0x3045A0)
+; GOG function 0x38FFB0..0x39057A (1482 bytes), RVAs relative to the image base
+0038FFB0  40 53                          push rbx
+0038FFB2  55                             push rbp
+0038FFB3  57                             push rdi
+0038FFB4  48 81 ec 30 01 00 00           sub rsp, 0x130
+0038FFBB  8b 51 30                       mov edx, dword ptr [rcx + 0x30]
+0038FFBE  48 8b 81 08 01 00 00           mov rax, qword ptr [rcx + 0x108]
+0038FFC5  bf 00 00 00 00                 mov edi, 0
+0038FFCA  48 8b d9                       mov rbx, rcx
+0038FFCD  8b cf                          mov ecx, edi
+0038FFCF  48 89 84 24 50 01 00 00        mov qword ptr [rsp + 0x150], rax
+0038FFD7  81 e2 ff ff ff 00              and edx, 0xffffff
+0038FFDD  76 16                          jbe 0x38fff5
+0038FFDF  48 8b 43 28                    mov rax, qword ptr [rbx + 0x28]
+0038FFE3  81 38 7a 9e 71 a4              cmp dword ptr [rax], 0xa4719e7a
+0038FFE9  74 0e                          je 0x38fff9
+0038FFEB  ff c1                          inc ecx
+0038FFED  48 83 c0 10                    add rax, 0x10
+0038FFF1  3b ca                          cmp ecx, edx
+0038FFF3  72 ee                          jb 0x38ffe3
+0038FFF5  48 8b 43 28                    mov rax, qword ptr [rbx + 0x28]
+0038FFF9  8b 53 20                       mov edx, dword ptr [rbx + 0x20]
+0038FFFC  4c 8b 48 08                    mov r9, qword ptr [rax + 8]
+00390000  8b cf                          mov ecx, edi
+00390002  4c 89 8c 24 58 01 00 00        mov qword ptr [rsp + 0x158], r9
+0039000A  81 e2 ff ff ff 00              and edx, 0xffffff
+00390010  76 16                          jbe 0x390028
+00390012  48 8b 43 18                    mov rax, qword ptr [rbx + 0x18]
+00390016  81 38 7a 9e 71 a4              cmp dword ptr [rax], 0xa4719e7a
+0039001C  74 0e                          je 0x39002c
+0039001E  ff c1                          inc ecx
+00390020  48 83 c0 10                    add rax, 0x10
+00390024  3b ca                          cmp ecx, edx
+00390026  72 ee                          jb 0x390016
+00390028  48 8b 43 18                    mov rax, qword ptr [rbx + 0x18]
+0039002C  8b 93 88 00 00 00              mov edx, dword ptr [rbx + 0x88]
+00390032  4c 8b 50 08                    mov r10, qword ptr [rax + 8]
+00390036  4c 8b 5b 70                    mov r11, qword ptr [rbx + 0x70]
+0039003A  4c 89 94 24 68 01 00 00        mov qword ptr [rsp + 0x168], r10
+00390042  48 89 b4 24 28 01 00 00        mov qword ptr [rsp + 0x128], rsi
+0039004A  4c 89 5c 24 70                 mov qword ptr [rsp + 0x70], r11
+0039004F  8b cf                          mov ecx, edi
+00390051  81 e2 ff ff ff 00              and edx, 0xffffff
+00390057  76 1d                          jbe 0x390076
+00390059  48 8b 83 80 00 00 00           mov rax, qword ptr [rbx + 0x80]
+00390060  81 38 75 ab 93 8f              cmp dword ptr [rax], 0x8f93ab75
+00390066  0f 84 f7 00 00 00              je 0x390163
+0039006C  ff c1                          inc ecx
+0039006E  48 83 c0 10                    add rax, 0x10
+00390072  3b ca                          cmp ecx, edx
+00390074  72 ea                          jb 0x390060
+00390076  48 8b f7                       mov rsi, rdi
+00390079  48 89 b4 24 60 01 00 00        mov qword ptr [rsp + 0x160], rsi
+00390081  4c 89 ac 24 18 01 00 00        mov qword ptr [rsp + 0x118], r13
+00390089  8b cf                          mov ecx, edi
+0039008B  85 d2                          test edx, edx
+0039008D  74 27                          je 0x3900b6
+0039008F  48 8b 83 80 00 00 00           mov rax, qword ptr [rbx + 0x80]
+00390096  66 66 0f 1f 84 00 00 00 00 00  nop word ptr [rax + rax]
+003900A0  81 38 7f d1 7b 40              cmp dword ptr [rax], 0x407bd17f
+003900A6  0f 84 c0 00 00 00              je 0x39016c
+003900AC  ff c1                          inc ecx
+003900AE  48 83 c0 10                    add rax, 0x10
+003900B2  3b ca                          cmp ecx, edx
+003900B4  72 ea                          jb 0x3900a0
+003900B6  4c 8b ef                       mov r13, rdi
+003900B9  48 8b 43 08                    mov rax, qword ptr [rbx + 8]
+003900BD  4c 89 bc 24 08 01 00 00        mov qword ptr [rsp + 0x108], r15
+003900C5  44 8b c7                       mov r8d, edi
+003900C8  48 8b 08                       mov rcx, qword ptr [rax]
+003900CB  48 8b 81 80 00 00 00           mov rax, qword ptr [rcx + 0x80]
+003900D2  48 8b 68 30                    mov rbp, qword ptr [rax + 0x30]
+003900D6  8b 43 50                       mov eax, dword ptr [rbx + 0x50]
+003900D9  48 89 6c 24 78                 mov qword ptr [rsp + 0x78], rbp
+003900DE  25 ff ff ff 00                 and eax, 0xffffff
+003900E3  76 1f                          jbe 0x390104
+003900E5  48 8b 4b 48                    mov rcx, qword ptr [rbx + 0x48]
+003900E9  0f 1f 80 00 00 00 00           nop dword ptr [rax]
+003900F0  81 39 9b 2e 59 b2              cmp dword ptr [rcx], 0xb2592e9b
+003900F6  74 7d                          je 0x390175
+003900F8  41 ff c0                       inc r8d
+003900FB  48 83 c1 10                    add rcx, 0x10
+003900FF  44 3b c0                       cmp r8d, eax
+00390102  72 ec                          jb 0x3900f0
+00390104  4c 8b ff                       mov r15, rdi
+00390107  40 38 3d c6 46 33 02           cmp byte ptr [rip + 0x23346c6], dil
+0039010E  75 12                          jne 0x390122
+00390110  48 8b 0d c9 46 33 02           mov rcx, qword ptr [rip + 0x23346c9]
+00390117  48 85 c9                       test rcx, rcx
+0039011A  74 06                          je 0x390122
+0039011C  40 38 79 78                    cmp byte ptr [rcx + 0x78], dil
+00390120  75 59                          jne 0x39017b
+00390122  41 f7 41 08 ff ff ff 00        test dword ptr [r9 + 8], 0xffffff
+0039012A  77 4f                          ja 0x39017b
+0039012C  41 f7 42 08 ff ff ff 00        test dword ptr [r10 + 8], 0xffffff
+00390134  77 45                          ja 0x39017b
+00390136  ba 35 47 e9 b0                 mov edx, 0xb0e94735
+0039013B  48 8b cb                       mov rcx, rbx
+0039013E  e8 fd 35 ff ff                 call 0x383740
+00390143  4d 8b cd                       mov r9, r13
+00390146  4c 8b c6                       mov r8, rsi
+00390149  48 8b cb                       mov rcx, rbx
+0039014C  48 8b d0                       mov rdx, rax
+0039014F  48 89 6c 24 28                 mov qword ptr [rsp + 0x28], rbp
+00390154  4c 89 7c 24 20                 mov qword ptr [rsp + 0x20], r15
+00390159  e8 d2 83 00 00                 call 0x398530
+0039015E  e9 f2 03 00 00                 jmp 0x390555
+00390163  48 8b 70 08                    mov rsi, qword ptr [rax + 8]
+00390167  e9 0d ff ff ff                 jmp 0x390079
+0039016C  4c 8b 68 08                    mov r13, qword ptr [rax + 8]
+00390170  e9 44 ff ff ff                 jmp 0x3900b9
+00390175  4c 8b 79 08                    mov r15, qword ptr [rcx + 8]
+00390179  eb 8c                          jmp 0x390107
+0039017B  4c 89 a4 24 20 01 00 00        mov qword ptr [rsp + 0x120], r12
+00390183  4c 89 b4 24 10 01 00 00        mov qword ptr [rsp + 0x110], r14
+0039018B  0f 29 b4 24 f0 00 00 00        movaps xmmword ptr [rsp + 0xf0], xmm6
+00390193  0f 29 bc 24 e0 00 00 00        movaps xmmword ptr [rsp + 0xe0], xmm7
+0039019B  44 0f 29 84 24 d0 00 00 00     movaps xmmword ptr [rsp + 0xd0], xmm8
+003901A4  44 8b c7                       mov r8d, edi
+003901A7  44 0f 29 8c 24 c0 00 00 00     movaps xmmword ptr [rsp + 0xc0], xmm9
+003901B0  85 d2                          test edx, edx
+003901B2  74 24                          je 0x3901d8
+003901B4  48 8b 8b 80 00 00 00           mov rcx, qword ptr [rbx + 0x80]
+003901BB  0f 1f 44 00 00                 nop dword ptr [rax + rax]
+003901C0  81 39 f4 97 13 d3              cmp dword ptr [rcx], 0xd31397f4
+003901C6  0f 84 7a 01 00 00              je 0x390346
+003901CC  41 ff c0                       inc r8d
+003901CF  48 83 c1 10                    add rcx, 0x10
+003901D3  44 3b c2                       cmp r8d, edx
+003901D6  72 e8                          jb 0x3901c0
+003901D8  4c 8b e7                       mov r12, rdi
+003901DB  48 8b 4b 68                    mov rcx, qword ptr [rbx + 0x68]
+003901DF  8b d7                          mov edx, edi
+003901E1  48 89 8c 24 80 00 00 00        mov qword ptr [rsp + 0x80], rcx
+003901E9  85 c0                          test eax, eax
+003901EB  74 1a                          je 0x390207
+003901ED  48 8b 4b 48                    mov rcx, qword ptr [rbx + 0x48]
+003901F1  81 39 74 18 18 21              cmp dword ptr [rcx], 0x21181874
+003901F7  0f 84 52 01 00 00              je 0x39034f
+003901FD  ff c2                          inc edx
+003901FF  48 83 c1 10                    add rcx, 0x10
+00390203  3b d0                          cmp edx, eax
+00390205  72 ea                          jb 0x3901f1
+00390207  4c 8b f7                       mov r14, rdi
+0039020A  8b d7                          mov edx, edi
+0039020C  85 c0                          test eax, eax
+0039020E  74 1a                          je 0x39022a
+00390210  48 8b 4b 48                    mov rcx, qword ptr [rbx + 0x48]
+00390214  81 39 6a 98 10 1c              cmp dword ptr [rcx], 0x1c10986a
+0039021A  0f 84 38 01 00 00              je 0x390358
+00390220  ff c2                          inc edx
+00390222  48 83 c1 10                    add rcx, 0x10
+00390226  3b d0                          cmp edx, eax
+00390228  72 ea                          jb 0x390214
+0039022A  48 8b ef                       mov rbp, rdi
+0039022D  f3 0f 10 15 1b 28 ce 01        movss xmm2, dword ptr [rip + 0x1ce281b]
+00390235  f3 41 0f 10 a3 d8 bc 00 00     movss xmm4, dword ptr [r11 + 0xbcd8]
+0039023E  f3 41 0f 10 ab dc bc 00 00     movss xmm5, dword ptr [r11 + 0xbcdc]
+00390247  41 8b 83 f0 bc 00 00           mov eax, dword ptr [r11 + 0xbcf0]
+0039024E  89 84 24 88 00 00 00           mov dword ptr [rsp + 0x88], eax
+00390255  41 8b 83 f4 bc 00 00           mov eax, dword ptr [r11 + 0xbcf4]
+0039025C  89 84 24 8c 00 00 00           mov dword ptr [rsp + 0x8c], eax
+00390263  41 8b 83 f8 bc 00 00           mov eax, dword ptr [r11 + 0xbcf8]
+0039026A  f3 41 0f 10 b3 e0 bc 00 00     movss xmm6, dword ptr [r11 + 0xbce0]
+00390273  f3 0f 10 3d bd 65 16 02        movss xmm7, dword ptr [rip + 0x21665bd]
+0039027B  f3 44 0f 10 05 b8 65 16 02     movss xmm8, dword ptr [rip + 0x21665b8]
+00390284  89 84 24 90 00 00 00           mov dword ptr [rsp + 0x90], eax
+0039028B  f3 44 0f 10 0d ac 65 16 02     movss xmm9, dword ptr [rip + 0x21665ac]
+00390294  f3 0f 11 a4 24 98 00 00 00     movss dword ptr [rsp + 0x98], xmm4
+0039029D  f3 0f 11 ac 24 9c 00 00 00     movss dword ptr [rsp + 0x9c], xmm5
+003902A6  0f 57 e2                       xorps xmm4, xmm2
+003902A9  0f 57 ea                       xorps xmm5, xmm2
+003902AC  0f 28 dc                       movaps xmm3, xmm4
+003902AF  f3 0f 59 df                    mulss xmm3, xmm7
+003902B3  0f 28 c5                       movaps xmm0, xmm5
+003902B6  f3 0f 11 b4 24 a0 00 00 00     movss dword ptr [rsp + 0xa0], xmm6
+003902BF  f3 41 0f 59 c0                 mulss xmm0, xmm8
+003902C4  0f 57 f2                       xorps xmm6, xmm2
+003902C7  0f 28 ce                       movaps xmm1, xmm6
+003902CA  f3 0f 58 d8                    addss xmm3, xmm0
+003902CE  f3 41 0f 59 c9                 mulss xmm1, xmm9
+003902D3  f3 0f 58 d9                    addss xmm3, xmm1
+003902D7  0f 57 da                       xorps xmm3, xmm2
+003902DA  f3 0f 10 15 72 13 ce 01        movss xmm2, dword ptr [rip + 0x1ce1372]
+003902E2  0f 28 c3                       movaps xmm0, xmm3
+003902E5  0f 28 ca                       movaps xmm1, xmm2
+003902E8  f3 0f 59 c3                    mulss xmm0, xmm3
+003902EC  f3 0f 5c c8                    subss xmm1, xmm0
+003902F0  0f 57 c0                       xorps xmm0, xmm0
+003902F3  f3 0f 59 0d b9 12 ce 01        mulss xmm1, dword ptr [rip + 0x1ce12b9]
+003902FB  f3 0f 5c d1                    subss xmm2, xmm1
+003902FF  0f 2f c2                       comiss xmm0, xmm2
+00390302  77 5d                          ja 0x390361
+00390304  f3 0f 10 05 dc 12 ce 01        movss xmm0, dword ptr [rip + 0x1ce12dc]
+0039030C  f3 0f 51 ca                    sqrtss xmm1, xmm2
+00390310  f3 0f 59 d8                    mulss xmm3, xmm0
+00390314  f3 0f 59 e0                    mulss xmm4, xmm0
+00390318  f3 0f 59 e8                    mulss xmm5, xmm0
+0039031C  f3 0f 5c d9                    subss xmm3, xmm1
+00390320  0f 28 d3                       movaps xmm2, xmm3
+00390323  0f 28 cb                       movaps xmm1, xmm3
+00390326  f3 41 0f 59 d9                 mulss xmm3, xmm9
+0039032B  f3 0f 59 f0                    mulss xmm6, xmm0
+0039032F  f3 0f 59 d7                    mulss xmm2, xmm7
+00390333  f3 0f 58 d4                    addss xmm2, xmm4
+00390337  f3 0f 58 de                    addss xmm3, xmm6
+0039033B  f3 41 0f 59 c8                 mulss xmm1, xmm8
+00390340  f3 0f 58 cd                    addss xmm1, xmm5
+00390344  eb 36                          jmp 0x39037c
+00390346  4c 8b 61 08                    mov r12, qword ptr [rcx + 8]
+0039034A  e9 8c fe ff ff                 jmp 0x3901db
+0039034F  4c 8b 71 08                    mov r14, qword ptr [rcx + 8]
+00390353  e9 b2 fe ff ff                 jmp 0x39020a
+00390358  48 8b 69 08                    mov rbp, qword ptr [rcx + 8]
+0039035C  e9 cc fe ff ff                 jmp 0x39022d
+00390361  f3 0f 10 9c 24 a0 00 00 00     movss xmm3, dword ptr [rsp + 0xa0]
+0039036A  f3 0f 10 8c 24 9c 00 00 00     movss xmm1, dword ptr [rsp + 0x9c]
+00390373  f3 0f 10 94 24 98 00 00 00     movss xmm2, dword ptr [rsp + 0x98]
+0039037C  48 8b 05 55 38 17 02           mov rax, qword ptr [rip + 0x2173855]
+00390383  48 8b 94 24 50 01 00 00        mov rdx, qword ptr [rsp + 0x150]
+0039038B  f3 0f 11 94 24 b0 00 00 00     movss dword ptr [rsp + 0xb0], xmm2
+00390394  48 63 48 48                    movsxd rcx, dword ptr [rax + 0x48]
+00390398  f3 0f 11 8c 24 b4 00 00 00     movss dword ptr [rsp + 0xb4], xmm1
+003903A1  f3 0f 11 9c 24 b8 00 00 00     movss dword ptr [rsp + 0xb8], xmm3
+003903AA  48 ff c1                       inc rcx
+003903AD  c7 84 24 bc 00 00 00 00 00 80 3f mov dword ptr [rsp + 0xbc], 0x3f800000
+003903B8  48 03 c9                       add rcx, rcx
+003903BB  66 0f 6f 84 24 b0 00 00 00     movdqa xmm0, xmmword ptr [rsp + 0xb0]
+003903C4  66 0f 7f 44 ca 10              movdqa xmmword ptr [rdx + rcx*8 + 0x10], xmm0
+003903CA  49 8b 8b c0 39 00 00           mov rcx, qword ptr [r11 + 0x39c0]
+003903D1  48 8b 01                       mov rax, qword ptr [rcx]
+003903D4  ff 50 58                       call qword ptr [rax + 0x58]
+003903D7  4c 8b 44 24 70                 mov r8, qword ptr [rsp + 0x70]
+003903DC  48 8b 94 24 50 01 00 00        mov rdx, qword ptr [rsp + 0x150]
+003903E4  49 81 c0 1c 3a 00 00           add r8, 0x3a1c
+003903EB  48 83 c2 10                    add rdx, 0x10
+003903EF  48 8b c8                       mov rcx, rax
+003903F2  48 8b f0                       mov rsi, rax
+003903F5  e8 46 e5 f9 ff                 call 0x32e940
+003903FA  4c 8b 84 24 58 01 00 00        mov r8, qword ptr [rsp + 0x158]
+00390402  44 0f 28 8c 24 c0 00 00 00     movaps xmm9, xmmword ptr [rsp + 0xc0]
+0039040B  44 0f 28 84 24 d0 00 00 00     movaps xmm8, xmmword ptr [rsp + 0xd0]
+00390414  0f 28 bc 24 e0 00 00 00        movaps xmm7, xmmword ptr [rsp + 0xe0]
+0039041C  41 f7 40 08 ff ff ff 00        test dword ptr [r8 + 8], 0xffffff
+00390424  0f 28 b4 24 f0 00 00 00        movaps xmm6, xmmword ptr [rsp + 0xf0]
+0039042C  76 1c                          jbe 0x39044a
+0039042E  48 8b 94 24 50 01 00 00        mov rdx, qword ptr [rsp + 0x150]
+00390436  48 8b ce                       mov rcx, rsi
+00390439  48 83 c2 10                    add rdx, 0x10
+0039043D  e8 ce e8 f9 ff                 call 0x32ed10
+00390442  4c 8b 84 24 58 01 00 00        mov r8, qword ptr [rsp + 0x158]
+0039044A  8b 93 88 00 00 00              mov edx, dword ptr [rbx + 0x88]
+00390450  8b cf                          mov ecx, edi
+00390452  81 e2 ff ff ff 00              and edx, 0xffffff
+00390458  76 1f                          jbe 0x390479
+0039045A  48 8b 83 80 00 00 00           mov rax, qword ptr [rbx + 0x80]
+00390461  81 38 04 50 1f 1e              cmp dword ptr [rax], 0x1e1f5004
+00390467  74 0c                          je 0x390475
+00390469  ff c1                          inc ecx
+0039046B  48 83 c0 10                    add rax, 0x10
+0039046F  3b ca                          cmp ecx, edx
+00390471  72 ee                          jb 0x390461
+00390473  eb 04                          jmp 0x390479
+00390475  48 8b 78 08                    mov rdi, qword ptr [rax + 8]
+00390479  48 8b 05 18 3f 17 02           mov rax, qword ptr [rip + 0x2173f18]
+00390480  48 8b 74 24 78                 mov rsi, qword ptr [rsp + 0x78]
+00390485  4c 8b 8c 24 80 00 00 00        mov r9, qword ptr [rsp + 0x80]
+0039048D  48 63 48 48                    movsxd rcx, dword ptr [rax + 0x48]
+00390491  48 8d 84 24 88 00 00 00        lea rax, [rsp + 0x88]
+00390499  48 89 bc 24 b0 00 00 00        mov qword ptr [rsp + 0xb0], rdi
+003904A1  66 0f 6f 84 24 b0 00 00 00     movdqa xmm0, xmmword ptr [rsp + 0xb0]
+003904AA  48 8b bc 24 60 01 00 00        mov rdi, qword ptr [rsp + 0x160]
+003904B2  48 89 44 24 68                 mov qword ptr [rsp + 0x68], rax
+003904B7  48 83 c1 02                    add rcx, 2
+003904BB  48 c1 e1 04                    shl rcx, 4
+003904BF  48 8d 84 24 98 00 00 00        lea rax, [rsp + 0x98]
+003904C7  48 03 8b 08 01 00 00           add rcx, qword ptr [rbx + 0x108]
+003904CE  48 89 44 24 60                 mov qword ptr [rsp + 0x60], rax
+003904D3  48 8b 84 24 68 01 00 00        mov rax, qword ptr [rsp + 0x168]
+003904DB  48 89 6c 24 58                 mov qword ptr [rsp + 0x58], rbp
+003904E0  4c 89 74 24 50                 mov qword ptr [rsp + 0x50], r14
+003904E5  4c 89 6c 24 48                 mov qword ptr [rsp + 0x48], r13
+003904EA  66 0f 7f 01                    movdqa xmmword ptr [rcx], xmm0
+003904EE  48 8b 8c 24 50 01 00 00        mov rcx, qword ptr [rsp + 0x150]
+003904F6  48 89 7c 24 40                 mov qword ptr [rsp + 0x40], rdi
+003904FB  4c 89 64 24 38                 mov qword ptr [rsp + 0x38], r12
+00390500  48 89 74 24 30                 mov qword ptr [rsp + 0x30], rsi
+00390505  48 89 44 24 28                 mov qword ptr [rsp + 0x28], rax
+0039050A  4c 89 44 24 20                 mov qword ptr [rsp + 0x20], r8
+0039050F  4c 8b 44 24 70                 mov r8, qword ptr [rsp + 0x70]
+00390514  48 8d 51 10                    lea rdx, [rcx + 0x10]
+00390518  e8 63 00 00 00                 call 0x390580
+0039051D  ba 35 47 e9 b0                 mov edx, 0xb0e94735
+00390522  48 8b cb                       mov rcx, rbx
+00390525  e8 16 32 ff ff                 call 0x383740
+0039052A  4d 8b cd                       mov r9, r13
+0039052D  4c 8b c7                       mov r8, rdi
+00390530  48 8b cb                       mov rcx, rbx
+00390533  48 8b d0                       mov rdx, rax
+00390536  48 89 74 24 28                 mov qword ptr [rsp + 0x28], rsi
+0039053B  4c 89 7c 24 20                 mov qword ptr [rsp + 0x20], r15
+00390540  e8 eb 7f 00 00                 call 0x398530
+00390545  4c 8b b4 24 10 01 00 00        mov r14, qword ptr [rsp + 0x110]
+0039054D  4c 8b a4 24 20 01 00 00        mov r12, qword ptr [rsp + 0x120]
+00390555  4c 8b bc 24 08 01 00 00        mov r15, qword ptr [rsp + 0x108]
+0039055D  4c 8b ac 24 18 01 00 00        mov r13, qword ptr [rsp + 0x118]
+00390565  48 8b b4 24 28 01 00 00        mov rsi, qword ptr [rsp + 0x128]
+0039056D  32 c0                          xor al, al
+0039056F  48 81 c4 30 01 00 00           add rsp, 0x130
+00390576  5f                             pop rdi
+00390577  5d                             pop rbp
+00390578  5b                             pop rbx
+00390579  c3                             ret 

@@ -1,0 +1,252 @@
+# Summary (static): merged or inlined?
+# Both builds have exactly 22 functions that draw through `call qword ptr [rax+0A0h]` in the recorder range
+# (Steam 0x2996F0..0x2AA9C0, GOG 0x30FC00..0x324440). 8 pairs are mapped (worldOpaque, wind, decal, forward/listX,
+# depth 0x29ABA0, depth 0x29D7B0, darkvision 0x2A5440, static sun 0x2A3C70). The remaining 14 Steam recorders
+# (0x2996F0, 0x29A270, 0x29B3E0, 0x29BD30, 0x29C600, 0x29CF10, 0x29DFB0, 0x29E7B0, 0x29F070, 0x29F890, 0x2A2490,
+# 0x2A3080, 0x2A4850, 0x2AA9C0) face exactly 14 GOG recorders with no Steam twin (0x30FC00, 0x317230, 0x317D20,
+# 0x3187B0, 0x31B0D0, 0x31BAF0, 0x31C530, 0x31D070, 0x31DB60, 0x31F010, 0x320480, 0x321440, 0x322440, 0x323440),
+# each with one [rax+0A0h] call. So none were merged or inlined: same count, same template, just not paired by the
+# matcher. Size grouping suggests the three static local shadow recorders (Steam 0x2A2490/0x2A3080/0x2A4850)
+# are GOG 0x321440/0x322440/0x323440 (4096 bytes each, next to the sun recorder 0x324440 at 4112), and the pass
+# recorders are the 2.1-2.9 KB group; 0x320480 (4032) is the remaining large one. Pair them by the pass-name
+# arguments and the ([rax+0A0h] call, test reg / je) tail before relying on any of them.
+
+# Unmapped Steam pass/shadow recorders: matcher candidates and the GOG [rax+0xA0] draw-call template
+
+0x29A270: function start not matched; top candidates 0x31DB60:2.48, 0x31D070:2.43, 0x317230:1.46
+0x29C600: function start not matched; top candidates 0x31DB60:2.51, 0x31D070:2.39, 0x317230:1.46
+0x29E7B0: function start not matched; top candidates 0x317230:2.53, 0x317D20:2.44, 0x31F010:1.40
+0x29F070: function start not matched; top candidates 0x317D20:2.45, 0x317230:2.41, 0x31F010:1.41
+0x2A2490: function start not matched; top candidates 0x322440:2.40, 0x321440:2.38, 0x323440:2.37
+0x2A3080: function start not matched; top candidates 0x323440:2.40, 0x321440:2.38, 0x322440:2.37
+0x2A4850: function start not matched; top candidates 0x321440:2.39, 0x323440:2.38, 0x322440:2.38
+
+# Steam functions with call [rax+0xA0] (count): mapped GOG twin
+
+steam 0x3D020 (1) -> 0x56850
+steam 0x3FBF0 (1) -> 0x5BA30
+steam 0x450D0 (3) -> 0x62310
+steam 0x45650 (1) -> 0x62CA0
+steam 0x458C0 (1) -> 0x633E0
+steam 0x459A0 (1) -> 0x62A20
+steam 0x5A170 (1) -> 0x7E220
+steam 0x5BF00 (1) -> 0x7FF10
+steam 0x5CFA0 (1) -> 0x81100
+steam 0xE6E80 (1) -> 0x126010
+steam 0xE8080 (1) -> 0x127BE0
+steam 0x17C0A0 (3) -> 0x1D5120
+steam 0x1A5A20 (1) -> 0x20CB10
+steam 0x1BE150 (1) -> 0x221B80
+steam 0x1CB6C0 (1) -> unmapped
+steam 0x239790 (1) -> 0x2A2340
+steam 0x23D680 (1) -> 0x2A65E0
+steam 0x23D6D0 (1) -> 0x2A66C0
+steam 0x2996F0 (1) -> unmapped
+steam 0x29A270 (1) UNMAPPED-RECORDER -> unmapped
+steam 0x29ABA0 (1) -> 0x31A600
+steam 0x29B3E0 (1) -> unmapped
+steam 0x29BD30 (1) -> unmapped
+steam 0x29C600 (1) UNMAPPED-RECORDER -> unmapped
+steam 0x29CF10 (1) -> unmapped
+steam 0x29D7B0 (1) -> 0x31FA30
+steam 0x29DFB0 (1) -> unmapped
+steam 0x29E7B0 (1) UNMAPPED-RECORDER -> unmapped
+steam 0x29F070 (1) UNMAPPED-RECORDER -> unmapped
+steam 0x29F890 (1) -> unmapped
+steam 0x2A0140 (1) -> 0x3191E0
+steam 0x2A09F0 (1) -> 0x319BF0
+steam 0x2A12A0 (1) -> 0x316720
+steam 0x2A1BE0 (1) -> 0x315D10
+steam 0x2A2490 (1) UNMAPPED-RECORDER -> unmapped
+steam 0x2A3080 (1) UNMAPPED-RECORDER -> unmapped
+steam 0x2A3C70 (1) -> 0x324440
+steam 0x2A4850 (1) UNMAPPED-RECORDER -> unmapped
+steam 0x2A5440 (1) -> 0x31E610
+steam 0x2AA9C0 (1) -> unmapped
+steam 0x2C4EF0 (1) -> 0x344A70
+steam 0x2DFD40 (1) -> 0x36D8E0
+steam 0x2E0900 (1) -> 0x367640
+steam 0x2ED6F0 (1) -> 0x3766A0
+steam 0x2EE860 (1) -> 0x377130
+steam 0x344D90 (1) -> unmapped
+steam 0x351780 (1) -> 0x3E6C60
+steam 0x3591B0 (1) -> 0x3E53D0
+steam 0x361BC0 (2) -> 0x3FF930
+steam 0x395440 (1) -> unmapped
+steam 0x462FD0 (1) -> unmapped
+steam 0x4F48F0 (1) -> 0x5DB230
+steam 0x4FEB70 (1) -> unmapped
+steam 0x4FF820 (1) -> 0x5ED8C0
+steam 0x503100 (1) -> 0x5F3480
+steam 0x53B090 (1) -> 0x642980
+steam 0x71BD10 (1) -> 0x8570C0
+steam 0x75C210 (1) -> 0x8A2890
+steam 0x7DD2A0 (1) -> unmapped
+steam 0x802980 (1) -> 0x96C6D0
+steam 0x8043A0 (1) -> unmapped
+steam 0x804850 (1) -> unmapped
+steam 0x852CB0 (1) -> 0x9CB680
+steam 0x87DD30 (1) -> 0x9FB850
+steam 0x8AD260 (2) -> 0xA38C80
+steam 0x8AF8A0 (2) -> 0xA373D0
+steam 0xC89CB0 (1) -> 0xE56850
+steam 0xCAD1B0 (1) -> 0xE78520
+steam 0xD01940 (1) -> 0xECCC20
+steam 0xD3C6C0 (3) -> 0xF07940
+steam 0xD3C840 (3) -> 0xF07AC0
+steam 0xD3C9C0 (1) -> 0xF07C40
+steam 0xD3CBE0 (6) -> 0xF07E60
+steam 0xD3CE40 (1) -> 0xF080C0
+steam 0xD3F650 (1) -> 0xF0B1C0
+steam 0xD3FB40 (1) -> 0xF0B6B0
+steam 0xD41EB0 (1) -> 0xF0D7F0
+steam 0xD421B0 (5) -> 0xF0DAF0
+steam 0xD424E0 (1) -> 0xF0DE20
+steam 0xD425B0 (1) -> 0xF0DEF0
+steam 0xD42860 (5) -> 0xF0E1A0
+steam 0xDFB2B0 (1) -> 0xFC40B0
+steam 0xDFB9F0 (1) -> 0xFC47F0
+steam 0xE04480 (1) -> 0xFCFEB0
+steam 0xE0FAC0 (1) -> 0xFDBAF0
+steam 0xE402A0 (1) -> 0x100BCD0
+steam 0xE42FE0 (1) -> 0x100EA40
+steam 0xEAFCC0 (2) -> 0x107B4B0
+steam 0xEB1040 (1) -> 0x107C830
+steam 0xEB1C90 (2) -> 0x107D480
+steam 0xFE1930 (1) -> 0x11AD150
+steam 0xFF5F80 (1) -> 0x11C14D0
+steam 0x103A910 (1) -> 0x1209270
+steam 0x10EF3B0 (1) -> 0x12BAA70
+steam 0x1103560 (1) -> 0x12CECF0
+steam 0x111A590 (1) -> 0x12E5E90
+steam 0x111F9B0 (1) -> 0x12EB0E0
+steam 0x11342E0 (1) -> 0x12FFC00
+steam 0x1141070 (1) -> 0x130C540
+steam 0x11491E0 (1) -> 0x1314700
+steam 0x115D940 (1) -> 0x1328EF0
+steam 0x115E910 (3) -> 0x1329E10
+steam 0x11D4B80 (1) -> 0x139F2DC
+steam 0x123BD90 (1) -> 0x1406EB0
+steam 0x123C770 (1) -> 0x1407890
+steam 0x123D060 (1) -> 0x1408180
+steam 0x123DAA0 (1) -> 0x1408BC0
+steam 0x128ED70 (1) -> 0x14599E0
+steam 0x129AA20 (1) -> 0x14657B0
+
+# GOG functions with call [rax+0xA0] (count, size): Steam twin
+
+gog 0x56850 (1, 435 bytes) <- steam 0x3D020
+gog 0x5BA30 (1, 4873 bytes) <- steam 0x3FBF0
+gog 0x62310 (5, 893 bytes) <- steam 0x450D0
+gog 0x62A20 (1, 448 bytes) <- steam 0x459A0
+gog 0x633E0 (1, 267 bytes) <- steam 0x458C0
+gog 0x659A0 (2, 2057 bytes) <- steam 0x48AD0
+gog 0x7E220 (1, 1518 bytes) <- steam 0x5A170
+gog 0x7FF10 (1, 4485 bytes) <- steam 0x5BF00
+gog 0x81100 (1, 3954 bytes) <- steam 0x5CFA0
+gog 0x126010 (1, 381 bytes) <- steam 0xE6E80
+gog 0x127BE0 (1, 236 bytes) <- steam 0xE8080
+gog 0x1BEDB0 (1, 2752 bytes) <- steam 0x161010
+gog 0x1D5120 (3, 1093 bytes) <- steam 0x17C0A0
+gog 0x20CB10 (1, 217 bytes) <- steam 0x1A5A20
+gog 0x221B80 (1, 754 bytes) <- steam 0x1BE150
+gog 0x2A2340 (1, 1826 bytes) <- steam 0x239790
+gog 0x2A66C0 (1, 114 bytes) <- steam 0x23D6D0
+gog 0x30FC00 (1, 2136 bytes) <- NO STEAM TWIN
+gog 0x315D10 (1, 2563 bytes) <- steam 0x2A1BE0
+gog 0x316720 (1, 2831 bytes) <- steam 0x2A12A0
+gog 0x317230 (1, 2787 bytes) <- NO STEAM TWIN
+gog 0x317D20 (1, 2698 bytes) <- NO STEAM TWIN
+gog 0x3187B0 (1, 2595 bytes) <- NO STEAM TWIN
+gog 0x3191E0 (1, 2563 bytes) <- steam 0x2A0140
+gog 0x319BF0 (1, 2563 bytes) <- steam 0x2A09F0
+gog 0x31A600 (1, 2764 bytes) <- steam 0x29ABA0
+gog 0x31B0D0 (1, 2585 bytes) <- NO STEAM TWIN
+gog 0x31BAF0 (1, 2611 bytes) <- NO STEAM TWIN
+gog 0x31C530 (1, 2867 bytes) <- NO STEAM TWIN
+gog 0x31D070 (1, 2791 bytes) <- NO STEAM TWIN
+gog 0x31DB60 (1, 2736 bytes) <- NO STEAM TWIN
+gog 0x31E610 (1, 2554 bytes) <- steam 0x2A5440
+gog 0x31F010 (1, 2577 bytes) <- NO STEAM TWIN
+gog 0x31FA30 (1, 2629 bytes) <- steam 0x29D7B0
+gog 0x320480 (1, 4032 bytes) <- NO STEAM TWIN
+gog 0x321440 (1, 4096 bytes) <- NO STEAM TWIN
+gog 0x322440 (1, 4096 bytes) <- NO STEAM TWIN
+gog 0x323440 (1, 4096 bytes) <- NO STEAM TWIN
+gog 0x324440 (1, 4112 bytes) <- steam 0x2A3C70
+gog 0x344A70 (1, 519 bytes) <- steam 0x2C4EF0
+gog 0x367640 (1, 227 bytes) <- steam 0x2E0900
+gog 0x36D8E0 (1, 3014 bytes) <- steam 0x2DFD40
+gog 0x3766A0 (1, 1131 bytes) <- steam 0x2ED6F0
+gog 0x377130 (1, 236 bytes) <- steam 0x2EE860
+gog 0x3E53D0 (1, 217 bytes) <- steam 0x3591B0
+gog 0x3E6C60 (1, 27957 bytes) <- steam 0x351780
+gog 0x3FDEB0 (1, 1483 bytes) <- steam 0x3619D0
+gog 0x3FF930 (2, 558 bytes) <- steam 0x361BC0
+gog 0x43FE40 (1, 587 bytes) <- NO STEAM TWIN
+gog 0x531510 (1, 165 bytes) <- NO STEAM TWIN
+gog 0x5DAA00 (1, 81 bytes) <- steam 0x4F2740
+gog 0x5DB230 (1, 948 bytes) <- steam 0x4F48F0
+gog 0x5ED8C0 (1, 1793 bytes) <- steam 0x4FF820
+gog 0x5EE550 (1, 156 bytes) <- NO STEAM TWIN
+gog 0x5F3480 (1, 1820 bytes) <- steam 0x503100
+gog 0x642980 (1, 699 bytes) <- steam 0x53B090
+gog 0x749FA0 (1, 822 bytes) <- steam 0x62BA10
+gog 0x7C9AC0 (1, 3013 bytes) <- steam 0x6970A0
+gog 0x7E8BE0 (1, 2678 bytes) <- steam 0x6B2C10
+gog 0x8570C0 (1, 519 bytes) <- steam 0x71BD10
+gog 0x8A2890 (1, 315 bytes) <- steam 0x75C210
+gog 0x8DDAB0 (1, 136 bytes) <- steam 0x78E6C0
+gog 0x937100 (1, 247 bytes) <- NO STEAM TWIN
+gog 0x96C6D0 (1, 95 bytes) <- steam 0x802980
+gog 0x96D100 (1, 3570 bytes) <- NO STEAM TWIN
+gog 0x96DFA0 (1, 455 bytes) <- NO STEAM TWIN
+gog 0x96E170 (1, 762 bytes) <- NO STEAM TWIN
+gog 0x9CB680 (1, 177 bytes) <- steam 0x852CB0
+gog 0x9FB850 (1, 155 bytes) <- steam 0x87DD30
+gog 0xA373D0 (2, 1950 bytes) <- steam 0x8AF8A0
+gog 0xA38C80 (2, 1279 bytes) <- steam 0x8AD260
+gog 0xB67380 (1, 1073 bytes) <- NO STEAM TWIN
+gog 0xE56850 (1, 192 bytes) <- steam 0xC89CB0
+gog 0xE78520 (1, 389 bytes) <- steam 0xCAD1B0
+gog 0xECCC20 (1, 2913 bytes) <- steam 0xD01940
+gog 0xF07940 (3, 372 bytes) <- steam 0xD3C6C0
+gog 0xF07AC0 (3, 372 bytes) <- steam 0xD3C840
+gog 0xF07C40 (1, 532 bytes) <- steam 0xD3C9C0
+gog 0xF07E60 (6, 588 bytes) <- steam 0xD3CBE0
+gog 0xF080C0 (1, 547 bytes) <- steam 0xD3CE40
+gog 0xF0B1C0 (1, 177 bytes) <- steam 0xD3F650
+gog 0xF0B6B0 (1, 170 bytes) <- steam 0xD3FB40
+gog 0xF0D7F0 (1, 310 bytes) <- steam 0xD41EB0
+gog 0xF0DAF0 (5, 800 bytes) <- steam 0xD421B0
+gog 0xF0DE20 (1, 195 bytes) <- steam 0xD424E0
+gog 0xF0DEF0 (1, 674 bytes) <- steam 0xD425B0
+gog 0xF0E1A0 (5, 1054 bytes) <- steam 0xD42860
+gog 0xFC40B0 (1, 1836 bytes) <- steam 0xDFB2B0
+gog 0xFC47F0 (1, 1403 bytes) <- steam 0xDFB9F0
+gog 0xFCFEB0 (1, 598 bytes) <- steam 0xE04480
+gog 0xFDBAF0 (1, 277 bytes) <- steam 0xE0FAC0
+gog 0x100BCD0 (1, 1571 bytes) <- steam 0xE402A0
+gog 0x100EA40 (1, 721 bytes) <- steam 0xE42FE0
+gog 0x107B4B0 (2, 1637 bytes) <- steam 0xEAFCC0
+gog 0x107C830 (1, 3135 bytes) <- steam 0xEB1040
+gog 0x107D480 (2, 3565 bytes) <- steam 0xEB1C90
+gog 0x11AD150 (1, 3532 bytes) <- steam 0xFE1930
+gog 0x11C14D0 (1, 342 bytes) <- steam 0xFF5F80
+gog 0x1209270 (1, 129 bytes) <- steam 0x103A910
+gog 0x12BAA70 (1, 270 bytes) <- steam 0x10EF3B0
+gog 0x12CECF0 (1, 393 bytes) <- steam 0x1103560
+gog 0x12E5E90 (1, 138 bytes) <- steam 0x111A590
+gog 0x12EB0E0 (1, 187 bytes) <- steam 0x111F9B0
+gog 0x12FFC00 (1, 205 bytes) <- steam 0x11342E0
+gog 0x130C540 (1, 477 bytes) <- steam 0x1141070
+gog 0x1314700 (1, 105 bytes) <- steam 0x11491E0
+gog 0x1328EF0 (1, 95 bytes) <- steam 0x115D940
+gog 0x1329E10 (3, 3986 bytes) <- steam 0x115E910
+gog 0x139F2DC (1, 191 bytes) <- steam 0x11D4B80
+gog 0x1406EB0 (1, 2524 bytes) <- steam 0x123BD90
+gog 0x1407890 (1, 2280 bytes) <- steam 0x123C770
+gog 0x1408180 (1, 2616 bytes) <- steam 0x123D060
+gog 0x1408BC0 (1, 2342 bytes) <- steam 0x123DAA0
+gog 0x14599E0 (1, 2172 bytes) <- steam 0x128ED70
+gog 0x14657B0 (1, 705 bytes) <- steam 0x129AA20

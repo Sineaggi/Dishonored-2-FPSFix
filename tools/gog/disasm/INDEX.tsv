@@ -1,0 +1,29 @@
+steam_rva	name	steam	gog	note
+0x2A23B4	worldOpaque_recorder	steam func 0x2A1BE0	gog func 0x315D10	Steam: function containing the draw call 0x2A23B4
+0x2A1AF0	worldOpaqueWind_recorder	steam func 0x2A12A0	gog func 0x316720	Steam: function containing the draw call 0x2A1AF0
+0x2A0914	worldDecal_recorder	steam func 0x2A0140	gog func 0x3191E0	Steam: function containing the draw call 0x2A0914
+0x2A09F0	forward_listX_recorder	steam func 0x2A09F0	gog func 0x319BF0	
+0x29ABA0	depth_recorder	steam func 0x29ABA0	gog func 0x31A600	
+0x29D7B0	depth_recorder	steam func 0x29D7B0	gog func 0x31FA30	
+0x2A5440	darkvision_recorder	steam func 0x2A5440	gog func 0x31E610	
+0x29B3E0	depthPass_recorder_cand	steam func 0x29B3E0	gog func 0x31C530	(GOG = matcher candidate, weak)
+0x29BD30	depthPass_recorder_cand	steam func 0x29BD30	gog func 0x31BAF0	(GOG = matcher candidate, weak)
+0x29CF10	depth_recorder_cand	steam func 0x29CF10	gog func 0x31B0D0	(GOG = matcher candidate, weak)
+0x29DFB0	darkvision_recorder_cand	steam func 0x29DFB0	gog func 0x31F010	(GOG = matcher candidate, weak)
+0x29F890	water_recorder_cand	steam func 0x29F890	gog func 0x3187B0	(GOG = matcher candidate, weak)
+0x2AA9C0	postTonemap_recorder_cand	steam func 0x2AA9C0	gog func 0x30FC00	(GOG = matcher candidate, weak)
+0x2A3C70	shadow_static_sun_recorder	steam func 0x2A3C70	gog func 0x324440	
+0x328C60	shadow_dynamic_casters	steam func 0x328C60	gog func 0x3CACE0	
+0x329120	shadow_dynamic_casters	steam func 0x329120	gog func 0x3CA3B0	
+0x32D4B0	shadow_job	steam func 0x32D4B0	gog func 0x3C7090	
+0x2BB550	shadow_draw_cand	steam func 0x2BB550	gog func 0x3392A0	(GOG = matcher candidate, weak)
+0x3045A0	pass_task_RENDER_WATER	steam func 0x3045A0	gog func 0x38FFB0	
+0x305BE0	pass_task_SSAO	steam func 0x305BE0	gog func 0x393270	
+0x32C7F0	pass_task_SCREENSHADOWS	steam func 0x32C7F0	gog func 0x3C8240	
+0x319900	ModelSurfaceDraw	steam func 0x319900	gog func 0x3AC830	
+0x340410	Build_MV_MVP	steam func 0x340410	gog func 0x3D9930	
+0x319C33	func_with_return_0x319C33	steam func 0x319BB0	gog func 0x3AC080	(GOG return 0x3AC0FE)
+0x31B7D0	func_with_return_0x31B7D0	steam func 0x31AD30	gog func 0x3AFB40	(GOG return 0x3B064B)
+0x3586A0	per_view_parm_setup	steam func 0x3586A0	gog func 0x3E56C0	
+0x351E87	func_with_return_0x351E87	steam func 0x351780	gog func 0x3E6C60	(GOG return 0x3E7354)
+0x319560	gpu_copy_cand	steam func 0x319560	gog func 0x3ACD00	(GOG = matcher candidate, weak)
