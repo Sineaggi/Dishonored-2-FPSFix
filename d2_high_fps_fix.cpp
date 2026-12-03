@@ -11323,12 +11323,8 @@ void InstallShadowProbes() {
         probe.casterLoop = sites[index].casterLoop;
         char description[64];
         snprintf(description, sizeof(description), "shadow probe %s", probe.name);
-        if (InstallInlineHook(sites[index].rva, sites[index].bytes, sites[index].length,
-                              hooks[index], reinterpret_cast<void**>(&probe.original),
-                              description)) {
-            Log("Installed the %s hook at RVA 0x%llX.", description,
-                static_cast<unsigned long long>(sites[index].rva));
-        }
+        InstallInlineHook(sites[index].rva, sites[index].bytes, sites[index].length, hooks[index],
+                          reinterpret_cast<void**>(&probe.original), description);
     }
 }
 
@@ -14216,6 +14212,7 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
     D2_ZONE_BEGIN(zExport, "render-world export");
     BuildRenderWorldExport(world, worldRestarted, context, hasContext, g_sourceDirtyScratch);
     D2_ZONE_END(zExport);
+    MaybeLogShadowOwnerEntries();  // RenderWorldExport=0: the export logs nothing
     g_sourceDirtyScratch.clear();
 
     const std::uint64_t end = ReadPerformanceCounter();
