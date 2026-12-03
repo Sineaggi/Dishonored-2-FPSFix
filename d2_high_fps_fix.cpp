@@ -16909,9 +16909,11 @@ constexpr std::uintptr_t kSteamTimeScalePushRva = 0x80EB40;
 constexpr std::uintptr_t kSteamTimeScalePopRva = 0x80EDE0;
 constexpr std::uintptr_t kSteamBendTimeAllowedRva = 0x6482E0;
 
-using TimeScalePushFn = void(__fastcall*)(void*, std::uint32_t*, void*, float, float, float,
+// Push(manager, &id, world, unbent, easeIn, flag); Pop(manager, id, easeOut), as
+// the wheel calls them (0x4F74C7): floats take their positional slots (xmm2/3).
+using TimeScalePushFn = void(__fastcall*)(void*, std::uint32_t*, float, float, float,
                                           std::uint8_t);
-using TimeScalePopFn = void(__fastcall*)(void*, std::uint32_t, void*, float);
+using TimeScalePopFn = void(__fastcall*)(void*, std::uint32_t, float);
 using BendTimeAllowedFn = bool(__fastcall*)(void*);
 
 bool g_slowMotionKeyWasDown = false;
@@ -16950,7 +16952,7 @@ void UpdateSlowMotionKey() {
     void* manager = gameLocal + kGameLocalTimeScaleManagerOffset;
     if (g_slowMotionRequested) {
         reinterpret_cast<TimeScalePopFn>(g_executableBase + kSteamTimeScalePopRva)(
-            manager, g_slowMotionRequestId, nullptr, g_slowMotionEaseOut);
+            manager, g_slowMotionRequestId, g_slowMotionEaseOut);
         g_slowMotionRequested = false;
         PlayToggleCue(ToggleCue::Off);
         Log("SlowMotionKey: released time bend %u (ease-out %.2f s, thread %lu).",
@@ -16966,7 +16968,7 @@ void UpdateSlowMotionKey() {
     }
     std::uint32_t id = 0;
     reinterpret_cast<TimeScalePushFn>(g_executableBase + kSteamTimeScalePushRva)(
-        manager, &id, nullptr, g_slowMotionWorldScale, g_slowMotionUnbentScale,
+        manager, &id, g_slowMotionWorldScale, g_slowMotionUnbentScale,
         g_slowMotionEaseIn, 0);
     g_slowMotionRequestId = id;
     g_slowMotionRequested = true;
