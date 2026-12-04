@@ -12651,6 +12651,43 @@ RwSurfaceSignature ReadSurfaceSignature(const unsigned char* model, bool skinned
 
 // Re-reads a model's surfaces into a new slice when its list changed.
 // Returns true when it did.
+
+// Per-surface material overrides (Steam 0x235990, idRenderModelStatic): for
+// each surface i with a non-null override in [model+0x18A0][i] (count
+// [model+0x18A8]) it writes surface.material in place, then recomputes the
+// bounds. Called by the LOD switch 0x268B10 (which then MarkDirties) and by
+// game-side paths that do not (found with SurfaceWriteWatch: 0x87B1F0,
+// 0x171656). These were the export's stale "unmoved in-place" rewrites. A
+// pass-through hook flags the model's handle; the next export build re-reads
+// that model's surfaces.
+constexpr D2Addr kMaterialOverridesAddr = {
+    {0x235990, 0}, {15, 0},
+    {{0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x60, 0x33, 0xFF, 0x48, 0x8B, 0xD9}, {}},
+    {15, 0}, {0, 0}, "func (apply per-surface material overrides; Steam only so far)"};
+using MaterialOverridesFn = void(__fastcall*)(void*);
+MaterialOverridesFn g_originalMaterialOverrides = nullptr;
+std::vector<std::atomic<std::uint8_t>> g_rwMaterialRewrite(65536);
+std::atomic<std::uint64_t> g_rwMaterialRewriteCalls{0};
+std::atomic<std::uint64_t> g_rwMaterialRewriteCaught{0};
+
+void __fastcall HookMaterialOverrides(void* model) {
+    g_originalMaterialOverrides(model);
+    g_rwMaterialRewriteCalls.fetch_add(1, std::memory_order_relaxed);
+    if (model != nullptr) {
+        std::uint16_t handle = 0;
+        memcpy(&handle, static_cast<const unsigned char*>(model) + kRenderModelHandleOffset, sizeof(handle));
+        g_rwMaterialRewrite[handle].store(1, std::memory_order_release);
+    }
+}
+
+bool InstallMaterialOverridesHook() {
+    if (g_originalMaterialOverrides != nullptr) {
+        return true;
+    }
+    return InstallBuildHook(kMaterialOverridesAddr, reinterpret_cast<const void*>(&HookMaterialOverrides),
+                            reinterpret_cast<void**>(&g_originalMaterialOverrides), "material overrides");
+}
+
 bool RefreshModelSurfaces(D2RWModel& entry, const unsigned char* model, std::uint32_t handle) {
     if (handle >= g_rwSurfaceListSeen.size()) {
         g_rwSurfaceListSeen.resize(static_cast<std::size_t>(handle) + 1);
@@ -12995,6 +13032,24 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     for (std::uint32_t handle : g_rwPolled) {
         NoteRenderWorldMoved(view, g_rwModels[handle].model,
                              static_cast<std::uint16_t>(handle));
+    }
+    // Models whose material overrides the game re-applied (in-place surface
+    // writes the move/dirty paths do not see): re-read their surfaces.
+    for (std::uint32_t handle = 0; handle < g_rwModels.size() && handle < g_rwMaterialRewrite.size(); ++handle) {
+        if (g_rwMaterialRewrite[handle].load(std::memory_order_relaxed) == 0) {
+            continue;
+        }
+        g_rwMaterialRewrite[handle].store(0, std::memory_order_relaxed);
+        D2RWModel& entry = g_rwModels[handle];
+        if ((entry.flags & (kRwAlive | kRwSkinned | kRwGeometryChanged)) != kRwAlive ||
+            handle >= g_rwSlotPointer.size() || g_rwSlotPointer[handle] != entry.model) {
+            continue;
+        }
+        if (RefreshModelSurfaces(entry, static_cast<const unsigned char*>(entry.model), handle)) {
+            entry.flags |= kRwGeometryChanged;
+            g_rwGeometryChanged.push_back(handle);
+            g_rwMaterialRewriteCaught.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     // Unmoved rigid models whose entries the game rewrote in place: rare (8
     // in two minutes at slot 9, against about 600 on moved models, which the
@@ -13517,12 +13572,14 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     skinnedEmpty += (entry.flags & kRwAlive) != 0 && entry.surfaceCount == 0;
                 }
                 Log("RenderWorldExport geometry: %zu surfaces, %zu streams, %zu skinned "
-                    "(%u alive with 0 surfaces), re-reads %llu (unmoved in-place changes %llu, rigid hash faults %llu), compactions %llu, skinned read faults %llu, buffers rejected %llu; "
+                    "(%u alive with 0 surfaces), re-reads %llu (unmoved in-place changes %llu, rigid hash faults %llu, material overrides %llu calls / %llu caught), compactions %llu, skinned read faults %llu, buffers rejected %llu; "
                     "unknown decl %u, not indexed %u, buffers not ID3D11Buffer %u%s.",
                     g_rwSurfaces.size(), g_rwStreams.size(), g_rwSkinnedHandles.size(),
                     skinnedEmpty, static_cast<unsigned long long>(g_rwSurfaceRereads),
                     static_cast<unsigned long long>(g_rwInPlaceSurfaceChanges),
                     static_cast<unsigned long long>(g_rwRigidHashFaults),
+                    static_cast<unsigned long long>(g_rwMaterialRewriteCalls.load()),
+                    static_cast<unsigned long long>(g_rwMaterialRewriteCaught.load()),
                     static_cast<unsigned long long>(g_rwCompactions),
                     static_cast<unsigned long long>(g_rwSkinnedReadFaults),
                     static_cast<unsigned long long>(g_rwBuffersRejected),
@@ -18646,6 +18703,7 @@ DWORD WINAPI InstallThread(void*) {
             InstallModelMatricesHook();
             InstallModelSurfaceDrawHook();
             InstallStaticDrawOwnerHooks();
+            InstallMaterialOverridesHook();
             InstallShadowOwnerHooks();
             InstallPassTaskHooks();
         }
