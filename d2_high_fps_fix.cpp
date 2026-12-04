@@ -13381,6 +13381,15 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     RefreshCasterBytes(world, handleCount);
     g_rwSnapshot.extensions = 63;
     g_rwSnapshot.worldFreeSerial = g_apiWorldFreeSerial.load(std::memory_order_acquire);
+    {
+        static std::uint64_t loggedSerial = ~0ull;
+        if (g_renderWorldExportLog && g_rwSnapshot.worldFreeSerial != loggedSerial) {
+            loggedSerial = g_rwSnapshot.worldFreeSerial;
+            Log("RenderWorldExport snapshot worldFreeSerial %llu (build of frame %u, load generation %u).",
+                static_cast<unsigned long long>(loggedSerial), g_rwSnapshot.frameIndex,
+                g_loadGeneration.load(std::memory_order_relaxed));
+        }
+    }
     g_rwSnapshot.casterBytes = g_rwCasterBytes.data();
     g_rwSnapshot.loadGeneration = g_loadGeneration.load(std::memory_order_acquire);
     g_rwSnapshot.loadState = CurrentLoadState();
@@ -17486,8 +17495,9 @@ void NoteWorldFreed(void* world, const char* what) {
     g_worldFreeSerial.fetch_add(1, std::memory_order_acq_rel);
     static std::atomic<int> logged{0};
     if (logged.fetch_add(1) < 64) {
-        Log("Render world %p: %s; every model of it is forgotten (generation %llu).", world,
-            what, static_cast<unsigned long long>(g_sourceWorldGeneration.load()));
+        Log("Render world %p: %s; every model of it is forgotten (generation %llu, world free serial %llu).",
+            world, what, static_cast<unsigned long long>(g_sourceWorldGeneration.load()),
+            static_cast<unsigned long long>(g_apiWorldFreeSerial.load()));
     }
     if (g_cameraCutLog) {
         LogCameraCut("CameraCut world: serial %llu, %s on world %p.", CutSerial(), what, world);
