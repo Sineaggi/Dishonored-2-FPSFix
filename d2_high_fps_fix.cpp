@@ -12978,6 +12978,7 @@ std::vector<std::uint32_t> g_rwPendingFlagHandles;
 bool g_rwPendingFlagsValid = false;
 std::uint64_t g_rwPendingFlagChecks = 0;
 std::uint64_t g_rwPendingFlagMisses = 0;
+std::uint64_t g_rwPendingFlagNotExported = 0;
 bool CopyCasterBytes(const std::uint8_t* table, std::uint8_t* out, std::uint32_t count);
 std::vector<std::uint16_t> g_rwPendingFlagWords;
 bool CopyFlagWords(const unsigned char* world, std::uint16_t* out, std::uint32_t count) {
@@ -13025,6 +13026,12 @@ void CheckPendingFlagStamps() {
         if (handle >= g_rwChangeBuild.size() || handle >= g_rwSlotPointer.size() ||
             g_rwSlotPointer[handle] == nullptr) {
             continue;  // empty slot: nothing to commit
+        }
+        if (handle >= g_rwModels.size() || (g_rwModels[handle].flags & kRwAlive) == 0) {
+            // Not exported (particle systems and other unlisted classes keep
+            // flag word 0x6B across flushes): RT never reads it.
+            ++g_rwPendingFlagNotExported;
+            continue;
         }
         ++g_rwPendingFlagChecks;
         if (g_rwChangeBuild[handle] == g_rwBuildSerial) {
@@ -13123,6 +13130,11 @@ void StampRenderWorldChanges(bool levelChanged, bool dirtyOverflowed, std::size_
             stamp(index);
         }
         for (std::uint32_t handle : g_rwGeometryChanged) {
+            stamp(handle);
+        }
+        // Moved this frame. Covers the polled classes (imposter, swarm, base,
+        // GUI), whose own Commit/MarkDirty are not hooked.
+        for (std::uint32_t handle : g_rwMoved) {
             stamp(handle);
         }
         // Caster bytes: every writer, flush or game tick, compared 8 bytes at
@@ -13979,11 +13991,12 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     unknownDecl, notIndexed, bufferMismatch,
                     bufferVtable == nullptr ? " (no static world to compare)" : "");
                 Log("RenderWorldExport change stamps (ext 7): build serial %u, %llu stamps, %llu caster-byte "
-                    "changes without a commit, pending-flag checks %llu, misses %llu.",
+                    "changes without a commit, pending-flag checks %llu, misses %llu (not exported, skipped: %llu).",
                     g_rwBuildSerial, static_cast<unsigned long long>(g_rwChangeStamps),
                     static_cast<unsigned long long>(g_rwCasterOnlyChanges),
                     static_cast<unsigned long long>(g_rwPendingFlagChecks),
-                    static_cast<unsigned long long>(g_rwPendingFlagMisses));
+                    static_cast<unsigned long long>(g_rwPendingFlagMisses),
+                    static_cast<unsigned long long>(g_rwPendingFlagNotExported));
                 {
                     std::uint64_t nonzero = 0, mayCast = 0, both = 0;
                     for (std::size_t h = 0; h < g_rwModels.size(); ++h) {
