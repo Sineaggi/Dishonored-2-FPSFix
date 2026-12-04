@@ -10332,6 +10332,17 @@ struct D2RWSnapshot {
     // frame's last render-world flush returned (the last writer before
     // COLLECT). Removed-tail entries and unreadable handles are 0.
     const std::uint8_t* casterBytes;  // parallel to models
+    // Extension 5 (bit 4): where this build sits in a level load. loadGeneration
+    // counts LoadMap (Steam 0x8A96E0 / GOG 0xA32BB0) entries; loadState is
+    // 0 = normal (outside LoadMap), 1 = inside LoadMap before any warm-up tick
+    // (the world is still being spawned), 2 = inside LoadMap after its warm-up
+    // ticks (RunFrame without a view): the world is populated. The game flushes
+    // once in state 2, after the last warm-up tick, before the fade frame.
+    // Caveats for state 1/2: D2RWViewParms are still the previous view's (menu)
+    // until the first world view; some skinned models have no pose yet; the
+    // first real tick may remove models.
+    std::uint32_t loadGeneration;
+    std::uint32_t loadState;
 };
 // rows: paddedJointCount idJointMat (12 floats each: the 3x4 matrix
 // row-major, translation at [3], [7], [11]), as at +0x1FF8. Produced at the
@@ -12933,6 +12944,62 @@ void RefreshCasterBytes(void* world, std::uint32_t handleCount) {
     }
 }
 
+
+// Load state for snapshot extension 5: pass-through hooks on LoadMap and
+// RunFrame (game->vt+0x18). RunFrame calls while inside LoadMap are its
+// warm-up ticks (no view packet).
+constexpr D2Addr kLoadMapAddr = {
+    {0x8A96E0, 0xA32BB0}, {14, 14},
+    {{0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57},
+     {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x48, 0x08, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55}},
+    {14, 14}, {0, 0}, "func (LoadMap; GOG twin by gogmap)"};
+constexpr D2Addr kRunFrameAddr = {
+    {0x8ACDF0, 0xA38740}, {17, 15},
+    {{0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0xB8, 0x30, 0x19, 0x00, 0x00},
+     {0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56}},
+    {17, 15}, {0, 0}, "func (game RunFrame, vt+0x18; GOG twin by gogmap)"};
+using PassThrough12Fn = std::uint64_t(__fastcall*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                                   std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                                   std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+PassThrough12Fn g_originalLoadMap = nullptr;
+PassThrough12Fn g_originalRunFrame = nullptr;
+std::atomic<std::uint32_t> g_loadGeneration{0};
+std::atomic<bool> g_insideLoadMap{false};
+std::atomic<std::uint32_t> g_loadWarmupTicks{0};
+std::uint32_t CurrentLoadState() {
+    if (!g_insideLoadMap.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    return g_loadWarmupTicks.load(std::memory_order_acquire) == 0 ? 1u : 2u;
+}
+std::uint64_t __fastcall HookLoadMap(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d,
+                                     std::uint64_t e, std::uint64_t f, std::uint64_t g, std::uint64_t h,
+                                     std::uint64_t i, std::uint64_t j, std::uint64_t k, std::uint64_t l) {
+    g_loadGeneration.fetch_add(1, std::memory_order_acq_rel);
+    g_loadWarmupTicks.store(0, std::memory_order_release);
+    g_insideLoadMap.store(true, std::memory_order_release);
+    const std::uint64_t result = g_originalLoadMap(a, b, c, d, e, f, g, h, i, j, k, l);
+    g_insideLoadMap.store(false, std::memory_order_release);
+    return result;
+}
+std::uint64_t __fastcall HookRunFrame(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d,
+                                      std::uint64_t e, std::uint64_t f, std::uint64_t g, std::uint64_t h,
+                                      std::uint64_t i, std::uint64_t j, std::uint64_t k, std::uint64_t l) {
+    const std::uint64_t result = g_originalRunFrame(a, b, c, d, e, f, g, h, i, j, k, l);
+    if (g_insideLoadMap.load(std::memory_order_relaxed)) {
+        g_loadWarmupTicks.fetch_add(1, std::memory_order_release);
+    }
+    return result;
+}
+void InstallLoadStateHooks() {
+    InstallBuildHook(kLoadMapAddr, reinterpret_cast<const void*>(&HookLoadMap),
+                     reinterpret_cast<void**>(&g_originalLoadMap), "LoadMap (load state)");
+    InstallBuildHook(kRunFrameAddr, reinterpret_cast<const void*>(&HookRunFrame),
+                     reinterpret_cast<void**>(&g_originalRunFrame), "RunFrame (load state)");
+}
+std::uint32_t g_lastLoggedLoadState = 0xFFFFFFFFu;
+std::uint32_t g_lastLoggedLoadGeneration = 0;
+
 void BuildRenderWorldExport(void* world, bool worldRestarted, const PresentationContext& context,
                             bool hasContext, const std::vector<SourceDirtyModel>& dirty) {
     if (!g_renderWorldExportEnabled ||
@@ -13297,8 +13364,18 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwSnapshot.vertexDeclCount = static_cast<std::uint32_t>(std::size(kD2VertexDecls));
     RefreshModelTimes(handleCount);
     RefreshCasterBytes(world, handleCount);
-    g_rwSnapshot.extensions = 15;
+    g_rwSnapshot.extensions = 31;
     g_rwSnapshot.casterBytes = g_rwCasterBytes.data();
+    g_rwSnapshot.loadGeneration = g_loadGeneration.load(std::memory_order_acquire);
+    g_rwSnapshot.loadState = CurrentLoadState();
+    if (g_renderWorldExportLog && (g_rwSnapshot.loadState != g_lastLoggedLoadState || g_rwSnapshot.loadState == 2 ||
+                                   g_rwSnapshot.loadGeneration != g_lastLoggedLoadGeneration)) {
+        g_lastLoggedLoadState = g_rwSnapshot.loadState;
+        g_lastLoggedLoadGeneration = g_rwSnapshot.loadGeneration;
+        Log("RenderWorldExport load state %u (load generation %u, warm-up ticks %u): build of frame %u, %u models.",
+            g_rwSnapshot.loadState, g_rwSnapshot.loadGeneration, g_loadWarmupTicks.load(), g_rwSnapshot.frameIndex,
+            static_cast<unsigned>(g_rwModels.size()));
+    }
     g_rwSnapshot.modelTimes = g_rwModelTimes.data();
     g_rwSnapshot.modelDraw = g_rwModelDraw.data();
     g_rwSkinPalettes.resize(g_rwModels.size());  // removed tail: no palette
@@ -18798,6 +18875,7 @@ DWORD WINAPI InstallThread(void*) {
             InstallModelMatricesHook();
             InstallModelSurfaceDrawHook();
             InstallStaticDrawOwnerHooks();
+            InstallLoadStateHooks();
             InstallMaterialOverridesHook();
             InstallShadowOwnerHooks();
             InstallPassTaskHooks();
