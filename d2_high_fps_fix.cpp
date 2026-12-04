@@ -12687,10 +12687,38 @@ void __fastcall HookMaterialOverrides(void* model) {
     }
 }
 
+// Per-surface geometry override (Steam 0x2687B0 / GOG 0x2DB0B0, static vtable
+// slot 19): builds a new geometry for surface r9d from the old one (0x3788E0),
+// keeps it in the override list [model+0x1C40] and writes surface.geometry in
+// place (0x2688D0), without MarkDirty. Found with SurfaceWriteWatch on
+// handles 5124/5125 (the two in-place rewrites 0x235990 does not cover).
+constexpr D2Addr kGeometryOverrideAddr = {
+    {0x2687B0, 0x2DB0B0}, {22, 15},
+    {{0x40, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x30,
+      0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF},
+     {0x48, 0x8B, 0xC4, 0x56, 0x57, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x60}},
+    {22, 15}, {0, 0}, "func (per-surface geometry override; GOG twin by gogmap, different prologue)"};
+using GeometryOverrideFn = std::uint64_t(__fastcall*)(void*, void*, std::uint64_t, std::uint64_t);
+GeometryOverrideFn g_originalGeometryOverride = nullptr;
+std::atomic<std::uint64_t> g_rwGeometryOverrideCalls{0};
+
+std::uint64_t __fastcall HookGeometryOverride(void* model, void* b, std::uint64_t c, std::uint64_t surface) {
+    const std::uint64_t result = g_originalGeometryOverride(model, b, c, surface);
+    g_rwGeometryOverrideCalls.fetch_add(1, std::memory_order_relaxed);
+    if (model != nullptr) {
+        std::uint16_t handle = 0;
+        memcpy(&handle, static_cast<const unsigned char*>(model) + kRenderModelHandleOffset, sizeof(handle));
+        g_rwMaterialRewrite[handle].store(1, std::memory_order_release);
+    }
+    return result;
+}
+
 bool InstallMaterialOverridesHook() {
     if (g_originalMaterialOverrides != nullptr) {
         return true;
     }
+    InstallBuildHook(kGeometryOverrideAddr, reinterpret_cast<const void*>(&HookGeometryOverride),
+                     reinterpret_cast<void**>(&g_originalGeometryOverride), "geometry override");
     return InstallBuildHook(kMaterialOverridesAddr, reinterpret_cast<const void*>(&HookMaterialOverrides),
                             reinterpret_cast<void**>(&g_originalMaterialOverrides), "material overrides");
 }
@@ -13619,13 +13647,14 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     skinnedEmpty += (entry.flags & kRwAlive) != 0 && entry.surfaceCount == 0;
                 }
                 Log("RenderWorldExport geometry: %zu surfaces, %zu streams, %zu skinned "
-                    "(%u alive with 0 surfaces), re-reads %llu (unmoved in-place changes %llu, rigid hash faults %llu, material overrides %llu calls / %llu caught / %llu flagged late), compactions %llu, skinned read faults %llu, buffers rejected %llu; "
+                    "(%u alive with 0 surfaces), re-reads %llu (unmoved in-place changes %llu, rigid hash faults %llu, material overrides %llu calls / geometry overrides %llu calls / %llu caught / %llu flagged late), compactions %llu, skinned read faults %llu, buffers rejected %llu; "
                     "unknown decl %u, not indexed %u, buffers not ID3D11Buffer %u%s.",
                     g_rwSurfaces.size(), g_rwStreams.size(), g_rwSkinnedHandles.size(),
                     skinnedEmpty, static_cast<unsigned long long>(g_rwSurfaceRereads),
                     static_cast<unsigned long long>(g_rwInPlaceSurfaceChanges),
                     static_cast<unsigned long long>(g_rwRigidHashFaults),
                     static_cast<unsigned long long>(g_rwMaterialRewriteCalls.load()),
+                    static_cast<unsigned long long>(g_rwGeometryOverrideCalls.load()),
                     static_cast<unsigned long long>(g_rwMaterialRewriteCaught.load()),
                     static_cast<unsigned long long>(g_rwMaterialRewriteLate),
                     static_cast<unsigned long long>(g_rwCompactions),
