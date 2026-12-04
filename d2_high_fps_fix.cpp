@@ -12963,6 +12963,11 @@ std::uint64_t g_rwCasterReadFaults = 0;
 // Extension 7: per-handle change stamps.
 std::vector<std::uint32_t> g_rwChangeBuild;
 std::vector<std::uint32_t> g_rwCommitted;  // handles committed this build (dirty + linked)
+// g_rwMarkDirtyCount (every MarkDirty, any flags, owner and linked model, and
+// the skinned surface rebuild) as of the last build: a change means the
+// engine committed or rebuilt the handle since. The transform-only dirty set
+// above misses non-transform commits.
+std::vector<std::uint32_t> g_rwCommitSeen;
 std::uint32_t g_rwBuildSerial = 0;
 std::uint64_t g_rwChangeStamps = 0;        // RenderWorldExportLog summary
 std::uint64_t g_rwCasterOnlyChanges = 0;   // caster byte changed without a commit this build
@@ -13009,6 +13014,8 @@ void CapturePendingFlagWords(void* world) {
     count = std::min(count & 0x00FFFFFFu, kRenderWorldExportMaxHandles);
     g_rwPendingFlagsValid = ReadPendingFlagWords(bytes, count);
 }
+std::uint32_t CurrentLoadState();
+extern std::atomic<std::uint32_t> g_loadGeneration;
 void CheckPendingFlagStamps() {
     if (!g_rwPendingFlagsValid) {
         return;
@@ -13020,9 +13027,27 @@ void CheckPendingFlagStamps() {
             continue;  // empty slot: nothing to commit
         }
         ++g_rwPendingFlagChecks;
-        if (g_rwChangeBuild[handle] != g_rwBuildSerial && ++g_rwPendingFlagMisses <= 16) {
-            Log("Render-world export: committed handle %u (model %p) not stamped, build %u",
-                handle, g_rwSlotPointer[handle], g_rwBuildSerial);
+        if (g_rwChangeBuild[handle] == g_rwBuildSerial) {
+            continue;
+        }
+        ++g_rwPendingFlagMisses;
+        // Up to 8 per load generation, in play only, so a load's misses do not hide play's.
+        static std::uint32_t loggedGeneration = ~0u;
+        static std::uint32_t logged = 0;
+        const std::uint32_t generation = g_loadGeneration.load(std::memory_order_relaxed);
+        if (generation != loggedGeneration) {
+            loggedGeneration = generation;
+            logged = 0;
+        }
+        if (CurrentLoadState() == 0 && logged < 8) {
+            ++logged;
+            const auto* model = static_cast<const unsigned char*>(g_rwSlotPointer[handle]);
+            Log("Render-world export: dirty-flagged handle %u (model %p vtable +0x%llX, flag word 0x%04X, "
+                "marks %u) not stamped, build %u",
+                handle, model,
+                static_cast<unsigned long long>(ReadAt<std::uintptr_t>(model, 0) - g_executableBase),
+                handle < g_rwPendingFlagWords.size() ? g_rwPendingFlagWords[handle] : 0u,
+                g_rwMarkDirtyCount[handle & 0xFFFF].load(std::memory_order_relaxed), g_rwBuildSerial);
         }
     }
 }
@@ -13072,12 +13097,24 @@ void StampRenderWorldChanges(bool levelChanged, bool dirtyOverflowed, std::size_
             ++stamped;
         }
     };
+    g_rwCommitSeen.resize(std::min<std::size_t>(count, 0x10000), 0);
     if (levelChanged || dirtyOverflowed) {
         std::fill(g_rwChangeBuild.begin(), g_rwChangeBuild.end(), serial);
         stamped = static_cast<std::uint32_t>(count);
+        for (std::size_t handle = 0; handle < g_rwCommitSeen.size(); ++handle) {
+            g_rwCommitSeen[handle] = g_rwMarkDirtyCount[handle].load(std::memory_order_acquire);
+        }
     } else {
         for (std::uint32_t handle : g_rwCommitted) {
             stamp(handle);
+        }
+        // Every MarkDirty since the last build (any flags), linked models included.
+        for (std::size_t handle = 0; handle < g_rwCommitSeen.size(); ++handle) {
+            const std::uint32_t marks = g_rwMarkDirtyCount[handle].load(std::memory_order_acquire);
+            if (marks != g_rwCommitSeen[handle]) {
+                g_rwCommitSeen[handle] = marks;
+                stamp(handle);
+            }
         }
         for (std::size_t index = addedStart; index < g_rwAdded.size(); ++index) {
             stamp(g_rwAdded[index]);
@@ -13094,10 +13131,10 @@ void StampRenderWorldChanges(bool levelChanged, bool dirtyOverflowed, std::size_
         std::size_t handle = 0;
         for (; handle + 8 <= common; handle += 8) {
             std::uint64_t now = 0;
-            std::uint64_t before = 0;
+            std::uint64_t prev = 0;
             memcpy(&now, g_rwCasterBytes.data() + handle, 8);
-            memcpy(&before, g_rwCasterBytesPrev.data() + handle, 8);
-            if (now == before) {
+            memcpy(&prev, g_rwCasterBytesPrev.data() + handle, 8);
+            if (now == prev) {
                 continue;
             }
             for (std::size_t lane = 0; lane < 8; ++lane) {
