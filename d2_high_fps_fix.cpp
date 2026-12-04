@@ -18796,8 +18796,8 @@ extern "C" __declspec(dllexport) const void* D2RW_GetStaticLod(std::uint32_t wan
 // from its block at +0x70 (values +0, u16 indices +0x10, count +0x18).
 // Returns false when the material does not set it (the shader then uses the
 // parameter's default, decl+0x50).
-extern "C" __declspec(dllexport) bool D2RW_MaterialParm(const void* materialPointer,
-                                                        std::uint32_t index, float* out4) {
+namespace {
+bool MaterialParmImpl(const void* materialPointer, std::uint32_t index, float* out4) {
     const auto* material = static_cast<const unsigned char*>(materialPointer);
     if (material == nullptr || out4 == nullptr || g_d2Build == D2_BUILD_UNKNOWN) {
         return false;
@@ -18813,6 +18813,22 @@ extern "C" __declspec(dllexport) bool D2RW_MaterialParm(const void* materialPoin
         }
     }
     return false;
+}
+}  // namespace
+
+// Material and image reads on the caller's thread: a material or image the
+// caller kept from an older snapshot can already be freed (RT's thread
+// faulted reading a freed idMaterial at +0x4B), so the reads run under SEH
+// and a fault returns false / null and is counted.
+std::atomic<std::uint64_t> g_rwApiReadFaults{0};
+extern "C" __declspec(dllexport) bool D2RW_MaterialParm(const void* materialPointer,
+                                                        std::uint32_t index, float* out4) {
+    __try {
+        return MaterialParmImpl(materialPointer, index, out4);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_rwApiReadFaults.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
 }
 
 // The main view's time and environment parameters (D2RWViewParms, version 1),
@@ -18999,7 +19015,12 @@ extern "C" __declspec(dllexport) const char* D2RW_ParmName(std::uint32_t index) 
 // idMaterial* (from D2RWSurface or D2RWStaticDraw) -> its decl name, e.g. for
 // keying materials. Valid while the material is loaded.
 extern "C" __declspec(dllexport) const char* D2RW_MaterialName(const void* material) {
-    return ReadMaterialName(static_cast<const unsigned char*>(material));
+    __try {
+        return ReadMaterialName(static_cast<const unsigned char*>(material));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_rwApiReadFaults.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
 }
 
 
@@ -19014,11 +19035,8 @@ extern "C" __declspec(dllexport) const char* D2RW_MaterialName(const void* mater
 // not followed. Returns false when the material or decl is unavailable.
 
 
-extern "C" __declspec(dllexport) bool D2RW_MaterialTextures(const void* materialPointer,
-                                                            D2RWMaterialTextures* out) {
-    if (out == nullptr) {
-        return false;
-    }
+namespace {
+bool MaterialTexturesImpl(const void* materialPointer, D2RWMaterialTextures* out) {
     *out = {};
     out->version = 2;
     out->alphaRef = 0.5f;
@@ -19074,6 +19092,22 @@ extern "C" __declspec(dllexport) bool D2RW_MaterialTextures(const void* material
         out->flags |= D2RW_MATERIAL_NOT_RESIDENT;
     }
     return true;
+}
+}  // namespace
+
+extern "C" __declspec(dllexport) bool D2RW_MaterialTextures(const void* materialPointer,
+                                                            D2RWMaterialTextures* out) {
+    if (out == nullptr) {
+        return false;
+    }
+    __try {
+        return MaterialTexturesImpl(materialPointer, out);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_rwApiReadFaults.fetch_add(1, std::memory_order_relaxed);
+        *out = {};
+        out->version = 2;
+        return false;
+    }
 }
 
 // The DXGI format the game's lazy SRV creation (0x2BD380) uses for an
