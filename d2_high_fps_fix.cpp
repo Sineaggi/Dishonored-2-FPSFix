@@ -12651,6 +12651,204 @@ RwSurfaceSignature ReadSurfaceSignature(const unsigned char* model, bool skinned
 
 // Re-reads a model's surfaces into a new slice when its list changed.
 // Returns true when it did.
+
+// [Diagnostics] SurfaceWriteWatch=h1,h2 (RenderWorldExportLog builds only):
+// hardware write breakpoints on the first surface entry of up to two export
+// handles (+0 material, +0x30 geometry: 4 debug registers), armed on every
+// thread once the handle is alive, to name the game code that rewrites
+// surface entries of unmoved models in place. Logs the writing RIP and the
+// exe return addresses on the stack (first 32 hits), and, when the sweep
+// sees the change, which qwords of the entry differ from the armed copy.
+void DescribeCodeAddress(std::uintptr_t address, char* output, std::size_t capacity);
+bool IsInLoadedImage(std::uintptr_t address);
+std::vector<std::uint32_t> g_watchHandles;
+struct SurfaceWatch {
+    std::uint32_t handle = 0;
+    const unsigned char* entry = nullptr;
+    unsigned char copy[0x80] = {};
+    bool armed = false;
+    bool reported = false;
+};
+SurfaceWatch g_surfaceWatch[2];
+std::uintptr_t g_watchAddress[4] = {};
+std::atomic<int> g_watchHits{0};
+PVOID g_watchHandler = nullptr;
+
+LONG CALLBACK SurfaceWatchHandler(EXCEPTION_POINTERS* info) {
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    CONTEXT& context = *info->ContextRecord;
+    const DWORD64 status = context.Dr6;
+    if ((status & 0xF) == 0) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    context.Dr6 = 0;
+    if (g_watchHits.fetch_add(1) < 32) {
+        int index = 0;
+        while (index < 4 && (status & (1ull << index)) == 0) {
+            ++index;
+        }
+        char where[MAX_PATH + 32]{};
+        DescribeCodeAddress(static_cast<std::uintptr_t>(context.Rip), where, sizeof(where));
+        std::string stack;
+        const auto* rsp = reinterpret_cast<const std::uintptr_t*>(context.Rsp);
+        int found = 0;
+        for (int slot = 0; slot < 128 && found < 8; ++slot) {
+            const std::uintptr_t value = rsp[slot];
+            if (value > g_executableBase && value < g_executableBase + 0x6000000 && IsInLoadedImage(value)) {
+                char item[40];
+                snprintf(item, sizeof(item), " +0x%llX", static_cast<unsigned long long>(value - g_executableBase));
+                stack += item;
+                ++found;
+            }
+        }
+        Log("SurfaceWriteWatch: write to watched %s (handle %u) at %s, thread %lu; exe addresses on stack:%s",
+            (index & 1) ? "+0x30 geometry" : "+0 material", g_surfaceWatch[index / 2].handle, where,
+            GetCurrentThreadId(), stack.c_str());
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+struct ArmRequest {
+    DWORD exceptThread;
+};
+DWORD WINAPI ArmWatchThread(void* parameter) {
+    const DWORD self = GetCurrentThreadId();
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    THREADENTRY32 thread{};
+    thread.dwSize = sizeof(thread);
+    int armed = 0;
+    for (BOOL ok = Thread32First(snapshot, &thread); ok; ok = Thread32Next(snapshot, &thread)) {
+        if (thread.th32OwnerProcessID != GetCurrentProcessId() || thread.th32ThreadID == self) {
+            continue;
+        }
+        HANDLE handle = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE,
+                                   thread.th32ThreadID);
+        if (handle == nullptr) {
+            continue;
+        }
+        if (SuspendThread(handle) != static_cast<DWORD>(-1)) {
+            CONTEXT context{};
+            context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            if (GetThreadContext(handle, &context)) {
+                context.Dr0 = g_watchAddress[0];
+                context.Dr1 = g_watchAddress[1];
+                context.Dr2 = g_watchAddress[2];
+                context.Dr3 = g_watchAddress[3];
+                DWORD64 dr7 = 0;
+                for (int i = 0; i < 4; ++i) {
+                    if (g_watchAddress[i] != 0) {
+                        dr7 |= 1ull << (2 * i);                // local enable
+                        dr7 |= 1ull << (16 + 4 * i);           // RW = 01 (write)
+                        dr7 |= 2ull << (18 + 4 * i);           // LEN = 10 (8 bytes)
+                    }
+                }
+                context.Dr7 = dr7;
+                if (SetThreadContext(handle, &context)) {
+                    ++armed;
+                }
+            }
+            ResumeThread(handle);
+        }
+        CloseHandle(handle);
+    }
+    CloseHandle(snapshot);
+    Log("SurfaceWriteWatch: armed on %d threads (DR0..3 = %p %p %p %p).", armed,
+        reinterpret_cast<void*>(g_watchAddress[0]), reinterpret_cast<void*>(g_watchAddress[1]),
+        reinterpret_cast<void*>(g_watchAddress[2]), reinterpret_cast<void*>(g_watchAddress[3]));
+    (void)parameter;
+    return 0;
+}
+
+void ReadSurfaceWatchSettings() {
+    wchar_t path[MAX_PATH]{};
+    BuildSiblingPath(path, MAX_PATH, L"d2-high-fps-fix.ini");
+    wchar_t list[128]{};
+    GetPrivateProfileStringW(L"Diagnostics", L"SurfaceWriteWatch", L"", list, 128, path);
+    for (wchar_t* cursor = list; *cursor != L'\0' && g_watchHandles.size() < 2;) {
+        wchar_t* end = nullptr;
+        const unsigned long value = wcstoul(cursor, &end, 10);
+        if (end == cursor) {
+            ++cursor;
+            continue;
+        }
+        g_watchHandles.push_back(static_cast<std::uint32_t>(value));
+        cursor = end;
+    }
+}
+
+// Called from the export build (after the slots phase): arms once both, or
+// all requested, watched handles are alive with a surface list.
+void UpdateSurfaceWatch() {
+    static bool read = false;
+    if (!read) {
+        read = true;
+        ReadSurfaceWatchSettings();
+        if (!g_watchHandles.empty()) {
+            Log("SurfaceWriteWatch: watching handles %u%s%u.", g_watchHandles[0],
+                g_watchHandles.size() > 1 ? ", " : "", g_watchHandles.size() > 1 ? g_watchHandles[1] : 0u);
+        }
+    }
+    if (g_watchHandles.empty() || !g_renderWorldExportLog || g_surfaceWatch[0].armed) {
+        return;
+    }
+    for (std::size_t i = 0; i < g_watchHandles.size(); ++i) {
+        const std::uint32_t handle = g_watchHandles[i];
+        if (handle >= g_rwModels.size() || (g_rwModels[handle].flags & kRwAlive) == 0 ||
+            g_rwModels[handle].model == nullptr) {
+            return;
+        }
+        const auto* model = static_cast<const unsigned char*>(g_rwModels[handle].model);
+        const auto* list = ReadAt<const unsigned char*>(model, 0x1C00);
+        if (list == nullptr || ReadAt<const unsigned char*>(list, 0) == nullptr) {
+            return;
+        }
+        g_surfaceWatch[i].handle = handle;
+        g_surfaceWatch[i].entry = ReadAt<const unsigned char*>(list, 0);
+        memcpy(g_surfaceWatch[i].copy, g_surfaceWatch[i].entry, sizeof(g_surfaceWatch[i].copy));
+        g_watchAddress[2 * i] = reinterpret_cast<std::uintptr_t>(g_surfaceWatch[i].entry);
+        g_watchAddress[2 * i + 1] = reinterpret_cast<std::uintptr_t>(g_surfaceWatch[i].entry + 0x30);
+    }
+    for (std::size_t i = 0; i < g_watchHandles.size(); ++i) {
+        g_surfaceWatch[i].armed = true;
+    }
+    if (g_watchHandler == nullptr) {
+        g_watchHandler = AddVectoredExceptionHandler(1, SurfaceWatchHandler);
+    }
+    HANDLE thread = CreateThread(nullptr, 0, ArmWatchThread, nullptr, 0, nullptr);
+    if (thread != nullptr) {
+        WaitForSingleObject(thread, 5000);
+        CloseHandle(thread);
+    }
+}
+
+void NoteSurfaceWatchChange(std::uint32_t handle) {
+    for (SurfaceWatch& watch : g_surfaceWatch) {
+        if (!watch.armed || watch.reported || watch.handle != handle || watch.entry == nullptr) {
+            continue;
+        }
+        watch.reported = true;
+        std::string diff;
+        for (int offset = 0; offset < 0x80; offset += 8) {
+            std::uint64_t before = 0, after = 0;
+            memcpy(&before, watch.copy + offset, 8);
+            memcpy(&after, watch.entry + offset, 8);
+            if (before != after) {
+                char item[80];
+                snprintf(item, sizeof(item), " +0x%02X %llX->%llX", offset,
+                         static_cast<unsigned long long>(before), static_cast<unsigned long long>(after));
+                diff += item;
+            }
+        }
+        Log("SurfaceWriteWatch: handle %u entry 0 changed since arming:%s", handle,
+            diff.empty() ? " (entry 0 unchanged; another surface changed)" : diff.c_str());
+    }
+}
+
 bool RefreshModelSurfaces(D2RWModel& entry, const unsigned char* model, std::uint32_t handle) {
     if (handle >= g_rwSurfaceListSeen.size()) {
         g_rwSurfaceListSeen.resize(static_cast<std::size_t>(handle) + 1);
@@ -12959,6 +13157,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     }
     const std::uint64_t phaseSlots = ReadPerformanceCounter();
     D2_ZONE_END(zSlots);
+    UpdateSurfaceWatch();
     D2_ZONE_BEGIN(zMoves, "export: moves");
     // Moves: models dirtied this tick, their linked models, and every model
     // the source-level layer rewrites each frame.
@@ -13011,6 +13210,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         if (RefreshModelSurfaces(entry, static_cast<const unsigned char*>(entry.model), handle)) {
             entry.flags |= kRwGeometryChanged;
             g_rwGeometryChanged.push_back(handle);
+            NoteSurfaceWatchChange(handle);
             if (++g_rwInPlaceSurfaceChanges <= 32) {
                 Log("Render-world export: unmoved in-place surface change: handle %u model %p "
                     "vtable +0x%llX asset %p, %u surfaces, frame %u",
