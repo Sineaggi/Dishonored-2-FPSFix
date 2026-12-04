@@ -11794,6 +11794,7 @@ struct RwSurfaceSignature {
 std::vector<RwSurfaceSignature> g_rwSurfaceListSeen;
 std::vector<std::uint32_t> g_rwGeometryChanged;
 std::uint64_t g_rwSurfaceRereads = 0;
+std::uint64_t g_rwInPlaceSurfaceChanges = 0;  // unmoved rigid models whose entries changed
 std::uint64_t g_rwCompactions = 0;
 std::vector<std::uint32_t> g_rwSkinnedHandles;
 std::vector<std::uint32_t> g_rwAdded;
@@ -12579,12 +12580,49 @@ void ReadSkinnedState(D2RWModel& entry, const unsigned char* model) {
     entry.visibleMeshIndices = reinterpret_cast<const std::int32_t*>(model + 0x1E40);
 }
 
+// Rigid surface lists: the game rewrites entries in place (material s+0,
+// geometry s+0x30 set or cleared, ranges) without changing the list's data
+// pointer or count, and COLLECT (0x3303C0) and m_mayCastShadows (0x2370E0)
+// read the live entries every frame. So the signature hashes what
+// AppendModelSurfaces exports from each entry, not just the list header.
+// Read under SEH: an unmoved model's list can be reallocated by another
+// thread while the flush thread hashes it.
+bool HashRigidSurfaceEntries(const unsigned char* surfaces, std::uint32_t count,
+                             std::uint64_t* hashOut) {
+    std::uint64_t hash = 1469598103934665603ull;
+    __try {
+        for (std::uint32_t index = 0; index < count; ++index) {
+            const unsigned char* surface = surfaces + static_cast<std::size_t>(index) * 0x80;
+            std::uint64_t fields[5];
+            memcpy(&fields[0], surface + 0x0, 8);
+            memcpy(&fields[1], surface + 0x30, 8);
+            fields[2] = *reinterpret_cast<const std::uint32_t*>(surface + 0x58);
+            fields[3] = *reinterpret_cast<const std::uint32_t*>(surface + 0x5C);
+            fields[4] = *reinterpret_cast<const std::uint32_t*>(surface + 0x60);
+            for (const std::uint64_t value : fields) {
+                hash = (hash ^ value) * 1099511628211ull;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    *hashOut = hash;
+    return true;
+}
+std::uint64_t g_rwRigidHashFaults = 0;
+
 RwSurfaceSignature ReadSurfaceSignature(const unsigned char* model, bool skinned) {
     RwSurfaceSignature signature{};
     const auto* list = ReadAt<const unsigned char*>(model, 0x1C00);
     if (list != nullptr) {
         signature.data = ReadAt<const void*>(list, 0);
         signature.count = ReadAt<std::uint32_t>(list, 8) & 0xFFFFFF;
+        if (!skinned && signature.data != nullptr &&
+            !HashRigidSurfaceEntries(static_cast<const unsigned char*>(signature.data),
+                                     signature.count, &signature.contents)) {
+            ++g_rwRigidHashFaults;
+            signature.contents = ~0ull;  // differs from any real hash: re-read next time
+        }
     }
     if (skinned) {
         // Skinned surfaces come from the visible meshes, not the list.
@@ -12957,6 +12995,23 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     for (std::uint32_t handle : g_rwPolled) {
         NoteRenderWorldMoved(view, g_rwModels[handle].model,
                              static_cast<std::uint16_t>(handle));
+    }
+    // Unmoved rigid models: the game swaps surface materials and geometry in
+    // place (streaming, material changes) without dirtying the model, so
+    // every live rigid model's surface signature is checked each build.
+    // Changed ones get a new slice and kRwGeometryChanged like moved ones.
+    for (std::uint32_t handle = 0; handle < g_rwModels.size(); ++handle) {
+        D2RWModel& entry = g_rwModels[handle];
+        if ((entry.flags & (kRwAlive | kRwSkinned | kRwGeometryChanged)) != kRwAlive ||
+            handle >= g_rwSlotPointer.size() || g_rwSlotPointer[handle] != entry.model ||
+            !SourceModelRegistered(view, entry.model, static_cast<std::uint16_t>(handle))) {
+            continue;
+        }
+        if (RefreshModelSurfaces(entry, static_cast<const unsigned char*>(entry.model), handle)) {
+            entry.flags |= kRwGeometryChanged;
+            g_rwGeometryChanged.push_back(handle);
+            ++g_rwInPlaceSurfaceChanges;
+        }
     }
     const std::uint64_t phaseMoves = ReadPerformanceCounter();
     D2_ZONE_END(zMoves);
@@ -13452,10 +13507,12 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     skinnedEmpty += (entry.flags & kRwAlive) != 0 && entry.surfaceCount == 0;
                 }
                 Log("RenderWorldExport geometry: %zu surfaces, %zu streams, %zu skinned "
-                    "(%u alive with 0 surfaces), re-reads %llu, compactions %llu, skinned read faults %llu, buffers rejected %llu; "
+                    "(%u alive with 0 surfaces), re-reads %llu (unmoved in-place changes %llu, rigid hash faults %llu), compactions %llu, skinned read faults %llu, buffers rejected %llu; "
                     "unknown decl %u, not indexed %u, buffers not ID3D11Buffer %u%s.",
                     g_rwSurfaces.size(), g_rwStreams.size(), g_rwSkinnedHandles.size(),
                     skinnedEmpty, static_cast<unsigned long long>(g_rwSurfaceRereads),
+                    static_cast<unsigned long long>(g_rwInPlaceSurfaceChanges),
+                    static_cast<unsigned long long>(g_rwRigidHashFaults),
                     static_cast<unsigned long long>(g_rwCompactions),
                     static_cast<unsigned long long>(g_rwSkinnedReadFaults),
                     static_cast<unsigned long long>(g_rwBuffersRejected),
