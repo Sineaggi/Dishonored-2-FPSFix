@@ -13633,6 +13633,24 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_rwBuffersRejected),
                     unknownDecl, notIndexed, bufferMismatch,
                     bufferVtable == nullptr ? " (no static world to compare)" : "");
+                {
+                    std::uint64_t nonzero = 0, mayCast = 0, both = 0;
+                    for (std::size_t h = 0; h < g_rwModels.size(); ++h) {
+                        if ((g_rwModels[h].flags & kRwAlive) == 0) {
+                            continue;
+                        }
+                        const bool caster = h < g_rwCasterBytes.size() && g_rwCasterBytes[h] != 0;
+                        const bool may = (g_rwModels[h].visibility & kRwMayCastShadows) != 0;
+                        nonzero += caster;
+                        mayCast += may;
+                        both += caster && may;
+                    }
+                    Log("RenderWorldExport caster bytes: alive models with a nonzero byte %llu, with "
+                        "kRwMayCastShadows %llu, both %llu; read faults %llu.",
+                        static_cast<unsigned long long>(nonzero), static_cast<unsigned long long>(mayCast),
+                        static_cast<unsigned long long>(both),
+                        static_cast<unsigned long long>(g_rwCasterReadFaults));
+                }
                 for (std::uint32_t handle : g_rwSkinnedHandles) {
                     const D2RWModel& entry = g_rwModels[handle];
                     Log("RenderWorldExport skinned sample: handle %u surfaces %u joints %u "
