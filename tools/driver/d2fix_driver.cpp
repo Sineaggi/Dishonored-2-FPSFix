@@ -9,7 +9,7 @@
 // to the run output; `end` returns the number of failures.
 //
 // Checks
-//   after the first load (frame 10): snapshot / static world / static LOD present, extensions 63,
+//   after the first load (frame 10): snapshot / static world / static LOD present, extensions 127,
 //     loadState 0 and loadGeneration > 0, snapshot worldFreeSerial == D2RW_WorldFreeSerial(),
 //     caster bytes present, one visible skinned model's ReadSkinPalette for the snapshot frame.
 //   then_start: keeps up to 4 skinned models, their surfaces' materials and the snapshot frame.
@@ -17,6 +17,10 @@
 //     ReadDrawnView on the kept models return false (and do not fault); MaterialTextures on the
 //     kept materials does not fault.
 //   after the second load (frame 10): the new snapshot's worldFreeSerial == D2RW_WorldFreeSerial().
+//   every frame (ext 7, both loads, same world): buildSerial never goes back; every handle whose
+//     caster byte differs from the driver's own copy of the last frame carries changeBuild >
+//     the buildSerial the driver last read (what RT relies on to skip unchanged models), and no
+//     changeBuild is above the current buildSerial.
 //   every frame: wall time between frame events (the export build cost itself is in the plugin
 //     log with RenderWorldExportLog=1: "build N ms avg").
 #include <windows.h>
@@ -89,13 +93,18 @@ struct D2RWSnapshot {
     std::uint32_t loadGeneration;
     std::uint32_t loadState;
     std::uint64_t worldFreeSerial;
+    const std::uint32_t* changeBuild;
+    std::uint32_t buildSerial;
+    std::uint32_t changedThisBuild;
 };
 static_assert(offsetof(D2RWSnapshot, sequence) == 68, "sequence");
 static_assert(offsetof(D2RWSnapshot, extensions) == 116, "extensions");
 static_assert(offsetof(D2RWSnapshot, casterBytes) == 152, "casterBytes");
 static_assert(offsetof(D2RWSnapshot, loadGeneration) == 160, "loadGeneration");
 static_assert(offsetof(D2RWSnapshot, worldFreeSerial) == 168, "worldFreeSerial");
-static_assert(sizeof(D2RWSnapshot) == 176, "D2RWSnapshot size");
+static_assert(offsetof(D2RWSnapshot, changeBuild) == 176, "changeBuild");
+static_assert(offsetof(D2RWSnapshot, buildSerial) == 184, "buildSerial");
+static_assert(sizeof(D2RWSnapshot) == 192, "D2RWSnapshot size");
 constexpr std::size_t kSurfaceStride = 64;  // sizeof(D2RWSurface) in the plugin (cl /d1reportSingleClassLayout)
 struct D2RWMaterialTextures {
     std::uint32_t version;
@@ -202,8 +211,8 @@ void CheckLoadedWorld(const char* label) {
     if (!have) {
         return;
     }
-    wsprintfA(line, "%s: extensions == 63 (got %u)", label, s.extensions);
-    Check(s.extensions == 63, line);
+    wsprintfA(line, "%s: extensions == 127 (got %u)", label, s.extensions);
+    Check(s.extensions == 127, line);
     wsprintfA(line, "%s: loadState 0 in play (got %u), loadGeneration > 0 (got %u)", label, s.loadState,
               s.loadGeneration);
     Check(s.loadState == 0 && s.loadGeneration > 0, line);
@@ -299,6 +308,61 @@ void CheckAfterFree() {
     Check(true, line);
 }
 
+// Extension 7, read the way RT will: compare against the last frame's caster copy.
+constexpr std::uint32_t kMaxHandles = 0x10000;
+std::uint8_t g_prevCasters[kMaxHandles];
+std::uint32_t g_prevCount = 0;
+std::uint32_t g_prevSerial = 0;
+std::uint32_t g_prevWorldGeneration = ~0u;
+std::uint32_t g_ext7Frames = 0, g_ext7Advanced = 0, g_ext7CasterChanges = 0, g_ext7Unstamped = 0;
+std::uint32_t g_ext7Future = 0, g_ext7Backwards = 0, g_ext7Stamps = 0;
+void CheckChangeStamps() {
+    D2RWSnapshot s{};
+    if (!ReadSnapshot(s) || (s.extensions & 64u) == 0 || s.changeBuild == nullptr || s.casterBytes == nullptr) {
+        g_prevWorldGeneration = ~0u;
+        return;
+    }
+    const std::uint32_t count = s.modelCount < kMaxHandles ? s.modelCount : kMaxHandles;
+    if (s.worldGeneration == g_prevWorldGeneration) {
+        ++g_ext7Frames;
+        if (s.buildSerial < g_prevSerial) {
+            ++g_ext7Backwards;
+        } else if (s.buildSerial > g_prevSerial) {
+            ++g_ext7Advanced;
+        }
+        const std::uint32_t common = count < g_prevCount ? count : g_prevCount;
+        for (std::uint32_t h = 0; h < count; ++h) {
+            const std::uint32_t stamp = s.changeBuild[h];
+            g_ext7Future += stamp > s.buildSerial;
+            g_ext7Stamps += stamp > g_prevSerial;
+            if (h < common && s.casterBytes[h] != g_prevCasters[h]) {
+                ++g_ext7CasterChanges;
+                if (stamp <= g_prevSerial) {
+                    if (++g_ext7Unstamped <= 8) {
+                        Out("d2fix_driver: unstamped caster change handle %u (%u -> %u), stamp %u, last serial %u\n",
+                            h, g_prevCasters[h], s.casterBytes[h], stamp, g_prevSerial);
+                    }
+                }
+            }
+        }
+    }
+    std::memcpy(g_prevCasters, s.casterBytes, count);
+    g_prevCount = count;
+    g_prevSerial = s.buildSerial;
+    g_prevWorldGeneration = s.worldGeneration;
+}
+
+void ReportChangeStamps() {
+    char line[240];
+    wsprintfA(line, "ext 7 over %u frames: serial advanced %u, back %u; %u caster changes, %u unstamped; "
+                    "%u stamps read, %u above the serial",
+              g_ext7Frames, g_ext7Advanced, g_ext7Backwards, g_ext7CasterChanges, g_ext7Unstamped, g_ext7Stamps,
+              g_ext7Future);
+    Check(g_ext7Frames > 100 && g_ext7Advanced > 0 && g_ext7Backwards == 0 && g_ext7Unstamped == 0 &&
+              g_ext7Future == 0,
+          line);
+}
+
 void NoteFrame() {
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
@@ -332,6 +396,9 @@ extern "C" __declspec(dllexport) int D2H_DriverEvent(const char* event, int fram
     }
     if (lstrcmpA(event, "frame") == 0) {
         NoteFrame();
+        if (g_phase != 1) {
+            CheckChangeStamps();
+        }
         if (frame == 10) {
             CheckLoadedWorld(g_phase == 0 ? "first load" : "second load");
         }
@@ -339,6 +406,7 @@ extern "C" __declspec(dllexport) int D2H_DriverEvent(const char* event, int fram
     }
     if (lstrcmpA(event, "then_start") == 0) {
         KeepOldWorld();
+        g_prevWorldGeneration = ~0u;
         g_phase = 1;
         return 0;
     }
@@ -349,6 +417,7 @@ extern "C" __declspec(dllexport) int D2H_DriverEvent(const char* event, int fram
         return 0;
     }
     if (lstrcmpA(event, "end") == 0) {
+        ReportChangeStamps();
         const char* names[3] = {"first load", "between", "second load"};
         for (int p = 0; p < 3; ++p) {
             if (g_frameCount[p]) {
