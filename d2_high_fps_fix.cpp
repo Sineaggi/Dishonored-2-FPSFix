@@ -12652,7 +12652,7 @@ RwSurfaceSignature ReadSurfaceSignature(const unsigned char* model, bool skinned
 // Re-reads a model's surfaces into a new slice when its list changed.
 // Returns true when it did.
 
-// Per-surface material overrides (Steam 0x235990, idRenderModelStatic): for
+// Per-surface material overrides (Steam 0x235990 / GOG 0x29D4E0, idRenderModelStatic): for
 // each surface i with a non-null override in [model+0x18A0][i] (count
 // [model+0x18A8]) it writes surface.material in place, then recomputes the
 // bounds. Called by the LOD switch 0x268B10 (which then MarkDirties) and by
@@ -12661,9 +12661,10 @@ RwSurfaceSignature ReadSurfaceSignature(const unsigned char* model, bool skinned
 // pass-through hook flags the model's handle; the next export build re-reads
 // that model's surfaces.
 constexpr D2Addr kMaterialOverridesAddr = {
-    {0x235990, 0}, {15, 0},
-    {{0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x60, 0x33, 0xFF, 0x48, 0x8B, 0xD9}, {}},
-    {15, 0}, {0, 0}, "func (apply per-surface material overrides; Steam only so far)"};
+    {0x235990, 0x29D4E0}, {15, 15},
+    {{0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x60, 0x33, 0xFF, 0x48, 0x8B, 0xD9},
+     {0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x60, 0x33, 0xFF, 0x48, 0x8B, 0xD9}},
+    {15, 15}, {0, 0}, "func (apply per-surface material overrides; GOG twin by gogmap, same body offsets)"};
 using MaterialOverridesFn = void(__fastcall*)(void*);
 MaterialOverridesFn g_originalMaterialOverrides = nullptr;
 std::vector<std::atomic<std::uint8_t>> g_rwMaterialRewrite(65536);
