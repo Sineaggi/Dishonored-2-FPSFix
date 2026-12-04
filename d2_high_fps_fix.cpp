@@ -10350,6 +10350,18 @@ struct D2RWSnapshot {
     // snapshot may be freed: drop them and make no per-model call until a
     // snapshot with the new serial arrives.
     std::uint64_t worldFreeSerial;
+    // Extension 7 (bit 6): per model, the buildSerial of the latest build in
+    // which the engine committed it (MarkDirty -> flush Commit, including the
+    // linked model the flush commits with its owner), its casterBytes entry
+    // changed (any writer, in or out of the flush: compared build to build),
+    // it was added or removed, or its surfaces were re-read. buildSerial
+    // starts at 1 and counts every build. A reader that keeps the last
+    // buildSerial it handled re-reads only handles with changeBuild greater
+    // than that; a missed build loses nothing. On a level change every entry
+    // carries the new serial. Covered by the worldFreeSerial gate.
+    const std::uint32_t* changeBuild;  // parallel to models
+    std::uint32_t buildSerial;
+    std::uint32_t changedThisBuild;    // handles stamped by this build
 };
 // Extension fields append in order, with no padding the readers do not expect.
 static_assert(offsetof(D2RWSnapshot, loadState) == offsetof(D2RWSnapshot, loadGeneration) + 4,
@@ -10358,7 +10370,11 @@ static_assert(offsetof(D2RWSnapshot, loadGeneration) == offsetof(D2RWSnapshot, c
               "loadGeneration follows casterBytes");
 static_assert(offsetof(D2RWSnapshot, worldFreeSerial) == offsetof(D2RWSnapshot, loadState) + 4,
               "worldFreeSerial follows loadState with no padding");
-static_assert(sizeof(D2RWSnapshot) == offsetof(D2RWSnapshot, worldFreeSerial) + 8, "worldFreeSerial is last");
+static_assert(offsetof(D2RWSnapshot, changeBuild) == offsetof(D2RWSnapshot, worldFreeSerial) + 8,
+              "changeBuild follows worldFreeSerial");
+static_assert(offsetof(D2RWSnapshot, buildSerial) == offsetof(D2RWSnapshot, changeBuild) + sizeof(void*),
+              "buildSerial follows changeBuild");
+static_assert(sizeof(D2RWSnapshot) == offsetof(D2RWSnapshot, buildSerial) + 8, "changedThisBuild is last");
 // rows: paddedJointCount idJointMat (12 floats each: the 3x4 matrix
 // row-major, translation at [3], [7], [11]), as at +0x1FF8. Produced at the
 // flush for every alive skinned model with the same PrepareSkeletalPose
@@ -12942,7 +12958,74 @@ void CompactRenderWorldGeometry(std::uint32_t handleCount) {
 // which is what COLLECT reads.
 constexpr std::size_t kRenderWorldCasterTableOffset = 0x7A560;
 std::vector<std::uint8_t> g_rwCasterBytes;
+std::vector<std::uint8_t> g_rwCasterBytesPrev;
 std::uint64_t g_rwCasterReadFaults = 0;
+// Extension 7: per-handle change stamps.
+std::vector<std::uint32_t> g_rwChangeBuild;
+std::vector<std::uint32_t> g_rwCommitted;  // handles committed this build (dirty + linked)
+std::uint32_t g_rwBuildSerial = 0;
+std::uint64_t g_rwChangeStamps = 0;        // RenderWorldExportLog summary
+std::uint64_t g_rwCasterOnlyChanges = 0;   // caster byte changed without a commit this build
+// RenderWorldExportLog proof of the commit side: handles whose engine dirty
+// flag word (world+8+handle*2) was set when the flush started, which the
+// flush then commits. Each must be stamped by that build.
+std::vector<std::uint32_t> g_rwPendingFlagHandles;
+bool g_rwPendingFlagsValid = false;
+std::uint64_t g_rwPendingFlagChecks = 0;
+std::uint64_t g_rwPendingFlagMisses = 0;
+bool CopyCasterBytes(const std::uint8_t* table, std::uint8_t* out, std::uint32_t count);
+std::vector<std::uint16_t> g_rwPendingFlagWords;
+bool CopyFlagWords(const unsigned char* world, std::uint16_t* out, std::uint32_t count) {
+    __try {
+        memcpy(out, world + 8, count * sizeof(std::uint16_t));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+bool ReadPendingFlagWords(const unsigned char* world, std::uint32_t count) {
+    g_rwPendingFlagWords.resize(count);
+    if (count == 0 || !CopyFlagWords(world, g_rwPendingFlagWords.data(), count)) {
+        return false;
+    }
+    for (std::uint32_t handle = 0; handle < count; ++handle) {
+        if (g_rwPendingFlagWords[handle] != 0) {
+            g_rwPendingFlagHandles.push_back(handle);
+        }
+    }
+    return true;
+}
+void CapturePendingFlagWords(void* world) {
+    g_rwPendingFlagHandles.clear();
+    g_rwPendingFlagsValid = false;
+    if (world == nullptr || world != ReadGameRenderWorld()) {
+        return;
+    }
+    const auto* bytes = static_cast<const unsigned char*>(world);
+    std::uint32_t count = 0;
+    if (!CopyCasterBytes(bytes + 0x20540, reinterpret_cast<std::uint8_t*>(&count), sizeof(count))) {
+        return;
+    }
+    count = std::min(count & 0x00FFFFFFu, kRenderWorldExportMaxHandles);
+    g_rwPendingFlagsValid = ReadPendingFlagWords(bytes, count);
+}
+void CheckPendingFlagStamps() {
+    if (!g_rwPendingFlagsValid) {
+        return;
+    }
+    g_rwPendingFlagsValid = false;
+    for (std::uint32_t handle : g_rwPendingFlagHandles) {
+        if (handle >= g_rwChangeBuild.size() || handle >= g_rwSlotPointer.size() ||
+            g_rwSlotPointer[handle] == nullptr) {
+            continue;  // empty slot: nothing to commit
+        }
+        ++g_rwPendingFlagChecks;
+        if (g_rwChangeBuild[handle] != g_rwBuildSerial && ++g_rwPendingFlagMisses <= 16) {
+            Log("Render-world export: committed handle %u (model %p) not stamped, build %u",
+                handle, g_rwSlotPointer[handle], g_rwBuildSerial);
+        }
+    }
+}
 bool CopyCasterBytes(const std::uint8_t* table, std::uint8_t* out, std::uint32_t count) {
     __try {
         memcpy(out, table, count);
@@ -12952,6 +13035,7 @@ bool CopyCasterBytes(const std::uint8_t* table, std::uint8_t* out, std::uint32_t
     return true;
 }
 void RefreshCasterBytes(void* world, std::uint32_t handleCount) {
+    g_rwCasterBytesPrev.swap(g_rwCasterBytes);
     g_rwCasterBytes.assign(g_rwModels.size(), 0);
     const auto* table = ReadAt<const std::uint8_t*>(static_cast<const unsigned char*>(world),
                                                     kRenderWorldCasterTableOffset);
@@ -12964,6 +13048,81 @@ void RefreshCasterBytes(void* world, std::uint32_t handleCount) {
         std::fill(g_rwCasterBytes.begin(), g_rwCasterBytes.end(), 0);
         ++g_rwCasterReadFaults;
     }
+}
+
+// Extension 7. Runs after g_rwModels (removed tail included) and the caster
+// copy are final for this build. A handle is stamped when the engine
+// committed it this build, its caster byte differs from the previous build's
+// copy, it was added this build, it is in the removed tail, or its surfaces
+// were re-read. A dirty-list overflow or a level change stamps every handle.
+void StampRenderWorldChanges(bool levelChanged, bool dirtyOverflowed, std::size_t addedStart) {
+    if (++g_rwBuildSerial == 0) {
+        g_rwBuildSerial = 1;  // 0 means "never"; on wrap, everything is new
+        std::fill(g_rwChangeBuild.begin(), g_rwChangeBuild.end(), 0u);
+        levelChanged = true;
+    }
+    const std::uint32_t serial = g_rwBuildSerial;
+    const std::size_t count = g_rwModels.size();
+    const std::size_t before = g_rwChangeBuild.size();
+    g_rwChangeBuild.resize(count, serial);  // new or tail entries: changed
+    std::uint32_t stamped = count > before ? static_cast<std::uint32_t>(count - before) : 0;
+    auto stamp = [&](std::size_t handle) {
+        if (handle < count && g_rwChangeBuild[handle] != serial) {
+            g_rwChangeBuild[handle] = serial;
+            ++stamped;
+        }
+    };
+    if (levelChanged || dirtyOverflowed) {
+        std::fill(g_rwChangeBuild.begin(), g_rwChangeBuild.end(), serial);
+        stamped = static_cast<std::uint32_t>(count);
+    } else {
+        for (std::uint32_t handle : g_rwCommitted) {
+            stamp(handle);
+        }
+        for (std::size_t index = addedStart; index < g_rwAdded.size(); ++index) {
+            stamp(g_rwAdded[index]);
+        }
+        for (std::uint32_t index : g_rwRemoved) {
+            stamp(index);
+        }
+        for (std::uint32_t handle : g_rwGeometryChanged) {
+            stamp(handle);
+        }
+        // Caster bytes: every writer, flush or game tick, compared 8 bytes at
+        // a time (~7,300 handles: about 1 us).
+        const std::size_t common = std::min(g_rwCasterBytes.size(), g_rwCasterBytesPrev.size());
+        std::size_t handle = 0;
+        for (; handle + 8 <= common; handle += 8) {
+            std::uint64_t now = 0;
+            std::uint64_t before = 0;
+            memcpy(&now, g_rwCasterBytes.data() + handle, 8);
+            memcpy(&before, g_rwCasterBytesPrev.data() + handle, 8);
+            if (now == before) {
+                continue;
+            }
+            for (std::size_t lane = 0; lane < 8; ++lane) {
+                if (g_rwCasterBytes[handle + lane] != g_rwCasterBytesPrev[handle + lane]) {
+                    if (g_rwChangeBuild[handle + lane] != serial) {
+                        ++g_rwCasterOnlyChanges;
+                    }
+                    stamp(handle + lane);
+                }
+            }
+        }
+        for (; handle < common; ++handle) {
+            if (g_rwCasterBytes[handle] != g_rwCasterBytesPrev[handle]) {
+                if (g_rwChangeBuild[handle] != serial) {
+                    ++g_rwCasterOnlyChanges;
+                }
+                stamp(handle);
+            }
+        }
+        for (std::size_t index = common; index < g_rwCasterBytes.size(); ++index) {
+            stamp(index);  // the table grew: new handles
+        }
+    }
+    g_rwSnapshot.changedThisBuild = stamped;
+    g_rwChangeStamps += stamped;
 }
 
 
@@ -13022,8 +13181,10 @@ void InstallLoadStateHooks() {
 std::uint32_t g_lastLoggedLoadState = 0xFFFFFFFFu;
 std::uint32_t g_lastLoggedLoadGeneration = 0;
 
+void StampRenderWorldChanges(bool levelChanged, bool dirtyOverflowed, std::size_t addedBefore);
 void BuildRenderWorldExport(void* world, bool worldRestarted, const PresentationContext& context,
-                            bool hasContext, const std::vector<SourceDirtyModel>& dirty) {
+                            bool hasContext, const std::vector<SourceDirtyModel>& dirty,
+                            bool dirtyOverflowed) {
     if (!g_renderWorldExportEnabled ||
         !(g_renderWorldExportLog ||
           g_renderWorldExportRequested.load(std::memory_order_acquire)) ||
@@ -13125,6 +13286,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwModels.resize(handleCount);
     g_rwSlotPointer.resize(handleCount, nullptr);
 
+    const std::size_t addedThisBuildStart = g_rwAdded.size();
     // Additions and removals: compare each slot with the pointer seen last time.
     for (std::uint32_t handle = 0; handle < handleCount; ++handle) {
         void* const model = view.models[handle];
@@ -13153,8 +13315,10 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     D2_ZONE_BEGIN(zMoves, "export: moves");
     // Moves: models dirtied this tick, their linked models, and every model
     // the source-level layer rewrites each frame.
+    g_rwCommitted.clear();
     for (const SourceDirtyModel& entry : dirty) {
         NoteRenderWorldMoved(view, entry.model, entry.handle);
+        g_rwCommitted.push_back(entry.handle);
         if (entry.handle < g_rwSlotPointer.size() &&
             g_rwSlotPointer[entry.handle] == entry.model &&
             SourceModelRegistered(view, entry.model, entry.handle)) {
@@ -13166,6 +13330,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                 memcpy(&linkedHandle, static_cast<unsigned char*>(linked) +
                                           kRenderModelHandleOffset, sizeof(linkedHandle));
                 NoteRenderWorldMoved(view, linked, linkedHandle);
+                g_rwCommitted.push_back(linkedHandle);
             }
         }
     }
@@ -13387,7 +13552,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwSnapshot.vertexDeclCount = static_cast<std::uint32_t>(std::size(kD2VertexDecls));
     RefreshModelTimes(handleCount);
     RefreshCasterBytes(world, handleCount);
-    g_rwSnapshot.extensions = 63;
+    StampRenderWorldChanges(levelChanged, dirtyOverflowed, addedThisBuildStart);
+    CheckPendingFlagStamps();
+    g_rwSnapshot.extensions = 127;
     g_rwSnapshot.worldFreeSerial = g_apiWorldFreeSerial.load(std::memory_order_acquire);
     {
         static std::uint64_t loggedSerial = ~0ull;
@@ -13399,6 +13566,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         }
     }
     g_rwSnapshot.casterBytes = g_rwCasterBytes.data();
+    g_rwSnapshot.changeBuild = g_rwChangeBuild.data();
+    g_rwSnapshot.buildSerial = g_rwBuildSerial;
     g_rwSnapshot.loadGeneration = g_loadGeneration.load(std::memory_order_acquire);
     g_rwSnapshot.loadState = CurrentLoadState();
     if (g_renderWorldExportLog && (g_rwSnapshot.loadState != g_lastLoggedLoadState || g_rwSnapshot.loadState == 2 ||
@@ -13772,6 +13941,12 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_rwBuffersRejected),
                     unknownDecl, notIndexed, bufferMismatch,
                     bufferVtable == nullptr ? " (no static world to compare)" : "");
+                Log("RenderWorldExport change stamps (ext 7): build serial %u, %llu stamps, %llu caster-byte "
+                    "changes without a commit, pending-flag checks %llu, misses %llu.",
+                    g_rwBuildSerial, static_cast<unsigned long long>(g_rwChangeStamps),
+                    static_cast<unsigned long long>(g_rwCasterOnlyChanges),
+                    static_cast<unsigned long long>(g_rwPendingFlagChecks),
+                    static_cast<unsigned long long>(g_rwPendingFlagMisses));
                 {
                     std::uint64_t nonzero = 0, mayCast = 0, both = 0;
                     for (std::size_t h = 0; h < g_rwModels.size(); ++h) {
@@ -14344,6 +14519,9 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
     PresentationContext context{};
     const bool hasContext = ReadPresentationContext(context);
 
+    if (g_renderWorldExportLog && g_renderWorldExportEnabled) {
+        CapturePendingFlagWords(world);
+    }
     D2_ZONE_BEGIN(zEngine, "engine render-world flush");
     const std::uint64_t engineStart = ReadPerformanceCounter();
     g_originalRenderWorldFlush(world, argument);
@@ -14376,7 +14554,7 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
         D2_ZONE_END(zTracks);
     }
     D2_ZONE_BEGIN(zExport, "render-world export");
-    BuildRenderWorldExport(world, worldRestarted, context, hasContext, g_sourceDirtyScratch);
+    BuildRenderWorldExport(world, worldRestarted, context, hasContext, g_sourceDirtyScratch, overflowed);
     D2_ZONE_END(zExport);
     g_sourceDirtyScratch.clear();
 
