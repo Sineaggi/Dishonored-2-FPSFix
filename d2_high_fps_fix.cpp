@@ -12670,6 +12670,7 @@ MaterialOverridesFn g_originalMaterialOverrides = nullptr;
 std::vector<std::atomic<std::uint8_t>> g_rwMaterialRewrite(65536);
 std::atomic<std::uint64_t> g_rwMaterialRewriteCalls{0};
 std::atomic<std::uint64_t> g_rwMaterialRewriteCaught{0};
+std::uint64_t g_rwMaterialRewriteLate = 0;  // diagnostic sweep: flagged after the flag pass
 
 void __fastcall HookMaterialOverrides(void* model) {
     g_originalMaterialOverrides(model);
@@ -13067,6 +13068,14 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         if (RefreshModelSurfaces(entry, static_cast<const unsigned char*>(entry.model), handle)) {
             entry.flags |= kRwGeometryChanged;
             g_rwGeometryChanged.push_back(handle);
+            if (handle < g_rwMaterialRewrite.size() &&
+                g_rwMaterialRewrite[handle].load(std::memory_order_relaxed) != 0) {
+                // The override hook flagged it after this build's flag pass (the
+                // game thread runs concurrently): a release build re-reads it next
+                // build, so it is not a miss.
+                ++g_rwMaterialRewriteLate;
+                continue;
+            }
             if (++g_rwInPlaceSurfaceChanges <= 32) {
                 Log("Render-world export: unmoved in-place surface change: handle %u model %p "
                     "vtable +0x%llX asset %p, %u surfaces, frame %u",
@@ -13573,7 +13582,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     skinnedEmpty += (entry.flags & kRwAlive) != 0 && entry.surfaceCount == 0;
                 }
                 Log("RenderWorldExport geometry: %zu surfaces, %zu streams, %zu skinned "
-                    "(%u alive with 0 surfaces), re-reads %llu (unmoved in-place changes %llu, rigid hash faults %llu, material overrides %llu calls / %llu caught), compactions %llu, skinned read faults %llu, buffers rejected %llu; "
+                    "(%u alive with 0 surfaces), re-reads %llu (unmoved in-place changes %llu, rigid hash faults %llu, material overrides %llu calls / %llu caught / %llu flagged late), compactions %llu, skinned read faults %llu, buffers rejected %llu; "
                     "unknown decl %u, not indexed %u, buffers not ID3D11Buffer %u%s.",
                     g_rwSurfaces.size(), g_rwStreams.size(), g_rwSkinnedHandles.size(),
                     skinnedEmpty, static_cast<unsigned long long>(g_rwSurfaceRereads),
@@ -13581,6 +13590,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_rwRigidHashFaults),
                     static_cast<unsigned long long>(g_rwMaterialRewriteCalls.load()),
                     static_cast<unsigned long long>(g_rwMaterialRewriteCaught.load()),
+                    static_cast<unsigned long long>(g_rwMaterialRewriteLate),
                     static_cast<unsigned long long>(g_rwCompactions),
                     static_cast<unsigned long long>(g_rwSkinnedReadFaults),
                     static_cast<unsigned long long>(g_rwBuffersRejected),
