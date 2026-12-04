@@ -10351,6 +10351,14 @@ struct D2RWSnapshot {
     // snapshot with the new serial arrives.
     std::uint64_t worldFreeSerial;
 };
+// Extension fields append in order, with no padding the readers do not expect.
+static_assert(offsetof(D2RWSnapshot, loadState) == offsetof(D2RWSnapshot, loadGeneration) + 4,
+              "loadState follows loadGeneration");
+static_assert(offsetof(D2RWSnapshot, loadGeneration) == offsetof(D2RWSnapshot, casterBytes) + sizeof(void*),
+              "loadGeneration follows casterBytes");
+static_assert(offsetof(D2RWSnapshot, worldFreeSerial) == offsetof(D2RWSnapshot, loadState) + 4,
+              "worldFreeSerial follows loadState with no padding");
+static_assert(sizeof(D2RWSnapshot) == offsetof(D2RWSnapshot, worldFreeSerial) + 8, "worldFreeSerial is last");
 // rows: paddedJointCount idJointMat (12 floats each: the 3x4 matrix
 // row-major, translation at [3], [7], [11]), as at +0x1FF8. Produced at the
 // flush for every alive skinned model with the same PrepareSkeletalPose
