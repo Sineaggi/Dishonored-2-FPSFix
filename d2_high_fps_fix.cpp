@@ -11913,6 +11913,11 @@ std::vector<RwPaletteSlot> g_rwPaletteSlots;
 // build-time palettes; shared by D2RW_ReadSkinPalette.
 SRWLOCK g_buildPaletteLock = SRWLOCK_INIT;
 std::uint32_t g_buildPaletteFrame = 0xFFFFFFFFu;  // frameIndex of the complete build-time set
+// Set when a render world is freed, cleared by the next export build: the
+// per-model RT APIs (palettes, drawn matrices/views, draw matrices) fail
+// until then, so a caller holding models of the freed world never reaches
+// them (the read API would otherwise dereference a freed model).
+std::atomic<bool> g_apiWorldFreed{false};
 std::uint64_t g_rwPaletteEvaluated = 0;
 std::uint64_t g_rwPaletteBuildEvaluated = 0;  // build-time only (drawn-last-frame models)
 std::uint64_t g_rwPaletteHooked = 0;
@@ -13326,6 +13331,7 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                   [](std::uint32_t handle) { EvaluateBuildPalette(handle, false); });
     g_rwPaletteBuildEvaluated += g_rwPaletteBuildOnly.size();
     g_buildPaletteFrame = g_rwSnapshot.frameIndex;
+    g_apiWorldFreed.store(false, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_buildPaletteLock);
     D2_ZONE_END(zPalettes);
     const std::uint64_t phaseSkinned = ReadPerformanceCounter();
@@ -17454,6 +17460,12 @@ extern "C" void* __fastcall HookModelBaseDestructor(void* model) {
 }
 
 void NoteWorldFreed(void* world, const char* what) {
+    // The RT read APIs fail from now until the next export build (their model
+    // pointers may be this world's).
+    g_apiWorldFreed.store(true, std::memory_order_release);
+    AcquireSRWLockExclusive(&g_buildPaletteLock);
+    g_buildPaletteFrame = 0xFFFFFFFFu;
+    ReleaseSRWLockExclusive(&g_buildPaletteLock);
     // Entries recorded under the old generation are ignored from now on
     // (dirty list, screen placements); tracks are dropped at the next flush.
     ForgetSourceWorld(world);
@@ -18975,6 +18987,24 @@ bool ReadDrawnMatricesUnguarded(const unsigned char* model, float* out) {
 }
 }  // namespace
 
+// Caller-buffer writes and caller-model reads for the RT API, under SEH.
+bool CopyToCaller(void* out, const void* in, std::size_t size) {
+    __try {
+        memcpy(out, in, size);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool ReadHandleGuarded(const void* model, std::uint16_t& handle) {
+    __try {
+        memcpy(&handle, static_cast<const unsigned char*>(model) + kRenderModelHandleOffset, sizeof(handle));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 // The matrices the cull job (0x31AD30 -> 0x31B7D0, via 0x340410) last wrote
 // into a render model, i.e. exactly what the GPU copy 0x319560 hands the
 // shader for normal views: out64[0..15] view x model (+0x120), [16..31] MVP
@@ -18984,7 +19014,8 @@ bool ReadDrawnMatricesUnguarded(const unsigned char* model, float* out) {
 // the render thread after the cull jobs (e.g. at a draw), with a model
 // pointer from the current snapshot. Faulting reads return false.
 extern "C" __declspec(dllexport) bool D2RW_ReadDrawnMatrices(const void* model, float* out64) {
-    if (model == nullptr || out64 == nullptr || g_d2Build == D2_BUILD_UNKNOWN) {
+    if (model == nullptr || out64 == nullptr || g_d2Build == D2_BUILD_UNKNOWN ||
+        g_apiWorldFreed.load(std::memory_order_acquire)) {
         return false;
     }
     __try {
@@ -19004,7 +19035,8 @@ extern "C" __declspec(dllexport) bool D2RW_ReadDrawnMatrices(const void* model, 
 // match draws by out4[3], not by the newest D2RWViewParms.
 // Returns false when this model was never written by the gather pass.
 extern "C" __declspec(dllexport) bool D2RW_ReadDrawnView(const void* model, std::uint32_t* out4) {
-    if (model == nullptr || out4 == nullptr || !g_drawnStamps) {
+    if (model == nullptr || out4 == nullptr || !g_drawnStamps ||
+        g_apiWorldFreed.load(std::memory_order_acquire)) {
         return false;
     }
     std::uint16_t handle = 0;
@@ -19019,11 +19051,10 @@ extern "C" __declspec(dllexport) bool D2RW_ReadDrawnView(const void* model, std:
     if (stamp.model.load(std::memory_order_relaxed) != model) {
         return false;
     }
-    out4[0] = stamp.mainView.load(std::memory_order_relaxed);
-    out4[1] = serial;
-    out4[2] = stamp.writes.load(std::memory_order_relaxed);
-    out4[3] = stamp.viewSerial.load(std::memory_order_relaxed);
-    return true;
+    const std::uint32_t values[4] = {stamp.mainView.load(std::memory_order_relaxed), serial,
+                                     stamp.writes.load(std::memory_order_relaxed),
+                                     stamp.viewSerial.load(std::memory_order_relaxed)};
+    return CopyToCaller(out4, values, sizeof(values));
 }
 
 // The MV/MVP the draw path 0x319BB0 last built for a model (bit-exact what
@@ -19034,7 +19065,8 @@ extern "C" __declspec(dllexport) bool D2RW_ReadDrawnView(const void* model, std:
 // False if never built.
 extern "C" __declspec(dllexport) bool D2RW_ReadDrawMatrices(const void* model, float* out32,
                                                             std::uint32_t* out4) {
-    if (model == nullptr || out32 == nullptr || out4 == nullptr || !g_drawMatrices) {
+    if (model == nullptr || out32 == nullptr || out4 == nullptr || !g_drawMatrices ||
+        g_apiWorldFreed.load(std::memory_order_acquire)) {
         return false;
     }
     std::uint16_t handle = 0;
@@ -19045,18 +19077,20 @@ extern "C" __declspec(dllexport) bool D2RW_ReadDrawMatrices(const void* model, f
         return false;
     }
     DrawMatrices& entry = g_drawMatrices[handle];
+    float matrices[32];
+    std::uint32_t values[4] = {};
     LockDrawMatrices(entry);
     const bool found = entry.model == model;
     if (found) {
-        memcpy(out32, entry.mv, sizeof(entry.mv));
-        memcpy(out32 + 16, entry.mvp, sizeof(entry.mvp));
-        out4[0] = entry.view == g_mainViewDef.load(std::memory_order_relaxed) ? 1u : 0u;
-        out4[1] = entry.serial;
-        out4[2] = entry.writes;
-        out4[3] = 0;
+        memcpy(matrices, entry.mv, sizeof(entry.mv));
+        memcpy(matrices + 16, entry.mvp, sizeof(entry.mvp));
+        values[0] = entry.view == g_mainViewDef.load(std::memory_order_relaxed) ? 1u : 0u;
+        values[1] = entry.serial;
+        values[2] = entry.writes;
     }
     entry.lock.store(0, std::memory_order_release);
-    return found;
+    // Caller buffers are written outside the entry lock, under SEH.
+    return found && CopyToCaller(out32, matrices, sizeof(matrices)) && CopyToCaller(out4, values, sizeof(values));
 }
 
 // Call from a D3D11 draw callback (DrawIndexed*, on the context the draw is
@@ -19067,9 +19101,9 @@ extern "C" __declspec(dllexport) bool D2RW_CurrentDrawOwner(D2RWDrawOwner* out) 
     if (out == nullptr || !t_drawOwnerSet) {
         return false;
     }
-    memcpy(out, &t_drawOwner, kD2RWDrawOwnerV1Size);  // version-1 layout (48 bytes)
-    out->version = 1;
-    return true;
+    D2RWDrawOwner copy = t_drawOwner;
+    copy.version = 1;
+    return CopyToCaller(out, &copy, kD2RWDrawOwnerV1Size);  // version-1 layout (48 bytes)
 }
 
 // The same with the version-2 fields (instanceIds); copies min(size, 64).
@@ -19077,8 +19111,7 @@ extern "C" __declspec(dllexport) bool D2RW_CurrentDrawOwnerEx(void* out, std::ui
     if (out == nullptr || size < kD2RWDrawOwnerV1Size || !t_drawOwnerSet) {
         return false;
     }
-    memcpy(out, &t_drawOwner, std::min<std::size_t>(size, sizeof(D2RWDrawOwner)));
-    return true;
+    return CopyToCaller(out, &t_drawOwner, std::min<std::size_t>(size, sizeof(D2RWDrawOwner)));
 }
 
 // The render pass the calling thread is recording (D2RWPass, version 1);
@@ -19087,8 +19120,7 @@ extern "C" __declspec(dllexport) bool D2RW_CurrentPass(void* out, std::uint32_t 
     if (out == nullptr || size < 8 || !t_passSet) {
         return false;
     }
-    memcpy(out, &t_pass, std::min<std::size_t>(size, sizeof(D2RWPass)));
-    return true;
+    return CopyToCaller(out, &t_pass, std::min<std::size_t>(size, sizeof(D2RWPass)));
 }
 
 // This frame's build-time skin palette for a skinned model (evaluated at
@@ -19100,35 +19132,50 @@ extern "C" __declspec(dllexport) bool D2RW_ReadSkinPalette(const void* model, st
                                                           float* outRows, std::uint32_t maxJoints,
                                                           std::uint32_t* paddedJointCount,
                                                           std::uint8_t* source) {
-    if (model == nullptr) {
+    if (model == nullptr || g_apiWorldFreed.load(std::memory_order_acquire)) {
         return false;
     }
-    AcquireSRWLockShared(&g_buildPaletteLock);
+    // The model's handle is read only after the set is known current (a
+    // world free invalidates it first), and under SEH; the slot must then
+    // name this exact model. Caller buffers are written under SEH, outside
+    // the lock.
+    std::uint16_t handle = 0;
+    {
+        AcquireSRWLockShared(&g_buildPaletteLock);
+        const bool current = g_buildPaletteFrame == frameIndex;
+        ReleaseSRWLockShared(&g_buildPaletteLock);
+        if (!current || !ReadHandleGuarded(model, handle)) {
+            return false;
+        }
+    }
+    std::uint32_t padded = 0;
+    std::uint8_t buildSource = 0;
     bool ok = false;
-    if (g_buildPaletteFrame == frameIndex) {
-        std::uint16_t handle = 0;
-        memcpy(&handle, static_cast<const unsigned char*>(model) + kRenderModelHandleOffset,
-               sizeof(handle));
-        if (handle < g_rwPaletteSlots.size()) {
-            const RwPaletteSlot& slot = g_rwPaletteSlots[handle];
-            if (slot.state != 0 && slot.model == model && slot.buildFrame == frameIndex &&
-                slot.buildRows.size() == slot.padded) {
-                if (outRows != nullptr) {
-                    const std::uint32_t count = std::min(maxJoints, slot.padded);
-                    memcpy(outRows, slot.buildRows.data(), count * sizeof(d2_pose::JointMatrix));
-                }
-                if (paddedJointCount != nullptr) {
-                    *paddedJointCount = slot.padded;
-                }
-                if (source != nullptr) {
-                    *source = slot.buildSource;
-                }
-                ok = true;
-            }
+    AcquireSRWLockShared(&g_buildPaletteLock);
+    if (g_buildPaletteFrame == frameIndex && handle < g_rwPaletteSlots.size()) {
+        const RwPaletteSlot& slot = g_rwPaletteSlots[handle];
+        if (slot.state != 0 && slot.model == model && slot.buildFrame == frameIndex &&
+            slot.buildRows.size() == slot.padded) {
+            // CopyToCaller catches a bad caller buffer itself, so the lock is
+            // always released.
+            const std::uint32_t count = std::min(maxJoints, slot.padded);
+            ok = outRows == nullptr || count == 0 ||
+                 CopyToCaller(outRows, slot.buildRows.data(), count * sizeof(d2_pose::JointMatrix));
+            padded = slot.padded;
+            buildSource = slot.buildSource;
         }
     }
     ReleaseSRWLockShared(&g_buildPaletteLock);
-    return ok;
+    if (!ok) {
+        return false;
+    }
+    if (paddedJointCount != nullptr && !CopyToCaller(paddedJointCount, &padded, sizeof(padded))) {
+        return false;
+    }
+    if (source != nullptr && !CopyToCaller(source, &buildSource, sizeof(buildSource))) {
+        return false;
+    }
+    return true;
 }
 
 // A global parameter index (D2RWViewParms::envIndex, material blocks) -> its
