@@ -14219,6 +14219,9 @@ std::uint64_t g_loadTimelineStart = 0;
 std::uint64_t g_loadTimelineEnd = 0;  // QPC after which the timeline stops
 int g_loadTimelineEvents = 0;
 int g_loadTimelineBuilds = 0;
+bool g_loadTimelineInLoadMap = false;
+int g_loadTimelineFramesAfter = 0;  // RunFrames with a view packet after LoadMap exit
+int g_loadTimelineStacks = 0;
 double LoadTimelineMs() {
     LARGE_INTEGER now{}, frequency{};
     QueryPerformanceCounter(&now);
@@ -14272,7 +14275,7 @@ void LogTimelineEvent(const char* what, void* world) {
     }
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
-    if (++g_loadTimelineEvents > 600 || (g_loadTimelineEnd != 0 && static_cast<std::uint64_t>(now.QuadPart) > g_loadTimelineEnd)) {
+    if (++g_loadTimelineEvents > 4000 || (g_loadTimelineEnd != 0 && static_cast<std::uint64_t>(now.QuadPart) > g_loadTimelineEnd)) {
         g_loadTimelineActive = false;
         Log("LoadTimeline: stopped (%d events).", g_loadTimelineEvents);
         return;
@@ -14302,8 +14305,12 @@ std::uint64_t __fastcall HookLoadMap(std::uint64_t a, std::uint64_t b, std::uint
     g_loadTimelineEvents = 0;
     g_loadTimelineBuilds = 0;
     g_loadTimelineActive = true;
+    g_loadTimelineInLoadMap = true;
+    g_loadTimelineFramesAfter = 0;
+    g_loadTimelineStacks = 0;
     Log("LoadTimeline %9.2f ms LoadMap entry (thread %lu).", 0.0, GetCurrentThreadId());
     const std::uint64_t result = g_originalLoadMap(a, b, c, d, e, f, g, h, i, j, k, l);
+    g_loadTimelineInLoadMap = false;
     LogTimelineEvent("LoadMap exit", nullptr);
     return result;
 }
@@ -14311,8 +14318,15 @@ std::uint64_t __fastcall HookRunFrame(std::uint64_t a, std::uint64_t b, std::uin
                                       std::uint64_t e, std::uint64_t f, std::uint64_t g, std::uint64_t h,
                                       std::uint64_t i, std::uint64_t j, std::uint64_t k, std::uint64_t l) {
     if (g_loadTimelineActive) {
+        if (!g_loadTimelineInLoadMap && c != 0 && ++g_loadTimelineFramesAfter > 40) {
+            g_loadTimelineActive = false;
+            Log("LoadTimeline: stopped 40 view frames after LoadMap exit (%d events).", g_loadTimelineEvents);
+        }
+    }
+    if (g_loadTimelineActive) {
         char what[96];
-        snprintf(what, sizeof(what), "RunFrame entry (packet r8=%p, thread %lu)", reinterpret_cast<void*>(c),
+        snprintf(what, sizeof(what), "RunFrame entry (%s, packet r8=%p, thread %lu)",
+                 g_loadTimelineInLoadMap ? "inside LoadMap" : "after LoadMap", reinterpret_cast<void*>(c),
                  GetCurrentThreadId());
         LogTimelineEvent(what, nullptr);
     }
@@ -14346,15 +14360,23 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
             : world != ReadGameRenderWorld() ? "world mismatch"
             : g_flushHookOnly ? "flush-hook-only (source-level off)"
             : "export builds";
-        char what[160];
-        snprintf(what, sizeof(what), "render-world flush (%s, thread %lu)", reason, GetCurrentThreadId());
-        LogTimelineEvent(what, world);
-        if (std::strcmp(reason, "export builds") == 0 && ++g_loadTimelineBuilds >= 5 && g_loadTimelineEnd == 0) {
-            LARGE_INTEGER now{}, frequency{};
-            QueryPerformanceCounter(&now);
-            QueryPerformanceFrequency(&frequency);
-            g_loadTimelineEnd = static_cast<std::uint64_t>(now.QuadPart + frequency.QuadPart / 2);
+        char what[400];
+        int n = snprintf(what, sizeof(what), "render-world flush %s (%s, thread %lu)",
+                         g_loadTimelineInLoadMap ? "inside LoadMap" : "after LoadMap", reason, GetCurrentThreadId());
+        if (g_loadTimelineStacks < 12) {
+            ++g_loadTimelineStacks;
+            void* frames[12] = {};
+            const USHORT got = RtlCaptureStackBackTrace(1, 12, frames, nullptr);
+            n += snprintf(what + n, sizeof(what) - n, " stack");
+            for (USHORT s = 0; s < got && n < static_cast<int>(sizeof(what)) - 16; ++s) {
+                const auto address = reinterpret_cast<std::uintptr_t>(frames[s]);
+                if (address > g_executableBase && address < g_executableBase + 0x6000000) {
+                    n += snprintf(what + n, sizeof(what) - n, " +0x%llX",
+                                  static_cast<unsigned long long>(address - g_executableBase));
+                }
+            }
         }
+        LogTimelineEvent(what, world);
     }
     if (g_sourceFlushInProgress.exchange(true, std::memory_order_acq_rel)) {
         // Nested or concurrent flush: the track table is single-threaded.
