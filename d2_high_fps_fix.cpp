@@ -14205,7 +14205,157 @@ const D2RWSnapshot* GetRenderWorldSnapshot(std::uint32_t wantVersion) {
 }
 
 
+
+// [Diagnostics] LoadTimeline=1 (Steam; RenderWorldExportLog builds): logs the
+// load timeline from LoadMap (0x8A96E0) entry to the first exported world:
+// LoadMap entry/exit, every RunFrame (0x8ACDF0, game->vt+0x18; r8 = view
+// packet, 0 for LoadMap's warm-up ticks), every render-world flush with the
+// export build or its skip reason, and at each point the world's model count,
+// rigid models with a non-empty +0x1C00 list, skinned models with
+// m_numVisibleMeshes > 0 and a joint CPU pointer, and D2RWViewParms validity.
+bool g_loadTimeline = false;
+bool g_loadTimelineActive = false;
+std::uint64_t g_loadTimelineStart = 0;
+std::uint64_t g_loadTimelineEnd = 0;  // QPC after which the timeline stops
+int g_loadTimelineEvents = 0;
+int g_loadTimelineBuilds = 0;
+double LoadTimelineMs() {
+    LARGE_INTEGER now{}, frequency{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    return 1000.0 * static_cast<double>(now.QuadPart - static_cast<LONGLONG>(g_loadTimelineStart)) /
+           static_cast<double>(frequency.QuadPart);
+}
+struct WorldCounts {
+    std::uint32_t models = 0, live = 0, rigidWithSurfaces = 0, rigid = 0, skinnedReady = 0, skinned = 0;
+    int ok = 0;
+};
+int CountWorldModels(void* world, WorldCounts& c) {
+    __try {
+        SourceWorldView view{};
+        if (world == nullptr || !ResolveSourceWorldView(world, view)) {
+            return 0;
+        }
+        c.models = view.modelCount;
+        const std::uintptr_t skinnedVt = g_executableBase + g_layout->skinnedModelVtable.rva;
+        const std::uintptr_t staticVt = g_executableBase + g_layout->renderModelStaticVtable.rva;
+        for (std::uint32_t i = 0; i < view.modelCount; ++i) {
+            const auto* model = static_cast<const unsigned char*>(view.models[i]);
+            if (model == nullptr) {
+                continue;
+            }
+            ++c.live;
+            const std::uintptr_t vt = ReadAt<std::uintptr_t>(model, 0);
+            if (vt == skinnedVt) {
+                ++c.skinned;
+                if (ReadAt<std::int32_t>(model, 0x1F40) > 0 && ReadAt<const void*>(model, kSkinnedPoseCpuListOffset) != nullptr) {
+                    ++c.skinnedReady;
+                }
+            } else if (vt == staticVt) {
+                ++c.rigid;
+                const auto* list = ReadAt<const unsigned char*>(model, 0x1C00);
+                if (list != nullptr && ReadAt<const void*>(list, 0) != nullptr &&
+                    (ReadAt<std::uint32_t>(list, 8) & 0xFFFFFF) != 0) {
+                    ++c.rigidWithSurfaces;
+                }
+            }
+        }
+        c.ok = 1;
+        return 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+void LogTimelineEvent(const char* what, void* world) {
+    if (!g_loadTimelineActive) {
+        return;
+    }
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    if (++g_loadTimelineEvents > 600 || (g_loadTimelineEnd != 0 && static_cast<std::uint64_t>(now.QuadPart) > g_loadTimelineEnd)) {
+        g_loadTimelineActive = false;
+        Log("LoadTimeline: stopped (%d events).", g_loadTimelineEvents);
+        return;
+    }
+    WorldCounts c{};
+    void* gameWorld = ReadGameRenderWorld();
+    CountWorldModels(world != nullptr ? world : gameWorld, c);
+    Log("LoadTimeline %9.2f ms %s; world %p (game world %p%s); models %u (live %u), rigid %u with surfaces %u, "
+        "skinned %u ready %u%s; viewParms %s.",
+        LoadTimelineMs(), what, world, gameWorld, world != nullptr && world == gameWorld ? ", same" : "",
+        c.models, c.live, c.rigid, c.rigidWithSurfaces, c.skinned, c.skinnedReady, c.ok ? "" : " (count failed)",
+        g_viewParms.sequence != 0 ? "valid" : "not yet");
+}
+
+using LoadMapFn = std::uint64_t(__fastcall*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                             std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                             std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+LoadMapFn g_originalLoadMap = nullptr;
+LoadMapFn g_originalRunFrame = nullptr;
+std::uint64_t __fastcall HookLoadMap(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d,
+                                     std::uint64_t e, std::uint64_t f, std::uint64_t g, std::uint64_t h,
+                                     std::uint64_t i, std::uint64_t j, std::uint64_t k, std::uint64_t l) {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    g_loadTimelineStart = static_cast<std::uint64_t>(now.QuadPart);
+    g_loadTimelineEnd = 0;
+    g_loadTimelineEvents = 0;
+    g_loadTimelineBuilds = 0;
+    g_loadTimelineActive = true;
+    Log("LoadTimeline %9.2f ms LoadMap entry (thread %lu).", 0.0, GetCurrentThreadId());
+    const std::uint64_t result = g_originalLoadMap(a, b, c, d, e, f, g, h, i, j, k, l);
+    LogTimelineEvent("LoadMap exit", nullptr);
+    return result;
+}
+std::uint64_t __fastcall HookRunFrame(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d,
+                                      std::uint64_t e, std::uint64_t f, std::uint64_t g, std::uint64_t h,
+                                      std::uint64_t i, std::uint64_t j, std::uint64_t k, std::uint64_t l) {
+    if (g_loadTimelineActive) {
+        char what[96];
+        snprintf(what, sizeof(what), "RunFrame entry (packet r8=%p, thread %lu)", reinterpret_cast<void*>(c),
+                 GetCurrentThreadId());
+        LogTimelineEvent(what, nullptr);
+    }
+    const std::uint64_t result = g_originalRunFrame(a, b, c, d, e, f, g, h, i, j, k, l);
+    if (g_loadTimelineActive) {
+        LogTimelineEvent("RunFrame exit", nullptr);
+    }
+    return result;
+}
+void InstallLoadTimelineHooks() {
+    wchar_t path[MAX_PATH]{};
+    BuildSiblingPath(path, MAX_PATH, L"d2-high-fps-fix.ini");
+    g_loadTimeline = GetPrivateProfileIntW(L"Diagnostics", L"LoadTimeline", 0, path) != 0;
+    if (!g_loadTimeline || g_d2Build != D2_BUILD_STEAM) {
+        return;
+    }
+    static const unsigned char kLoadMap[14] = {0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57};
+    static const unsigned char kRunFrame[17] = {0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+                                                0xB8, 0x30, 0x19, 0x00, 0x00};
+    InstallInlineHook(0x8A96E0, kLoadMap, sizeof(kLoadMap), reinterpret_cast<const void*>(&HookLoadMap),
+                      reinterpret_cast<void**>(&g_originalLoadMap), "LoadTimeline LoadMap");
+    InstallInlineHook(0x8ACDF0, kRunFrame, sizeof(kRunFrame), reinterpret_cast<const void*>(&HookRunFrame),
+                      reinterpret_cast<void**>(&g_originalRunFrame), "LoadTimeline RunFrame");
+}
+
 extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argument) {
+    if (g_loadTimelineActive) {
+        const char* reason = !g_renderWorldExportEnabled ? "export disabled"
+            : !(g_renderWorldExportLog || g_renderWorldExportRequested.load(std::memory_order_acquire)) ? "not requested"
+            : world == nullptr ? "no world"
+            : world != ReadGameRenderWorld() ? "world mismatch"
+            : g_flushHookOnly ? "flush-hook-only (source-level off)"
+            : "export builds";
+        char what[160];
+        snprintf(what, sizeof(what), "render-world flush (%s, thread %lu)", reason, GetCurrentThreadId());
+        LogTimelineEvent(what, world);
+        if (std::strcmp(reason, "export builds") == 0 && ++g_loadTimelineBuilds >= 5 && g_loadTimelineEnd == 0) {
+            LARGE_INTEGER now{}, frequency{};
+            QueryPerformanceCounter(&now);
+            QueryPerformanceFrequency(&frequency);
+            g_loadTimelineEnd = static_cast<std::uint64_t>(now.QuadPart + frequency.QuadPart / 2);
+        }
+    }
     if (g_sourceFlushInProgress.exchange(true, std::memory_order_acq_rel)) {
         // Nested or concurrent flush: the track table is single-threaded.
         g_originalRenderWorldFlush(world, argument);
@@ -18808,6 +18958,7 @@ DWORD WINAPI InstallThread(void*) {
             InstallDevGuiCvarSetHook();
         }
         InstallCameraBloodHooks();
+        InstallLoadTimelineHooks();
         if (g_sunCascadeReuseFix) {
             InstallSunSplitWriterHook();
         } else {
