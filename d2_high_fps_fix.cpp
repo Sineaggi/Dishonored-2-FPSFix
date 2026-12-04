@@ -12996,11 +12996,12 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         NoteRenderWorldMoved(view, g_rwModels[handle].model,
                              static_cast<std::uint16_t>(handle));
     }
-    // Unmoved rigid models: the game swaps surface materials and geometry in
-    // place (streaming, material changes) without dirtying the model, so
-    // every live rigid model's surface signature is checked each build.
-    // Changed ones get a new slice and kRwGeometryChanged like moved ones.
-    for (std::uint32_t handle = 0; handle < g_rwModels.size(); ++handle) {
+    // Unmoved rigid models whose entries the game rewrote in place: rare (8
+    // in two minutes at slot 9, against about 600 on moved models, which the
+    // hash above now catches). Checking every model costs ~1 ms per build,
+    // so this sweep is a diagnostic (RenderWorldExportLog) that names the
+    // models, to find the game's writer; it is not the fix.
+    for (std::uint32_t handle = 0; g_renderWorldExportLog && handle < g_rwModels.size(); ++handle) {
         D2RWModel& entry = g_rwModels[handle];
         if ((entry.flags & (kRwAlive | kRwSkinned | kRwGeometryChanged)) != kRwAlive ||
             handle >= g_rwSlotPointer.size() || g_rwSlotPointer[handle] != entry.model ||
@@ -13010,7 +13011,16 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         if (RefreshModelSurfaces(entry, static_cast<const unsigned char*>(entry.model), handle)) {
             entry.flags |= kRwGeometryChanged;
             g_rwGeometryChanged.push_back(handle);
-            ++g_rwInPlaceSurfaceChanges;
+            if (++g_rwInPlaceSurfaceChanges <= 32) {
+                Log("Render-world export: unmoved in-place surface change: handle %u model %p "
+                    "vtable +0x%llX asset %p, %u surfaces, frame %u",
+                    handle, entry.model,
+                    static_cast<unsigned long long>(
+                        ReadAt<std::uintptr_t>(static_cast<const unsigned char*>(entry.model), 0) -
+                        g_executableBase),
+                    reinterpret_cast<const void*>(entry.assetId), entry.surfaceCount,
+                    g_rwSnapshot.frameIndex);
+            }
         }
     }
     const std::uint64_t phaseMoves = ReadPerformanceCounter();
