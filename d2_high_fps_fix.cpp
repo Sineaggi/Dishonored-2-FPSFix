@@ -10327,6 +10327,11 @@ struct D2RWSnapshot {
     // Extension 3 (bit 2): per skinned model, the joint palette the pose
     // upload (0x25F930) would send this frame, drawn or not.
     const struct D2RWSkinPalette* skinPalettes;  // parallel to models
+    // Extension 4 (bit 3): per model, the caster byte COLLECT (0x330020, GOG
+    // 0x3C79D0) reads, [[world+0x7A560] + handle], as it stood when the
+    // frame's last render-world flush returned (the last writer before
+    // COLLECT). Removed-tail entries and unreadable handles are 0.
+    const std::uint8_t* casterBytes;  // parallel to models
 };
 // rows: paddedJointCount idJointMat (12 floats each: the 3x4 matrix
 // row-major, translation at [3], [7], [11]), as at +0x1FF8. Produced at the
@@ -12870,6 +12875,36 @@ void CompactRenderWorldGeometry(std::uint32_t handleCount) {
 }
 
 // Flush thread, after the engine flush and the source-level writes.
+// Extension 4: COLLECT's per-handle caster byte table, [world+0x7A560]
+// (re-read every build: AddModel can grow it). This build runs after every
+// non-nested flush, so in a two-view frame the second flush's copy wins,
+// which is what COLLECT reads.
+constexpr std::size_t kRenderWorldCasterTableOffset = 0x7A560;
+std::vector<std::uint8_t> g_rwCasterBytes;
+std::uint64_t g_rwCasterReadFaults = 0;
+bool CopyCasterBytes(const std::uint8_t* table, std::uint8_t* out, std::uint32_t count) {
+    __try {
+        memcpy(out, table, count);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return true;
+}
+void RefreshCasterBytes(void* world, std::uint32_t handleCount) {
+    g_rwCasterBytes.assign(g_rwModels.size(), 0);
+    const auto* table = ReadAt<const std::uint8_t*>(static_cast<const unsigned char*>(world),
+                                                    kRenderWorldCasterTableOffset);
+    const std::uint32_t count =
+        std::min<std::uint32_t>(handleCount, static_cast<std::uint32_t>(g_rwCasterBytes.size()));
+    if (table == nullptr || count == 0) {
+        return;
+    }
+    if (!CopyCasterBytes(table, g_rwCasterBytes.data(), count)) {
+        std::fill(g_rwCasterBytes.begin(), g_rwCasterBytes.end(), 0);
+        ++g_rwCasterReadFaults;
+    }
+}
+
 void BuildRenderWorldExport(void* world, bool worldRestarted, const PresentationContext& context,
                             bool hasContext, const std::vector<SourceDirtyModel>& dirty) {
     if (!g_renderWorldExportEnabled ||
@@ -13233,7 +13268,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwSnapshot.vertexDecls = kD2VertexDecls;
     g_rwSnapshot.vertexDeclCount = static_cast<std::uint32_t>(std::size(kD2VertexDecls));
     RefreshModelTimes(handleCount);
-    g_rwSnapshot.extensions = 7;
+    RefreshCasterBytes(world, handleCount);
+    g_rwSnapshot.extensions = 15;
+    g_rwSnapshot.casterBytes = g_rwCasterBytes.data();
     g_rwSnapshot.modelTimes = g_rwModelTimes.data();
     g_rwSnapshot.modelDraw = g_rwModelDraw.data();
     g_rwSkinPalettes.resize(g_rwModels.size());  // removed tail: no palette
