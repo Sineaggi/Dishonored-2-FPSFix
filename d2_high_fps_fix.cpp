@@ -10343,6 +10343,13 @@ struct D2RWSnapshot {
     // first real tick may remove models.
     std::uint32_t loadGeneration;
     std::uint32_t loadState;
+    // Extension 6 (bit 5): D2RW_WorldFreeSerial() as this build saw it. The
+    // serial is bumped at the entry of FreeWorld and the render-world
+    // destructor, before the game frees anything; when D2RW_WorldFreeSerial()
+    // differs from this, every model, skinned entry and material from this
+    // snapshot may be freed: drop them and make no per-model call until a
+    // snapshot with the new serial arrives.
+    std::uint64_t worldFreeSerial;
 };
 // rows: paddedJointCount idJointMat (12 floats each: the 3x4 matrix
 // row-major, translation at [3], [7], [11]), as at +0x1FF8. Produced at the
@@ -11918,6 +11925,8 @@ std::uint32_t g_buildPaletteFrame = 0xFFFFFFFFu;  // frameIndex of the complete 
 // until then, so a caller holding models of the freed world never reaches
 // them (the read API would otherwise dereference a freed model).
 std::atomic<bool> g_apiWorldFreed{false};
+// Bumped at the entry of FreeWorld / the world destructor (D2RW_WorldFreeSerial).
+std::atomic<std::uint64_t> g_apiWorldFreeSerial{0};
 std::uint64_t g_rwPaletteEvaluated = 0;
 std::uint64_t g_rwPaletteBuildEvaluated = 0;  // build-time only (drawn-last-frame models)
 std::uint64_t g_rwPaletteHooked = 0;
@@ -13370,7 +13379,8 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     g_rwSnapshot.vertexDeclCount = static_cast<std::uint32_t>(std::size(kD2VertexDecls));
     RefreshModelTimes(handleCount);
     RefreshCasterBytes(world, handleCount);
-    g_rwSnapshot.extensions = 31;
+    g_rwSnapshot.extensions = 63;
+    g_rwSnapshot.worldFreeSerial = g_apiWorldFreeSerial.load(std::memory_order_acquire);
     g_rwSnapshot.casterBytes = g_rwCasterBytes.data();
     g_rwSnapshot.loadGeneration = g_loadGeneration.load(std::memory_order_acquire);
     g_rwSnapshot.loadState = CurrentLoadState();
@@ -17460,6 +17470,9 @@ extern "C" void* __fastcall HookModelBaseDestructor(void* model) {
 }
 
 void NoteWorldFreed(void* world, const char* what) {
+    // First, before anything is freed: readers comparing D2RW_WorldFreeSerial()
+    // with their snapshot's worldFreeSerial stop using its models now.
+    g_apiWorldFreeSerial.fetch_add(1, std::memory_order_release);
     // The RT read APIs fail from now until the next export build (their model
     // pointers may be this world's).
     g_apiWorldFreed.store(true, std::memory_order_release);
@@ -18913,6 +18926,13 @@ DWORD WINAPI InstallThread(void*) {
 // null on a version mismatch, when disabled, or before the first snapshot.
 extern "C" __declspec(dllexport) const void* D2RW_GetSnapshot(std::uint32_t wantVersion) {
     return GetRenderWorldSnapshot(wantVersion);
+}
+
+// Counter bumped at the entry of every FreeWorld and render-world destructor,
+// before the game frees anything (snapshot extension 6 carries the value a
+// build saw). Any thread.
+extern "C" __declspec(dllexport) std::uint64_t D2RW_WorldFreeSerial() {
+    return g_apiWorldFreeSerial.load(std::memory_order_acquire);
 }
 
 extern "C" __declspec(dllexport) const void* D2RW_GetStaticWorld(std::uint32_t wantVersion) {
