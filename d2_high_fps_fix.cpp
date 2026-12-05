@@ -10798,6 +10798,35 @@ constexpr std::size_t kD2RWDrawOwnerV1Size = 48;
 
 thread_local D2RWDrawOwner t_drawOwner{};
 thread_local bool t_drawOwnerSet = false;
+// D2RW_CurrentRenderCtx: the engine RenderCtx and parm table P (= ctx+0x10)
+// of this thread's last Program::Bind / RebindSameProgram (the only callers
+// of the PerInstanceCB fill: Steam 0x2C3630 / 0x2C3AD0, GOG 0x341C10 /
+// 0x3420B0; rcx program, rdx ctx, r8 P at entry). World and model draws bind
+// once per draw on the recording thread, right before the draw. Cleared at the
+// end of each owned draw, so a draw without a bind (Iggy UI) reads none.
+thread_local const void* t_renderCtx = nullptr;
+thread_local const void* t_renderParms = nullptr;
+thread_local const void* t_renderProgram = nullptr;
+thread_local std::uint64_t t_renderBindSerial = 0;
+// RenderWorldExportLog check of the render-ctx export: owned draws (model:
+// at the end of 0x319900, which binds then draws; static world: at the owner
+// set, right before the D3D draw) with no bind, or with P != ctx+0x10.
+HotCounter g_ctxOwnedDraws{0};
+HotCounter g_ctxMissing{0};
+HotCounter g_ctxParmsMismatch{0};
+inline void CheckRenderCtxAtDraw() {
+    g_ctxOwnedDraws.fetch_add(1);
+    if (t_renderCtx == nullptr) {
+        g_ctxMissing.fetch_add(1);
+    } else if (t_renderParms != static_cast<const unsigned char*>(t_renderCtx) + 0x10) {
+        g_ctxParmsMismatch.fetch_add(1);
+    }
+}
+inline void ClearRenderCtx() {
+    t_renderCtx = nullptr;
+    t_renderParms = nullptr;
+    t_renderProgram = nullptr;
+}
 HotCounter g_drawOwnerSets{0};
 
 void SetModelDrawOwner(const void* drawSurface) {
@@ -10835,7 +10864,11 @@ void SetModelDrawOwner(const void* drawSurface) {
 }
 
 void ClearDrawOwner() {
+    if (t_drawOwnerSet) {
+        CheckRenderCtxAtDraw();
+    }
     t_drawOwnerSet = false;
+    ClearRenderCtx();
 }
 
 // Model surface draws: 0x319900(rcx draw-state cache, rdx, r8 drawSurface,
@@ -11038,6 +11071,7 @@ extern "C" void __fastcall SetStaticDrawOwner(const unsigned char* frame, std::u
     __try {
         if (pass < kStaticDrawSiteCount && StaticDrawSites()[pass].name != nullptr) {
             SetStaticDrawOwnerUnguarded(frame, StaticDrawSites()[pass], pass, r13);
+            CheckRenderCtxAtDraw();
             g_staticOwnerSets[pass].fetch_add(1, std::memory_order_relaxed);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -11047,6 +11081,7 @@ extern "C" void __fastcall SetStaticDrawOwner(const unsigned char* frame, std::u
 
 extern "C" void __fastcall ClearStaticDrawOwner() {
     t_drawOwnerSet = false;
+    ClearRenderCtx();
 }
 
 struct StubBuilder {
@@ -13324,6 +13359,51 @@ void InstallFrameFlushesDoneHook() {
     Log("Frame-flushes-done hook installed at +0x%llX (%s).", static_cast<unsigned long long>(rva), BuildName());
 }
 
+// Program::Bind and RebindSameProgram (see t_renderCtx). Pass-through with
+// twelve forwarded slots, as LoadMap/RunFrame.
+constexpr D2Addr kProgramBindAddr = {
+    {0x2C3630, 0x341C10}, {14, 15},
+    {{0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x53, 0x57, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57},
+     {0x40, 0x53, 0x55, 0x57, 0x41, 0x54, 0x41, 0x57, 0x48, 0x81, 0xEC, 0x70, 0x02, 0x00, 0x00}},
+    {14, 15}, {0, 0}, "func (Program::Bind; rcx program, rdx RenderCtx, r8 parm table)"};
+constexpr D2Addr kProgramRebindAddr = {
+    {0x2C3AD0, 0x3420B0}, {15, 15},
+    {{0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x08, 0x49, 0x89, 0x6B, 0x18, 0x56, 0x57, 0x41, 0x56},
+     {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18}},
+    {15, 15}, {0, 0}, "func (RebindSameProgram; same arguments)"};
+using PassThrough12FnB = std::uint64_t(__fastcall*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                                    std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                                    std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+PassThrough12FnB g_originalProgramBind = nullptr;
+PassThrough12FnB g_originalProgramRebind = nullptr;
+inline void NoteProgramBind(std::uint64_t program, std::uint64_t ctx, std::uint64_t parms) {
+    t_renderProgram = reinterpret_cast<const void*>(program);
+    t_renderCtx = reinterpret_cast<const void*>(ctx);
+    t_renderParms = reinterpret_cast<const void*>(parms);
+    ++t_renderBindSerial;
+}
+std::uint64_t __fastcall HookProgramBind(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d,
+                                         std::uint64_t e, std::uint64_t f, std::uint64_t g, std::uint64_t h,
+                                         std::uint64_t i, std::uint64_t j, std::uint64_t k, std::uint64_t l) {
+    NoteProgramBind(a, b, c);
+    return g_originalProgramBind(a, b, c, d, e, f, g, h, i, j, k, l);
+}
+std::uint64_t __fastcall HookProgramRebind(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d,
+                                           std::uint64_t e, std::uint64_t f, std::uint64_t g, std::uint64_t h,
+                                           std::uint64_t i, std::uint64_t j, std::uint64_t k, std::uint64_t l) {
+    NoteProgramBind(a, b, c);
+    return g_originalProgramRebind(a, b, c, d, e, f, g, h, i, j, k, l);
+}
+bool g_programBindHooked = false;
+void InstallProgramBindHooks() {
+    const bool bind = InstallBuildHook(kProgramBindAddr, reinterpret_cast<const void*>(&HookProgramBind),
+                                       reinterpret_cast<void**>(&g_originalProgramBind), "Program::Bind (render ctx)");
+    const bool rebind =
+        InstallBuildHook(kProgramRebindAddr, reinterpret_cast<const void*>(&HookProgramRebind),
+                         reinterpret_cast<void**>(&g_originalProgramRebind), "RebindSameProgram (render ctx)");
+    g_programBindHooked = bind && rebind;
+}
+
 void InstallLoadStateHooks() {
     InstallBuildHook(kLoadMapAddr, reinterpret_cast<const void*>(&HookLoadMap),
                      reinterpret_cast<void**>(&g_originalLoadMap), "LoadMap (load state)");
@@ -14099,6 +14179,11 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_rwBuffersRejected),
                     unknownDecl, notIndexed, bufferMismatch,
                     bufferVtable == nullptr ? " (no static world to compare)" : "");
+                Log("RenderWorldExport render ctx: hooks %s, owned draws %llu, no bind %llu, P != ctx+0x10 %llu.",
+                    g_programBindHooked ? "installed" : "NOT installed",
+                    static_cast<unsigned long long>(g_ctxOwnedDraws.load()),
+                    static_cast<unsigned long long>(g_ctxMissing.load()),
+                    static_cast<unsigned long long>(g_ctxParmsMismatch.load()));
                 Log("RenderWorldExport change stamps (ext 7): build serial %u, %llu stamps, %llu caster-byte "
                     "changes without a commit, pending-flag checks %llu, misses %llu (not exported, skipped: %llu).",
                     g_rwBuildSerial, static_cast<unsigned long long>(g_rwChangeStamps),
@@ -19275,6 +19360,7 @@ DWORD WINAPI InstallThread(void*) {
             InstallStaticDrawOwnerHooks();
             InstallLoadStateHooks();
             InstallFrameFlushesDoneHook();
+            InstallProgramBindHooks();
             InstallMaterialOverridesHook();
             InstallShadowOwnerHooks();
             InstallPassTaskHooks();
@@ -19513,6 +19599,31 @@ extern "C" __declspec(dllexport) bool D2RW_CurrentDrawOwnerEx(void* out, std::ui
         return false;
     }
     return CopyToCaller(out, &t_drawOwner, std::min<std::size_t>(size, sizeof(D2RWDrawOwner)));
+}
+
+// The RenderCtx of this thread's last program bind (D2RWRenderCtx v1):
+//   u32 version (1), u32 reserved, ctx, parmTable (P; ctx+0x10 at every
+//   caller read), program, u64 bindSerial (per thread; +1 per bind).
+// World and model draws bind once per draw right before it, so during a draw
+// callback this is that draw's. False when no bind since the last owned draw
+// ended (draws that never bind: Iggy UI, global CB fills) or when the hooks
+// are not installed. A caller that keeps the last bindSerial per thread can
+// also tell a draw that reused a bind. Copies min(size, 40).
+struct D2RWRenderCtx {
+    std::uint32_t version;
+    std::uint32_t reserved;
+    const void* ctx;
+    const void* parmTable;
+    const void* program;
+    std::uint64_t bindSerial;
+};
+static_assert(sizeof(D2RWRenderCtx) == 40, "D2RWRenderCtx layout");
+extern "C" __declspec(dllexport) bool D2RW_CurrentRenderCtx(void* out, std::uint32_t size) {
+    if (out == nullptr || size < 16 || !g_programBindHooked || t_renderCtx == nullptr) {
+        return false;
+    }
+    const D2RWRenderCtx value{1, 0, t_renderCtx, t_renderParms, t_renderProgram, t_renderBindSerial};
+    return CopyToCaller(out, &value, std::min<std::size_t>(size, sizeof(value)));
 }
 
 // The render pass the calling thread is recording (D2RWPass, version 1);
