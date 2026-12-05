@@ -9,7 +9,7 @@
 // to the run output; `end` returns the number of failures.
 //
 // Checks
-//   after the first load (frame 10): snapshot / static world / static LOD present, extensions 127,
+//   after the first load (frame 10): snapshot / static world / static LOD present, extensions 255,
 //     loadState 0 and loadGeneration > 0, snapshot worldFreeSerial == D2RW_WorldFreeSerial(),
 //     caster bytes present, one visible skinned model's ReadSkinPalette for the snapshot frame.
 //   then_start: keeps up to 4 skinned models, their surfaces' materials and the snapshot frame.
@@ -96,6 +96,7 @@ struct D2RWSnapshot {
     const std::uint32_t* changeBuild;
     std::uint32_t buildSerial;
     std::uint32_t changedThisBuild;
+    std::uint64_t flushFrame;
 };
 static_assert(offsetof(D2RWSnapshot, sequence) == 68, "sequence");
 static_assert(offsetof(D2RWSnapshot, extensions) == 116, "extensions");
@@ -104,7 +105,8 @@ static_assert(offsetof(D2RWSnapshot, loadGeneration) == 160, "loadGeneration");
 static_assert(offsetof(D2RWSnapshot, worldFreeSerial) == 168, "worldFreeSerial");
 static_assert(offsetof(D2RWSnapshot, changeBuild) == 176, "changeBuild");
 static_assert(offsetof(D2RWSnapshot, buildSerial) == 184, "buildSerial");
-static_assert(sizeof(D2RWSnapshot) == 192, "D2RWSnapshot size");
+static_assert(offsetof(D2RWSnapshot, flushFrame) == 192, "flushFrame");
+static_assert(sizeof(D2RWSnapshot) == 200, "D2RWSnapshot size");
 constexpr std::size_t kSurfaceStride = 64;  // sizeof(D2RWSurface) in the plugin (cl /d1reportSingleClassLayout)
 struct D2RWMaterialTextures {
     std::uint32_t version;
@@ -131,6 +133,7 @@ GetSnapshotFn GetSnapshot = nullptr;
 GetFn GetStaticWorld = nullptr;
 GetFn GetStaticLod = nullptr;
 SerialFn WorldFreeSerial = nullptr;
+SerialFn FrameFlushesDone = nullptr;
 ReadSkinPaletteFn ReadSkinPalette = nullptr;
 ReadDrawMatricesFn ReadDrawMatrices = nullptr;
 ReadDrawnViewFn ReadDrawnView = nullptr;
@@ -174,6 +177,7 @@ bool Resolve() {
     GetStaticWorld = reinterpret_cast<GetFn>(GetProcAddress(fix, "D2RW_GetStaticWorld"));
     GetStaticLod = reinterpret_cast<GetFn>(GetProcAddress(fix, "D2RW_GetStaticLod"));
     WorldFreeSerial = reinterpret_cast<SerialFn>(GetProcAddress(fix, "D2RW_WorldFreeSerial"));
+    FrameFlushesDone = reinterpret_cast<SerialFn>(GetProcAddress(fix, "D2RW_FrameFlushesDone"));
     ReadSkinPalette = reinterpret_cast<ReadSkinPaletteFn>(GetProcAddress(fix, "D2RW_ReadSkinPalette"));
     ReadDrawMatrices = reinterpret_cast<ReadDrawMatricesFn>(GetProcAddress(fix, "D2RW_ReadDrawMatrices"));
     ReadDrawnView = reinterpret_cast<ReadDrawnViewFn>(GetProcAddress(fix, "D2RW_ReadDrawnView"));
@@ -211,8 +215,8 @@ void CheckLoadedWorld(const char* label) {
     if (!have) {
         return;
     }
-    wsprintfA(line, "%s: extensions == 127 (got %u)", label, s.extensions);
-    Check(s.extensions == 127, line);
+    wsprintfA(line, "%s: extensions == 255 (got %u)", label, s.extensions);
+    Check(s.extensions == 255, line);
     wsprintfA(line, "%s: loadState 0 in play (got %u), loadGeneration > 0 (got %u)", label, s.loadState,
               s.loadGeneration);
     Check(s.loadState == 0 && s.loadGeneration > 0, line);
@@ -352,6 +356,46 @@ void CheckChangeStamps() {
     g_prevWorldGeneration = s.worldGeneration;
 }
 
+// Extension 8: at each frame event the snapshot must be final
+// (flushFrame <= FrameFlushesDone()), and a snapshot that was final must never
+// be rebuilt under the same flushFrame.
+std::uint64_t g_e8LastDone = 0, g_e8LastFlushFrame = 0;
+std::uint32_t g_e8LastSequence = 0;
+std::uint32_t g_e8Frames = 0, g_e8Advanced = 0, g_e8NotFinal = 0, g_e8RebuiltAfterFinal = 0, g_e8Back = 0;
+std::uint32_t g_e8Lag = 0;  // frames where done ran more than one past flushFrame
+void CheckFlushesDone() {
+    D2RWSnapshot s{};
+    if (FrameFlushesDone == nullptr || !ReadSnapshot(s) || (s.extensions & 128u) == 0) {
+        return;
+    }
+    const std::uint64_t done = FrameFlushesDone();
+    ++g_e8Frames;
+    g_e8Back += done < g_e8LastDone;
+    g_e8Advanced += done > g_e8LastDone;
+    if (s.flushFrame > done && ++g_e8NotFinal <= 8) {
+        Out("d2fix_driver: snapshot not final at frame event: flushFrame %u, done %u\n",
+            static_cast<unsigned>(s.flushFrame), static_cast<unsigned>(done));
+    }
+    g_e8Lag += done > s.flushFrame + 1;
+    if (g_e8LastSequence != 0 && s.sequence != g_e8LastSequence && s.flushFrame == g_e8LastFlushFrame &&
+        ++g_e8RebuiltAfterFinal <= 8) {
+        Out("d2fix_driver: snapshot rebuilt after final: flushFrame %u, sequence %u -> %u\n",
+            static_cast<unsigned>(s.flushFrame), g_e8LastSequence, s.sequence);
+    }
+    g_e8LastDone = done;
+    g_e8LastFlushFrame = s.flushFrame;
+    g_e8LastSequence = s.sequence;
+}
+
+void ReportFlushesDone() {
+    char line[240];
+    wsprintfA(line, "ext 8 over %u frames: done advanced %u, back %u; not final %u, rebuilt after final %u, "
+                    "done more than one past flushFrame %u",
+              g_e8Frames, g_e8Advanced, g_e8Back, g_e8NotFinal, g_e8RebuiltAfterFinal, g_e8Lag);
+    Check(g_e8Frames > 100 && g_e8Advanced > 100 && g_e8Back == 0 && g_e8NotFinal == 0 && g_e8RebuiltAfterFinal == 0,
+          line);
+}
+
 void ReportChangeStamps() {
     char line[240];
     wsprintfA(line, "ext 7 over %u frames: serial advanced %u, back %u; %u caster changes, %u unstamped; "
@@ -398,6 +442,7 @@ extern "C" __declspec(dllexport) int D2H_DriverEvent(const char* event, int fram
         NoteFrame();
         if (g_phase != 1) {
             CheckChangeStamps();
+            CheckFlushesDone();
         }
         if (frame == 10) {
             CheckLoadedWorld(g_phase == 0 ? "first load" : "second load");
@@ -418,6 +463,7 @@ extern "C" __declspec(dllexport) int D2H_DriverEvent(const char* event, int fram
     }
     if (lstrcmpA(event, "end") == 0) {
         ReportChangeStamps();
+        ReportFlushesDone();
         const char* names[3] = {"first load", "between", "second load"};
         for (int p = 0; p < 3; ++p) {
             if (g_frameCount[p]) {
