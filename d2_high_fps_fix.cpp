@@ -10362,6 +10362,15 @@ struct D2RWSnapshot {
     const std::uint32_t* changeBuild;  // parallel to models
     std::uint32_t buildSerial;
     std::uint32_t changedThisBuild;    // handles stamped by this build
+    // Extension 8 (bit 7): the D2RW_FrameFlushesDone() value that marks this
+    // snapshot final. D2RW_FrameFlushesDone() is bumped once per render-frame
+    // front end (Steam 0x35DC60 / GOG 0x3F7C20) at the join after its flush
+    // block (Steam 0x35DE4C / GOG 0x3F7DFA): every world flush of that frame
+    // (one per primary view, so two in a two-view frame) has returned, and
+    // the per-entry loop that kicks the render jobs (0x35E06A) has not begun.
+    // When D2RW_FrameFlushesDone() >= flushFrame, no later flush of this
+    // frame will rebuild the snapshot. 0 when the join is not hooked.
+    std::uint64_t flushFrame;
 };
 // Extension fields append in order, with no padding the readers do not expect.
 static_assert(offsetof(D2RWSnapshot, loadState) == offsetof(D2RWSnapshot, loadGeneration) + 4,
@@ -10374,7 +10383,9 @@ static_assert(offsetof(D2RWSnapshot, changeBuild) == offsetof(D2RWSnapshot, worl
               "changeBuild follows worldFreeSerial");
 static_assert(offsetof(D2RWSnapshot, buildSerial) == offsetof(D2RWSnapshot, changeBuild) + sizeof(void*),
               "buildSerial follows changeBuild");
-static_assert(sizeof(D2RWSnapshot) == offsetof(D2RWSnapshot, buildSerial) + 8, "changedThisBuild is last");
+static_assert(offsetof(D2RWSnapshot, flushFrame) == offsetof(D2RWSnapshot, buildSerial) + 8,
+              "flushFrame follows changedThisBuild");
+static_assert(sizeof(D2RWSnapshot) == offsetof(D2RWSnapshot, flushFrame) + 8, "flushFrame is last");
 // rows: paddedJointCount idJointMat (12 floats each: the 3x4 matrix
 // row-major, translation at [3], [7], [11]), as at +0x1FF8. Produced at the
 // flush for every alive skinned model with the same PrepareSkeletalPose
@@ -13221,6 +13232,56 @@ std::uint64_t __fastcall HookRunFrame(std::uint64_t a, std::uint64_t b, std::uin
     }
     return result;
 }
+// Extension 8: "this frame's flushes are done". A 5-byte patch at the join
+// after 0x35DC60's flush block (every flush path and every skip path lands
+// exactly there; no branch targets its middle; not rip-relative):
+//   Steam 0x35DE4C  0F B6 4C 24 4C  movzx ecx, byte [rsp+4Ch]
+//   GOG   0x3F7DFA  0F B6 4C 24 3C  movzx ecx, byte [rsp+3Ch]
+// The stub bumps g_frameFlushesDone (flags and rax preserved), replays the
+// instruction and jumps back. RenderFrame calls 0x35DC60 at most once.
+std::atomic<std::uint64_t> g_frameFlushesDone{0};
+bool g_frameFlushesDoneHooked = false;
+void InstallFrameFlushesDoneHook() {
+    const std::uintptr_t rva = ByBuild(0x35DE4C, 0x3F7DFA);
+    if (rva == 0) {
+        return;
+    }
+    auto* site = reinterpret_cast<unsigned char*>(g_executableBase + rva);
+    const unsigned char expected[5] = {0x0F, 0xB6, 0x4C, 0x24,
+                                       static_cast<unsigned char>(g_d2Build == D2_BUILD_GOG ? 0x3C : 0x4C)};
+    if (memcmp(site, expected, sizeof(expected)) != 0) {
+        Log("Frame-flushes-done hook not installed: bytes at +0x%llX do not match this build.",
+            static_cast<unsigned long long>(rva));
+        return;
+    }
+    enum : std::size_t { kCounter, kReturn, kSlotCount };
+    StubBuilder b;
+    b.emit({0x9C});                                  // pushfq
+    b.emit({0x50});                                  // push rax
+    b.emitRip({0x48, 0x8B, 0x05}, kCounter);         // mov rax,[rip+counter]
+    b.emit({0xF0, 0x48, 0xFF, 0x00});                // lock inc qword [rax]
+    b.emit({0x58});                                  // pop rax
+    b.emit({0x9D});                                  // popfq
+    b.emit({expected[0], expected[1], expected[2], expected[3], expected[4]});  // replayed movzx
+    b.emitRip({0xFF, 0x25}, kReturn);                // jmp [rip+return]
+    const std::uintptr_t slots[kSlotCount] = {
+        reinterpret_cast<std::uintptr_t>(&g_frameFlushesDone),
+        reinterpret_cast<std::uintptr_t>(site) + sizeof(expected),
+    };
+    unsigned char* stub = b.Commit(reinterpret_cast<std::uintptr_t>(site), slots, kSlotCount);
+    if (stub == nullptr) {
+        Log("Frame-flushes-done hook not installed: no stub memory near the site.");
+        return;
+    }
+    if (!PatchJumpRel32(site, sizeof(expected), stub)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        Log("Frame-flushes-done hook not installed: patch failed.");
+        return;
+    }
+    g_frameFlushesDoneHooked = true;
+    Log("Frame-flushes-done hook installed at +0x%llX (%s).", static_cast<unsigned long long>(rva), BuildName());
+}
+
 void InstallLoadStateHooks() {
     InstallBuildHook(kLoadMapAddr, reinterpret_cast<const void*>(&HookLoadMap),
                      reinterpret_cast<void**>(&g_originalLoadMap), "LoadMap (load state)");
@@ -13603,7 +13664,9 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
     RefreshCasterBytes(world, handleCount);
     StampRenderWorldChanges(levelChanged, dirtyOverflowed, addedThisBuildStart);
     CheckPendingFlagStamps();
-    g_rwSnapshot.extensions = 127;
+    g_rwSnapshot.extensions = g_frameFlushesDoneHooked ? 255u : 127u;
+    g_rwSnapshot.flushFrame =
+        g_frameFlushesDoneHooked ? g_frameFlushesDone.load(std::memory_order_acquire) + 1 : 0;
     g_rwSnapshot.worldFreeSerial = g_apiWorldFreeSerial.load(std::memory_order_acquire);
     {
         static std::uint64_t loggedSerial = ~0ull;
@@ -19147,6 +19210,7 @@ DWORD WINAPI InstallThread(void*) {
             InstallModelSurfaceDrawHook();
             InstallStaticDrawOwnerHooks();
             InstallLoadStateHooks();
+            InstallFrameFlushesDoneHook();
             InstallMaterialOverridesHook();
             InstallShadowOwnerHooks();
             InstallPassTaskHooks();
@@ -19179,6 +19243,13 @@ extern "C" __declspec(dllexport) const void* D2RW_GetSnapshot(std::uint32_t want
 // build saw). Any thread.
 extern "C" __declspec(dllexport) std::uint64_t D2RW_WorldFreeSerial() {
     return g_apiWorldFreeSerial.load(std::memory_order_acquire);
+}
+
+// Bumped once per render frame after all of that frame's world flushes (see
+// snapshot extension 8, flushFrame). 0 forever when the join is not hooked.
+// Any thread.
+extern "C" __declspec(dllexport) std::uint64_t D2RW_FrameFlushesDone() {
+    return g_frameFlushesDone.load(std::memory_order_acquire);
 }
 
 extern "C" __declspec(dllexport) const void* D2RW_GetStaticWorld(std::uint32_t wantVersion) {
