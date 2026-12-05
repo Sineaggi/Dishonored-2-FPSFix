@@ -13511,6 +13511,10 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
             continue;
         }
         g_rwMaterialRewrite[handle].store(0, std::memory_order_relaxed);
+        // Extension 7: the override writers (0x235990 material remap, 0x2687B0
+        // geometry) change surfaces without MarkDirty. Stamp the model whether
+        // or not the re-read below finds a change (skinned models included).
+        g_rwCommitted.push_back(handle);
         D2RWModel& entry = g_rwModels[handle];
         if ((entry.flags & (kRwAlive | kRwSkinned | kRwGeometryChanged)) != kRwAlive ||
             handle >= g_rwSlotPointer.size() || g_rwSlotPointer[handle] != entry.model) {
