@@ -288,8 +288,22 @@ void CheckAfterFree() {
     wsprintfA(line, "then_finished: D2RW_WorldFreeSerial advanced (%u -> %u)", static_cast<unsigned>(g_serialBefore),
               static_cast<unsigned>(now));
     Check(now > g_serialBefore, line);
+    // A kept address the allocator gave to a model of the new world is a live
+    // model now: calls on it may rightly succeed. Those are counted, not checked.
+    D2RWSnapshot now_s{};
+    const bool haveNew = ReadSnapshot(now_s);
+    int reused = 0, checked = 0;
     int paletteTrue = 0, drawTrue = 0, drawnTrue = 0;
     for (int k = 0; k < g_keptCount; ++k) {
+        bool live = false;
+        for (std::uint32_t i = 0; haveNew && i < now_s.modelCount && !live; ++i) {
+            live = (now_s.models[i].flags & kRwAlive) != 0 && now_s.models[i].model == g_keptModels[k];
+        }
+        if (live) {
+            ++reused;
+            continue;
+        }
+        ++checked;
         float rows[256 * 12];
         std::uint32_t padded = 0, view[4] = {};
         std::uint8_t source = 0;
@@ -298,9 +312,10 @@ void CheckAfterFree() {
         drawTrue += ReadDrawMatrices && ReadDrawMatrices(g_keptModels[k], matrices, view);
         drawnTrue += ReadDrawnView && ReadDrawnView(g_keptModels[k], view);
     }
-    wsprintfA(line, "then_finished: freed-world models refused (palette %d, draw %d, drawn %d true of %d; no fault)",
-              paletteTrue, drawTrue, drawnTrue, g_keptCount);
-    Check(g_keptCount > 0 && paletteTrue == 0 && drawTrue == 0 && drawnTrue == 0, line);
+    wsprintfA(line, "then_finished: freed-world models refused (palette %d, draw %d, drawn %d true of %d checked; "
+                    "%d addresses reused by live new-world models; no fault)",
+              paletteTrue, drawTrue, drawnTrue, checked, reused);
+    Check(checked > 0 && paletteTrue == 0 && drawTrue == 0 && drawnTrue == 0, line);
     int textures = 0;
     for (int k = 0; k < g_keptMaterialCount; ++k) {
         D2RWMaterialTextures out{};
