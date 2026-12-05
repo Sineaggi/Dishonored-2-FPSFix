@@ -80,6 +80,9 @@ extern "C" __declspec(dllexport) bool D2RW_MaterialTextures(const void* material
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "advapi32.lib")
 
+// Defined at global scope with the D2RW exports (needs D2RWRenderCtx).
+void SampleRenderCtxCbFill();
+
 namespace {
 
 template <typename T>
@@ -10821,7 +10824,6 @@ HotCounter g_ctxCbSamples{0};
 HotCounter g_ctxCbSamplesWithMap{0};
 HotCounter g_ctxCbSamplesMapNoBuffer{0};
 thread_local std::uint32_t t_ctxCbSampleTick = 0;
-void SampleRenderCtxCbFill();
 inline void CheckRenderCtxAtDraw() {
     g_ctxOwnedDraws.fetch_add(1);
     if (t_renderCtx == nullptr) {
@@ -10829,7 +10831,7 @@ inline void CheckRenderCtxAtDraw() {
     } else if (t_renderParms != static_cast<const unsigned char*>(t_renderCtx) + 0x10) {
         g_ctxParmsMismatch.fetch_add(1);
     } else if ((++t_ctxCbSampleTick & 1023u) == 0) {
-        SampleRenderCtxCbFill();
+        ::SampleRenderCtxCbFill();
     }
 }
 inline void ClearRenderCtx() {
