@@ -10814,12 +10814,22 @@ thread_local std::uint64_t t_renderBindSerial = 0;
 HotCounter g_ctxOwnedDraws{0};
 HotCounter g_ctxMissing{0};
 HotCounter g_ctxParmsMismatch{0};
+// v2 CB-fill read: faults, and a sample (every 1024th owned draw per thread)
+// of draws whose program has a fill map with a buffer.
+HotCounter g_ctxCbFaults{0};
+HotCounter g_ctxCbSamples{0};
+HotCounter g_ctxCbSamplesWithMap{0};
+HotCounter g_ctxCbSamplesMapNoBuffer{0};
+thread_local std::uint32_t t_ctxCbSampleTick = 0;
+void SampleRenderCtxCbFill();
 inline void CheckRenderCtxAtDraw() {
     g_ctxOwnedDraws.fetch_add(1);
     if (t_renderCtx == nullptr) {
         g_ctxMissing.fetch_add(1);
     } else if (t_renderParms != static_cast<const unsigned char*>(t_renderCtx) + 0x10) {
         g_ctxParmsMismatch.fetch_add(1);
+    } else if ((++t_ctxCbSampleTick & 1023u) == 0) {
+        SampleRenderCtxCbFill();
     }
 }
 inline void ClearRenderCtx() {
@@ -14179,11 +14189,15 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
                     static_cast<unsigned long long>(g_rwBuffersRejected),
                     unknownDecl, notIndexed, bufferMismatch,
                     bufferVtable == nullptr ? " (no static world to compare)" : "");
-                Log("RenderWorldExport render ctx: hooks %s, owned draws %llu, no bind %llu, P != ctx+0x10 %llu.",
+                Log("RenderWorldExport render ctx: hooks %s, owned draws %llu, no bind %llu, P != ctx+0x10 %llu; v2 CB fill samples %llu, with map %llu, map without buffer %llu, faults %llu.",
                     g_programBindHooked ? "installed" : "NOT installed",
                     static_cast<unsigned long long>(g_ctxOwnedDraws.load()),
                     static_cast<unsigned long long>(g_ctxMissing.load()),
-                    static_cast<unsigned long long>(g_ctxParmsMismatch.load()));
+                    static_cast<unsigned long long>(g_ctxParmsMismatch.load()),
+                    static_cast<unsigned long long>(g_ctxCbSamples.load()),
+                    static_cast<unsigned long long>(g_ctxCbSamplesWithMap.load()),
+                    static_cast<unsigned long long>(g_ctxCbSamplesMapNoBuffer.load()),
+                    static_cast<unsigned long long>(g_ctxCbFaults.load()));
                 Log("RenderWorldExport change stamps (ext 7): build serial %u, %llu stamps, %llu caster-byte "
                     "changes without a commit, pending-flag checks %llu, misses %llu (not exported, skipped: %llu).",
                     g_rwBuildSerial, static_cast<unsigned long long>(g_rwChangeStamps),
@@ -19601,14 +19615,26 @@ extern "C" __declspec(dllexport) bool D2RW_CurrentDrawOwnerEx(void* out, std::ui
     return CopyToCaller(out, &t_drawOwner, std::min<std::size_t>(size, sizeof(D2RWDrawOwner)));
 }
 
-// The RenderCtx of this thread's last program bind (D2RWRenderCtx v1):
-//   u32 version (1), u32 reserved, ctx, parmTable (P; ctx+0x10 at every
-//   caller read), program, u64 bindSerial (per thread; +1 per bind).
+// The RenderCtx of this thread's last program bind (D2RWRenderCtx):
+//   v1 (40 bytes): u32 version, u32 reserved, ctx, parmTable (P; ctx+0x10 at
+//   every caller read), program (rcx at Bind/Rebind entry = the pointer
+//   BindProgram stores at ctx+0x12BB0), u64 bindSerial (per thread; +1 per
+//   bind).
+//   v2 (64 bytes) adds the program's per-instance CB fill: cbMap (u32 entries;
+//   byte offset (e>>12)&0x7FF, parm index e&0xFFF, source P+16*(idx+1)),
+//   cbMapCount, and cb (the ID3D11Buffer the fill maps with WRITE_DISCARD and
+//   Bind sets in CB slot 2). From obj = program->vt[+0x10](program), the same
+//   getter the fill wrapper calls (Steam 0x2C2B2B, GOG 0x341D5A / 0x3420E5):
+//   cbMap = [obj+0xB0+0x38], count = [obj+0xB0+0x40] & 0xFFFFFF, cb =
+//   [obj+0xB0]; identical on Steam and GOG. Read only when a caller asks for
+//   v2, so binds pay nothing for it. cbMap/cb are null and count 0 when the
+//   program has no map entries (the fill does not run then).
 // World and model draws bind once per draw right before it, so during a draw
 // callback this is that draw's. False when no bind since the last owned draw
 // ended (draws that never bind: Iggy UI, global CB fills) or when the hooks
 // are not installed. A caller that keeps the last bindSerial per thread can
-// also tell a draw that reused a bind. Copies min(size, 40).
+// also tell a draw that reused a bind. Copies min(size, 64); version is 2 when
+// size >= 64, else 1.
 struct D2RWRenderCtx {
     std::uint32_t version;
     std::uint32_t reserved;
@@ -19616,13 +19642,63 @@ struct D2RWRenderCtx {
     const void* parmTable;
     const void* program;
     std::uint64_t bindSerial;
+    const std::uint32_t* cbMap;
+    std::uint32_t cbMapCount;
+    std::uint32_t reserved2;
+    const void* cb;
 };
-static_assert(sizeof(D2RWRenderCtx) == 40, "D2RWRenderCtx layout");
+static_assert(offsetof(D2RWRenderCtx, cbMap) == 40, "D2RWRenderCtx v1 layout");
+static_assert(sizeof(D2RWRenderCtx) == 64, "D2RWRenderCtx v2 layout");
+// Program CB fill fields (see D2RWRenderCtx). Guarded: a fault leaves them
+// null and is counted in the render-ctx log line.
+void ReadProgramCbFill(const void* program, D2RWRenderCtx& value) {
+    __try {
+        using GetObjFn = const unsigned char*(__fastcall*)(const void*);
+        const auto vtable = *reinterpret_cast<const GetObjFn* const*>(program);
+        const unsigned char* obj = vtable[0x10 / sizeof(void*)](program);
+        if (obj == nullptr) {
+            return;
+        }
+        const unsigned char* cb = obj + 0xB0;
+        const std::uint32_t count = *reinterpret_cast<const std::uint32_t*>(cb + 0x40) & 0xFFFFFFu;
+        if (count == 0) {
+            return;
+        }
+        value.cbMap = *reinterpret_cast<const std::uint32_t* const*>(cb + 0x38);
+        value.cbMapCount = count;
+        value.cb = *reinterpret_cast<const void* const*>(cb);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_ctxCbFaults.fetch_add(1);
+        value.cbMap = nullptr;
+        value.cbMapCount = 0;
+        value.cb = nullptr;
+    }
+}
+void SampleRenderCtxCbFill() {
+    if (t_renderProgram == nullptr) {
+        return;
+    }
+    D2RWRenderCtx value{};
+    ReadProgramCbFill(t_renderProgram, value);
+    g_ctxCbSamples.fetch_add(1);
+    if (value.cbMapCount != 0) {
+        g_ctxCbSamplesWithMap.fetch_add(1);
+        if (value.cb == nullptr || value.cbMap == nullptr) {
+            g_ctxCbSamplesMapNoBuffer.fetch_add(1);
+        }
+    }
+}
 extern "C" __declspec(dllexport) bool D2RW_CurrentRenderCtx(void* out, std::uint32_t size) {
     if (out == nullptr || size < 16 || !g_programBindHooked || t_renderCtx == nullptr) {
         return false;
     }
-    const D2RWRenderCtx value{1, 0, t_renderCtx, t_renderParms, t_renderProgram, t_renderBindSerial};
+    D2RWRenderCtx value{1, 0, t_renderCtx, t_renderParms, t_renderProgram, t_renderBindSerial, nullptr, 0, 0, nullptr};
+    if (size >= sizeof(D2RWRenderCtx)) {
+        value.version = 2;
+        if (t_renderProgram != nullptr) {
+            ReadProgramCbFill(t_renderProgram, value);
+        }
+    }
     return CopyToCaller(out, &value, std::min<std::size_t>(size, sizeof(value)));
 }
 
