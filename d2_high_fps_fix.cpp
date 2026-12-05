@@ -17784,6 +17784,24 @@ void NoteWorldFreed(void* world, const char* what) {
     // The RT read APIs fail from now until the next export build (their model
     // pointers may be this world's).
     g_apiWorldFreed.store(true, std::memory_order_release);
+    // The per-handle draw records keep model pointers across a world free; a
+    // freed model whose memory still holds its handle would match its old
+    // record after the next build (driver GOG fd38: ReadDrawnView true on a
+    // kept freed-world model). Forget them: every live model re-stamps on its
+    // next draw.
+    if (g_drawnStamps) {
+        for (std::uint32_t handle = 0; handle < kRenderWorldExportMaxHandles; ++handle) {
+            g_drawnStamps[handle].model.store(nullptr, std::memory_order_release);
+        }
+    }
+    if (g_drawMatrices) {
+        for (std::uint32_t handle = 0; handle < kRenderWorldExportMaxHandles; ++handle) {
+            DrawMatrices& entry = g_drawMatrices[handle];
+            LockDrawMatrices(entry);
+            entry.model = nullptr;
+            entry.lock.store(0, std::memory_order_release);
+        }
+    }
     AcquireSRWLockExclusive(&g_buildPaletteLock);
     g_buildPaletteFrame = 0xFFFFFFFFu;
     ReleaseSRWLockExclusive(&g_buildPaletteLock);
