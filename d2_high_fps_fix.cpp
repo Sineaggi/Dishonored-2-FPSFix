@@ -10610,10 +10610,52 @@ bool MainViewSerial(const void* view, std::uint32_t& serial) {
     }
     return false;
 }
+// Diagnostic counters bumped per draw on the render job threads. A shared
+// atomic's cache line bounced between those threads (DX12 thread's WPR trace,
+// 59d7c03: static draw-owner hook 0.020 ms/frame native vs 0.058 on the DX12
+// path), so each thread counts in its own cache-line-aligned slab and a read
+// sums the slabs. Same fetch_add / load interface as the atomics it replaces.
+constexpr std::uint32_t kMaxHotCounters = 64;
+struct alignas(64) HotCounterSlab {
+    std::atomic<std::uint64_t> value[kMaxHotCounters]{};
+};
+SRWLOCK g_hotSlabLock = SRWLOCK_INIT;
+std::vector<HotCounterSlab*> g_hotSlabs;  // one per thread that counted; never freed
+std::uint32_t g_hotCounterNext = 0;       // static init, single-threaded
+thread_local HotCounterSlab* t_hotSlab = nullptr;
+HotCounterSlab& ThreadHotSlab() {
+    if (t_hotSlab == nullptr) {
+        auto* slab = new HotCounterSlab();
+        AcquireSRWLockExclusive(&g_hotSlabLock);
+        g_hotSlabs.push_back(slab);
+        ReleaseSRWLockExclusive(&g_hotSlabLock);
+        t_hotSlab = slab;
+    }
+    return *t_hotSlab;
+}
+class HotCounter {
+public:
+    HotCounter(int = 0) : id_(g_hotCounterNext < kMaxHotCounters ? g_hotCounterNext++ : kMaxHotCounters - 1) {}
+    void fetch_add(std::uint64_t n, std::memory_order = std::memory_order_relaxed) {
+        std::atomic<std::uint64_t>& v = ThreadHotSlab().value[id_];
+        v.store(v.load(std::memory_order_relaxed) + n, std::memory_order_relaxed);  // owner thread only
+    }
+    std::uint64_t load(std::memory_order = std::memory_order_relaxed) const {
+        std::uint64_t total = 0;
+        AcquireSRWLockShared(&g_hotSlabLock);
+        for (const HotCounterSlab* slab : g_hotSlabs) {
+            total += slab->value[id_].load(std::memory_order_relaxed);
+        }
+        ReleaseSRWLockShared(&g_hotSlabLock);
+        return total;
+    }
+private:
+    std::uint32_t id_;
+};
 std::unique_ptr<DrawnStamp[]> g_drawnStamps;  // per handle, kRenderWorldExportMaxHandles
-std::atomic<std::uint64_t> g_drawnStamped{0};
-std::atomic<std::uint64_t> g_drawnStampedMain{0};
-std::atomic<std::uint64_t> g_drawnRewritten{0};  // second view in the same serial
+HotCounter g_drawnStamped{0};
+HotCounter g_drawnStampedMain{0};
+HotCounter g_drawnRewritten{0};  // second view in the same serial
 
 // The matrices 0x319BB0 built for a model's draw, per handle; last writer
 // wins, guarded by a tiny spin lock since draws run on job threads.
@@ -10628,10 +10670,10 @@ struct DrawMatrices {
     float args[3];  // 0x340410's float stack arguments 5..7 (projection inputs)
 };
 std::unique_ptr<DrawMatrices[]> g_drawMatrices;  // per handle
-std::atomic<std::uint64_t> g_drawCalls{0};
-std::atomic<std::uint64_t> g_drawCallsMain{0};
-std::atomic<std::uint64_t> g_drawCallsRepeat{0};  // same model again in the same serial
-std::atomic<std::uint64_t> g_drawCallsOtherSite{0};
+HotCounter g_drawCalls{0};
+HotCounter g_drawCallsMain{0};
+HotCounter g_drawCallsRepeat{0};  // same model again in the same serial
+HotCounter g_drawCallsOtherSite{0};
 std::atomic<const void*> g_drawLastOtherView{nullptr};
 
 void LockDrawMatrices(DrawMatrices& entry) {
@@ -10756,7 +10798,7 @@ constexpr std::size_t kD2RWDrawOwnerV1Size = 48;
 
 thread_local D2RWDrawOwner t_drawOwner{};
 thread_local bool t_drawOwnerSet = false;
-std::atomic<std::uint64_t> g_drawOwnerSets{0};
+HotCounter g_drawOwnerSets{0};
 
 void SetModelDrawOwner(const void* drawSurface) {
     const void* model = ReadAt<const void*>(static_cast<const unsigned char*>(drawSurface), 8);
@@ -10923,9 +10965,9 @@ const StaticDrawSite* StaticDrawSites() {
     return g_d2Build == D2_BUILD_GOG ? kGogStaticDrawSites : kSteamStaticDrawSites;
 }
 
-std::atomic<std::uint64_t> g_staticOwnerSets[kStaticDrawSiteCount]{};
-std::atomic<std::uint64_t> g_staticOwnerNoInstanceSlot{0};
-std::atomic<std::uint64_t> g_staticOwnerNoIds{0};
+HotCounter g_staticOwnerSets[kStaticDrawSiteCount];
+HotCounter g_staticOwnerNoInstanceSlot{0};
+HotCounter g_staticOwnerNoIds{0};
 
 // The split-render mod (Dishonored2SplitRender.asi) owns these functions'
 // entries and runs the bodies per sub-range; chunks 1..N-1 pass a per-thread
