@@ -5281,7 +5281,7 @@ enum LateLatchGate : int {
     kLatchLogicState,
     kLatchInputs,
     kLatchCameraMode,
-    kLatchNotNavigating,
+    kLatchPlayerState,
     kLatchPad,
     kLatchOtherInput,
     kLatchViewFrame,
@@ -5290,7 +5290,7 @@ enum LateLatchGate : int {
 };
 const char* const kLateLatchGateNames[kLatchGateCount] = {
     "applied", "idle", "no player", "no components", "no tick yet", "cvars",
-    "logic state", "input routing", "camera mode", "not navigating", "pad",
+    "logic state", "input routing", "camera mode", "player state", "pad",
     "non-mouse look", "view frame", "pitch sign",
 };
 
@@ -5302,8 +5302,6 @@ struct LateLatchState {
     // +1 when the view's forward z is +sin(pitch), -1 when it is -sin(pitch);
     // 0 until a frame pitched far enough to tell.
     int pitchSign = 0;
-    int navigationStateId = -1;
-    const void* navigationRegistry = nullptr;
     int cvarState = 0;  // 0 unchecked, 1 valid, 2 invalid
     // Diagnostics (LateLatchLog).
     std::uint64_t gates[kLatchGateCount]{};
@@ -5471,36 +5469,60 @@ bool CameraTakesMouseLook(const unsigned char* camera) {
     return mode < 0 || mode > 16 || ((kCameraFreeLookModeMask >> mode) & 1U) == 0;
 }
 
-// arkPlayerStateNavigation's active byte. Its id comes from a decl at runtime,
-// so it is found once per registry by its vtable.
-bool NavigationStateActive(const unsigned char* machine) {
-    LateLatchState& state = g_lateLatch;
+// The player states that look with the mouse the navigation way: the
+// on-foot subclasses of arkPlayerStateNavigation whose update (vtable slot 13)
+// reaches Navigation's 0x8695C0 [GOG 0x9E6D00], which sets the turn speeds
+// through 0x7F04A0. The player is never in plain Navigation, only in these.
+// States can run together; the latch needs exactly one active state and it
+// must be one of these (Grapple, Climb, Peeking, cinematic and scripted
+// states turn the view their own way).
+struct NavigationVtable {
+    std::uintptr_t steam;
+    std::uintptr_t gog;
+};
+constexpr NavigationVtable kMouseLookStateVtables[] = {
+    {0x1C3F198, 0x1EC6798},  // Navigation
+    {0x1C85628, 0x1EF6968},  // Running
+    {0x1C85948, 0x1EF6C08},  // Sprinting
+    {0x1C84258, 0x1EF5A18},  // Sneaking
+    {0x1C812B8, 0x1EF3668},  // AutoCrouch
+    {0x1C8D738, 0x1EFCD78},  // WallCrouch
+    {0x1C85028, 0x1EF64C8},  // Jumping
+    {0x1C845C8, 0x1EF5C98},  // Falling
+    {0x1C7B238, 0x1EEF078},  // InAir
+    {0x1C86108, 0x1EF7018},  // Sliding
+    {0x1C86448, 0x1EF7298},  // Slipping
+    {0x1C7DC68, 0x1EF0F68},  // Swimming
+    {0x1C7ED28, 0x1EF1C88},  // ShadowWalk
+};
+
+bool IsMouseLookStateVtable(std::uintptr_t vtable) {
+    for (const NavigationVtable& entry : kMouseLookStateVtables) {
+        if (vtable == g_executableBase + ByBuild(entry.steam, entry.gog)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MouseLookStateActive(const unsigned char* machine) {
     const auto* registry = ReadAt<const unsigned char*>(machine, kStateMachineRegistryOffset);
     if (registry == nullptr) {
         return false;
     }
-    const std::uintptr_t vtable = g_executableBase + ByBuild(0x1C3F198, 0x1EC6798);
-    if (registry != state.navigationRegistry) {
-        state.navigationRegistry = registry;
-        state.navigationStateId = -1;
-        for (int id = 0; id < kPlayerStateIdCount; ++id) {
-            const auto* candidate = ReadAt<const unsigned char*>(
-                registry, kStateRegistryStatesOffset + static_cast<std::size_t>(id) * sizeof(void*));
-            if (candidate != nullptr && ReadAt<std::uintptr_t>(candidate, 0) == vtable) {
-                state.navigationStateId = id;
-                break;
-            }
+    int lookStates = 0;
+    for (int id = 0; id < kPlayerStateIdCount; ++id) {
+        const auto* candidate = ReadAt<const unsigned char*>(
+            registry, kStateRegistryStatesOffset + static_cast<std::size_t>(id) * sizeof(void*));
+        if (candidate == nullptr || ReadAt<unsigned char>(candidate, kPlayerStateActiveOffset) == 0) {
+            continue;
         }
+        if (!IsMouseLookStateVtable(ReadAt<std::uintptr_t>(candidate, 0))) {
+            return false;
+        }
+        ++lookStates;
     }
-    if (state.navigationStateId < 0) {
-        return false;
-    }
-    const auto* navigation = ReadAt<const unsigned char*>(
-        registry, kStateRegistryStatesOffset +
-                      static_cast<std::size_t>(state.navigationStateId) * sizeof(void*));
-    return navigation != nullptr &&
-           ReadAt<std::uintptr_t>(navigation, 0) == vtable &&
-           ReadAt<unsigned char>(navigation, kPlayerStateActiveOffset) != 0;
+    return lookStates == 1;
 }
 
 struct LateLatchSample {
@@ -5600,8 +5622,8 @@ LateLatchGate ComputeLateLatch(const unsigned char* game, const float raw[9], fl
     if (!CameraTakesMouseLook(camera)) {
         return kLatchCameraMode;
     }
-    if (!NavigationStateActive(machine)) {
-        return kLatchNotNavigating;
+    if (!MouseLookStateActive(machine)) {
+        return kLatchPlayerState;
     }
     if (ReadAt<unsigned char>(controller, kControllerIsPadOffset) != 0) {
         return kLatchPad;
