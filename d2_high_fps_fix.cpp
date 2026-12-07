@@ -511,6 +511,9 @@ bool g_unlockAbove120 = false;
 int g_maxFps = 0;
 bool g_verboseLog = false;
 bool g_stabilizeMouseSensitivity = false;
+// [Fix] HudCameraPrediction: 0 off, 1 on, 2 diagnostic (alternates off/on
+// every 5 s and logs both). See HookNoTickMarkerUpdate.
+int g_hudCameraPrediction = 0;
 bool g_stabilizeFirstPersonHands = false;
 bool g_realTimeTurnPrediction = false;
 bool g_sunCascadeReuseFix = true;  // [Fix] SunCascadeReuseFix (vanilla sun cascade collapse after loads)
@@ -1290,6 +1293,7 @@ void LoadConfiguration() {
     }
     g_stabilizeMouseSensitivity = GetPrivateProfileIntW(
         L"Fix", L"StabilizeMouseSensitivity", 1, path) != 0;
+    g_hudCameraPrediction = static_cast<int>(GetPrivateProfileIntW(L"Fix", L"HudCameraPrediction", 0, path));
     g_stabilizeFirstPersonHands = GetPrivateProfileIntW(
         L"Fix", L"StabilizeFirstPersonHands", 0, path) != 0;
     g_realTimeTurnPrediction = GetPrivateProfileIntW(
@@ -8035,12 +8039,17 @@ void UpdateAutoAbSchedule(const PresentationContext& context) {
     }
 }
 
+const void* g_lastCopySource = nullptr;
+void NoteHudPoseAtCopy(const Transform& rendered);
+
 extern "C" void* __fastcall HookCopyView(void* destination, const void* source) {
     void* result = g_originalCopyView(destination, source);
+    g_lastCopySource = source;
     const Transform rawCamera = ReadTransform(destination);
     NoteCameraCutCopyView(source, rawCamera);
     UpdateClockTimeScaleMonitor();
     ApplyPrediction(destination, source);
+    NoteHudPoseAtCopy(ReadTransform(destination));
     PublishRenderCorrection(rawCamera, ReadTransform(destination));
     NoteCameraOrigins(rawCamera, ReadTransform(destination));
     RefreshScreenParticlesForCamera(ReadTransform(destination));
@@ -19317,6 +19326,192 @@ std::uint64_t __fastcall HookSunSplitWriter(void* out, void* view, float maxDist
     return result;
 }
 
+// HUD camera prediction. The renderer draws the copy of the game's view that
+// HookCopyView predicts, but HUD markers project with the ORIGINAL view (HUD
+// world-to-screen Steam 0x6DDA50 -> 0x88D970, a view-projection cached at
+// view+0x3EB0 and rebuilt once per game frame, stamp at +0x3EF0, by the first
+// caller, 0x890DD0). On frames that run no game tick the marker manager is
+// called directly from the frame body (Steam 0x8AD40E, GOG 0xA39054), on the
+// main thread, before the view copy (re-corpus notes/fpsfix-requests.md,
+// "Upstream sites" 1b). So markers trail the predicted world by the
+// prediction offset. This wraps that one call: it evaluates the same
+// prediction ApplyPrediction will make (on a copy of its state, so the
+// history is not advanced), puts it in the original view, invalidates the
+// cache, calls the marker update, then restores the real pose and
+// invalidates the cache again. Tick frames run markers as a job in stage 7
+// beside other jobs, so they are not touched.
+constexpr std::uintptr_t kViewProjectionStampOffset = 0x3EF0;
+using PassThrough12FnH = std::uint64_t(__fastcall*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                                    std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t,
+                                                    std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+PassThrough12FnH g_originalNoTickMarkers = nullptr;
+bool g_hudPoseValid = false;   // this frame's markers used g_hudPose
+bool g_hudPosePredicted = false;
+Transform g_hudPose{};
+struct HudPoseStats {
+    std::uint64_t frames = 0;
+    double sumAngle = 0.0;
+    double maxAngle = 0.0;
+    double sumDistance = 0.0;
+};
+HudPoseStats g_hudStats[2];  // [0] raw pose (off), [1] predicted (on)
+std::uint64_t g_hudCalls = 0;
+std::uint64_t g_hudApplied = 0;
+std::uint64_t g_hudCacheRebuilt = 0;
+std::uint64_t g_hudRestoreSkipped = 0;
+LARGE_INTEGER g_hudLastLog{};
+
+bool HudPredictionOnNow() {
+    if (g_hudCameraPrediction == 1) {
+        return true;
+    }
+    if (g_hudCameraPrediction != 2) {
+        return false;
+    }
+    LARGE_INTEGER now{};
+    LARGE_INTEGER frequency{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    return ((now.QuadPart / (frequency.QuadPart * 5)) & 1) != 0;
+}
+
+// Same inputs ApplyPrediction reads; false when it would leave the raw camera.
+bool EvaluatePredictionWithoutAdvancing(const void* view, const Transform& raw, Transform& predicted) {
+    if (!g_enabled.load(std::memory_order_relaxed) || !g_prediction.initialized ||
+        g_prediction.sourceView != view) {
+        return false;
+    }
+    auto* game = *reinterpret_cast<unsigned char**>(g_executableBase + g_layout->gamePointerRva);
+    if (game == nullptr || *reinterpret_cast<std::uintptr_t*>(game) != g_executableBase + g_layout->gameVtable.rva) {
+        return false;
+    }
+    const unsigned char* clock = game + kClockOffset;
+    double scaledTime = 0.0;
+    double simulationTime = 0.0;
+    memcpy(&scaledTime, clock + kScaledTimeOffset, sizeof(scaledTime));
+    memcpy(&simulationTime, clock + kSimulationTimeOffset, sizeof(simulationTime));
+    if (!std::isfinite(scaledTime) || !std::isfinite(simulationTime) || !IsFinite(raw) ||
+        !OriginsAreDuplicated(view)) {
+        return false;
+    }
+    PredictionState scratch = g_prediction;
+    double alpha = 0.0;
+    return PredictCamera(scratch, view, scaledTime, simulationTime, raw, UseRealTimeTurnPrediction(),
+                         kMaximumStateInterval * SampleIntervalScale(), predicted, alpha) &&
+           IsFinite(predicted);
+}
+
+std::uint64_t __fastcall HookNoTickMarkerUpdate(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d,
+                                                std::uint64_t e, std::uint64_t f, std::uint64_t g, std::uint64_t h,
+                                                std::uint64_t i, std::uint64_t j, std::uint64_t k, std::uint64_t l) {
+    ++g_hudCalls;
+    auto* view = const_cast<void*>(g_lastCopySource);
+    g_hudPoseValid = false;
+    if (view == nullptr) {
+        return g_originalNoTickMarkers(a, b, c, d, e, f, g, h, i, j, k, l);
+    }
+    const Transform raw = ReadTransform(view);
+    Transform predicted{};
+    const bool predictable = EvaluatePredictionWithoutAdvancing(view, raw, predicted);
+    const bool apply = predictable && HudPredictionOnNow();
+    g_hudPoseValid = predictable;  // measure only frames where the world is predicted
+    g_hudPosePredicted = apply;
+    g_hudPose = apply ? predicted : raw;
+    if (!apply) {
+        return g_originalNoTickMarkers(a, b, c, d, e, f, g, h, i, j, k, l);
+    }
+    auto* stamp = reinterpret_cast<std::uint32_t*>(static_cast<unsigned char*>(view) + kViewProjectionStampOffset);
+    WriteTransform(view, predicted);
+    const Transform written = ReadTransform(view);  // as stored (float)
+    const std::uint32_t staleStamp = *stamp - 1;
+    *stamp = staleStamp;
+    const std::uint64_t result = g_originalNoTickMarkers(a, b, c, d, e, f, g, h, i, j, k, l);
+    ++g_hudApplied;
+    if (*stamp != staleStamp) {
+        ++g_hudCacheRebuilt;  // the markers projected with the predicted pose
+    }
+    const Transform after = ReadTransform(view);
+    if (PositionDistance(after, written) == 0.0 && RotationDistanceDegrees(after, written) == 0.0) {
+        WriteTransform(view, raw);
+    } else {
+        ++g_hudRestoreSkipped;  // something wrote the view meanwhile: keep its write
+    }
+    *stamp = *stamp - 1;  // the next reader rebuilds from the real pose
+    return result;
+}
+
+void NoteHudPoseAtCopy(const Transform& rendered) {
+    if (!g_hudPoseValid) {
+        return;
+    }
+    g_hudPoseValid = false;
+    HudPoseStats& stats = g_hudStats[g_hudPosePredicted ? 1 : 0];
+    const double angle = RotationDistanceDegrees(g_hudPose, rendered);
+    ++stats.frames;
+    stats.sumAngle += angle;
+    stats.maxAngle = std::max(stats.maxAngle, angle);
+    stats.sumDistance += PositionDistance(g_hudPose, rendered);
+    LARGE_INTEGER now{};
+    LARGE_INTEGER frequency{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    if (g_hudLastLog.QuadPart != 0 && now.QuadPart - g_hudLastLog.QuadPart < frequency.QuadPart * 10) {
+        return;
+    }
+    g_hudLastLog = now;
+    const auto mean = [](const HudPoseStats& s, double sum) { return s.frames ? sum / s.frames : 0.0; };
+    Log("HudCameraPrediction: no-tick marker calls %llu, applied %llu, cache rebuilt %llu, restore skipped %llu; "
+        "HUD pose vs rendered camera, raw (off) frames %llu mean %.4f max %.4f deg mean %.4f units, "
+        "predicted (on) frames %llu mean %.4f max %.4f deg mean %.4f units.",
+        static_cast<unsigned long long>(g_hudCalls), static_cast<unsigned long long>(g_hudApplied),
+        static_cast<unsigned long long>(g_hudCacheRebuilt), static_cast<unsigned long long>(g_hudRestoreSkipped),
+        static_cast<unsigned long long>(g_hudStats[0].frames), mean(g_hudStats[0], g_hudStats[0].sumAngle),
+        g_hudStats[0].maxAngle, mean(g_hudStats[0], g_hudStats[0].sumDistance),
+        static_cast<unsigned long long>(g_hudStats[1].frames), mean(g_hudStats[1], g_hudStats[1].sumAngle),
+        g_hudStats[1].maxAngle, mean(g_hudStats[1], g_hudStats[1].sumDistance));
+}
+
+// The no-tick marker call: E8 rel32 to the marker manager or update.
+bool InstallHudCameraPredictionHook() {
+    if (g_hudCameraPrediction == 0) {
+        return false;
+    }
+    const std::uintptr_t siteRva = ByBuild(0x8AD40E, 0xA39054);
+    if (siteRva == 0) {
+        return false;
+    }
+    auto* site = reinterpret_cast<unsigned char*>(g_executableBase + siteRva);
+    std::int32_t rel = 0;
+    memcpy(&rel, site + 1, sizeof(rel));
+    const std::uintptr_t targetRva =
+        reinterpret_cast<std::uintptr_t>(site) + 5 + static_cast<std::intptr_t>(rel) - g_executableBase;
+    const bool knownTarget = g_d2Build == D2_BUILD_STEAM ? (targetRva == 0x53AA20 || targetRva == 0x677B10)
+                                                         : (targetRva == 0x6400B0 || targetRva == 0x7A2A90);
+    if (site[0] != 0xE8 || !knownTarget) {
+        Log("HudCameraPrediction not installed: the call at +0x%llX is not the marker call (target +0x%llX).",
+            static_cast<unsigned long long>(siteRva), static_cast<unsigned long long>(targetRva));
+        return false;
+    }
+    StubBuilder builder;
+    builder.emitRip({0xFF, 0x25}, 0);  // jmp [rip+HookNoTickMarkerUpdate]
+    const std::uintptr_t slots[1] = {reinterpret_cast<std::uintptr_t>(&HookNoTickMarkerUpdate)};
+    unsigned char* stub = builder.Commit(reinterpret_cast<std::uintptr_t>(site), slots, 1);
+    if (stub == nullptr) {
+        Log("HudCameraPrediction not installed: no stub memory near the call.");
+        return false;
+    }
+    g_originalNoTickMarkers = reinterpret_cast<PassThrough12FnH>(g_executableBase + targetRva);
+    if (!PatchCallRel32(site, stub)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        Log("HudCameraPrediction not installed: call patch failed.");
+        return false;
+    }
+    Log("Installed HudCameraPrediction=%d at the no-tick marker call +0x%llX (target +0x%llX, %s).",
+        g_hudCameraPrediction, static_cast<unsigned long long>(siteRva),
+        static_cast<unsigned long long>(targetRva), BuildName());
+    return true;
+}
+
 bool InstallSunSplitWriterHook() {
     if (g_originalSunSplitWriter != nullptr) {
         return true;
@@ -19354,6 +19549,7 @@ DWORD WINAPI InstallThread(void*) {
     }
     if (InstallHook()) {
         InstallMouseLookDeltaPatch();
+        InstallHudCameraPredictionHook();
         InstallSourceLevelHooks();
         if (g_sourceLevelInstalled) {
             InstallScreenParticleHook();
