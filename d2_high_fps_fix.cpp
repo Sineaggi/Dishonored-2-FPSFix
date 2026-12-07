@@ -125,8 +125,9 @@ constexpr std::int32_t kGameLogicStateCount = 17;
 // whose delta is at +0x28; idGameLocal vtable slot 28 returns timer[index].
 // With g_fixMouseSensibility=1 the mouse-look scaler divides the look input by
 // timer 0's delta, the real frame time, while the view later turns by that
-// rate times the simulation delta. Reading timer 2 instead makes the two cancel
-// on every game frame, whatever the frame rate or tick count.
+// rate times the simulation delta. InstallMouseLookDeltaPatch replaces it with
+// the tick's unscaled length n/120 (timer 2's delta, below, is also divided by
+// the world time scale, so it slowed look in the power wheel and Bend Time).
 constexpr std::size_t kGameClockDeltaVtableSlot = 28;
 constexpr std::uintptr_t kSimulationTimerDeltaOffset = 0xC8;
 constexpr unsigned char kExpectedMouseLookDeltaSite[21] = {
@@ -497,6 +498,10 @@ std::array<void*, 2> g_shadowCasterBuildTrampolines{};
 void* g_renderModelGpuCopyTrampoline = nullptr;
 void* g_skinnedPoseUploadTrampoline = nullptr;
 bool g_mouseLookDeltaPatched = false;
+// The float the mouse-look stub fills each tick (n/120), for the
+// RenderWorldExportLog-independent check below ([Diagnostics] MouseDeltaLog).
+const volatile float* g_mouseLookStubDelta = nullptr;
+bool g_mouseDeltaLog = false;
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_transformInterpolationRuntimeEnabled{true};
 std::atomic<bool> g_skeletalInterpolationRuntimeEnabled{true};
@@ -1322,6 +1327,7 @@ void LoadConfiguration() {
         L"Interpolation", L"RenderWorldExport", 1, path) != 0;
     g_cameraCutLog = GetPrivateProfileIntW(L"Diagnostics", L"CameraCutLog", 0, path) != 0;
     g_teleportLog = GetPrivateProfileIntW(L"Diagnostics", L"TeleportLog", 0, path) != 0;
+    g_mouseDeltaLog = GetPrivateProfileIntW(L"Diagnostics", L"MouseDeltaLog", 0, path) != 0;
     g_shadowDrawTrace = GetPrivateProfileIntW(L"Diagnostics", L"ShadowDrawTrace", 0, path) != 0;
     ReadTestLoadSettings();
     g_renderWorldExportLog = g_renderWorldExportEnabled && GetPrivateProfileIntW(
@@ -7652,7 +7658,36 @@ void TryUnlockAbove120() {
     }
 }
 
+// [Diagnostics] MouseDeltaLog=1: every 10 s, the stub's last look delta
+// against n/120 and timer 2's (time-scaled) delta read now.
+void LogMouseLookDelta() {
+    static LARGE_INTEGER last{};
+    if (!g_mouseDeltaLog || g_mouseLookStubDelta == nullptr) {
+        return;
+    }
+    LARGE_INTEGER now{};
+    LARGE_INTEGER frequency{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    if (last.QuadPart != 0 && now.QuadPart - last.QuadPart < frequency.QuadPart * 10) {
+        return;
+    }
+    last = now;
+    auto* game = *reinterpret_cast<unsigned char**>(g_executableBase + g_layout->gamePointerRva);
+    if (game == nullptr) {
+        return;
+    }
+    std::int32_t substeps = 0;
+    float timer2Delta = 0.0f;
+    memcpy(&substeps, game + kClockOffset + kClockFrameTickCountOffset, sizeof(substeps));
+    memcpy(&timer2Delta, game + kClockOffset + kSimulationTimerDeltaOffset, sizeof(timer2Delta));
+    Log("MouseDeltaLog: look delta %.6f s (n now %d, n/120 = %.6f), timer 2 delta %.6f s.",
+        static_cast<double>(*g_mouseLookStubDelta), substeps, substeps / 120.0,
+        static_cast<double>(timer2Delta));
+}
+
 void TryStabilizeMouseSensitivity() {
+    LogMouseLookDelta();
     if (!g_stabilizeMouseSensitivity ||
         g_mouseStabilizationState.load(std::memory_order_relaxed) != 0) {
         return;
@@ -17333,9 +17368,17 @@ bool InstallShadowCasterBuildHooks() {
     return true;
 }
 
-// Makes the mouse-look scaler read the simulation timer's delta in place of
-// the real frame time: `mov rax,[rcx]; call [rax+0xE0]` becomes
-// `lea rax,[rcx+clock+0xC8]` plus a two-byte nop.
+// Makes the mouse-look scaler divide by the tick's unscaled length, n/120 s
+// (n = substeps this tick, int32 at clock+0x198), in place of timer 0's real
+// frame time. The scaler runs once per tick and the look counts it divides
+// are summed over every frame since the last tick, so the turn no longer
+// depends on frame rate; at the 120 FPS cap it equals vanilla. Timer 2's delta
+// (clock+0xC8, used before 2026-12-07) is n/120 divided by the WORLD/UNBENT
+// time scale, which slowed look by that scale in the power wheel (0.05x) and
+// in Bend Time without Relativity (re-corpus notes/fpsfix-requests.md, mouse
+// timer answer). `mov rax,[rcx]; call [rax+0xE0]` (rcx = idGameLocal, the
+// accessor returns a pointer to a float delta) becomes `call stub` + a 4-byte
+// nop; the stub stores n * (1/120) in its own float and returns its address.
 bool InstallMouseLookDeltaPatch() {
     if (!g_stabilizeMouseSensitivity) {
         return false;
@@ -17348,16 +17391,38 @@ bool InstallMouseLookDeltaPatch() {
         return false;
     }
 
-    const std::uint32_t displacement =
-        static_cast<std::uint32_t>(kClockOffset + kSimulationTimerDeltaOffset);
-    unsigned char patch[kMouseLookDeltaPatchLength] = {0x48, 0x8D, 0x81};
-    memcpy(patch + 3, &displacement, sizeof(displacement));
-    patch[7] = 0x66;
-    patch[8] = 0x90;
+    enum : std::size_t { kInvTickRate, kDelta, kSlots };
+    StubBuilder b;
+    b.emit({0x8B, 0x81});                                    // mov eax,[rcx+clock+0x198]  (substeps n)
+    b.emitImm32(static_cast<std::uint32_t>(kClockOffset + kClockFrameTickCountOffset));
+    b.emit({0xF3, 0x0F, 0x2A, 0xC0});                        // cvtsi2ss xmm0,eax
+    b.emitRip({0xF3, 0x0F, 0x59, 0x05}, kInvTickRate);       // mulss xmm0,[rip+1/120]
+    b.emitRip({0xF3, 0x0F, 0x11, 0x05}, kDelta);             // movss [rip+delta],xmm0
+    b.emitRip({0x48, 0x8D, 0x05}, kDelta);                   // lea rax,[rip+delta]
+    b.emit({0xC3});                                          // ret
+    const float invTickRate = 1.0f / 120.0f;
+    std::uint32_t invBits = 0;
+    memcpy(&invBits, &invTickRate, sizeof(invBits));
+    const std::uintptr_t slots[kSlots] = {invBits, 0};
+    unsigned char* stub = b.Commit(reinterpret_cast<std::uintptr_t>(site), slots, kSlots);
+    if (stub == nullptr) {
+        Log("Mouse-look delta: no stub memory near the site; mouse stabilization was not installed.");
+        return false;
+    }
 
     unsigned char* entry = site + kMouseLookDeltaPatchOffset;
+    const std::int64_t rel = reinterpret_cast<std::intptr_t>(stub) - (reinterpret_cast<std::intptr_t>(entry) + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        Log("Mouse-look delta: stub out of call range; mouse stabilization was not installed.");
+        return false;
+    }
+    unsigned char patch[kMouseLookDeltaPatchLength] = {0xE8, 0, 0, 0, 0, 0x0F, 0x1F, 0x40, 0x00};
+    const std::int32_t rel32 = static_cast<std::int32_t>(rel);
+    memcpy(patch + 1, &rel32, sizeof(rel32));
     DWORD oldProtection = 0;
     if (!VirtualProtect(entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &oldProtection)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
         Log("VirtualProtect failed at the mouse-look delta read; mouse stabilization "
             "was not installed.");
         return false;
@@ -17367,8 +17432,9 @@ bool InstallMouseLookDeltaPatch() {
     DWORD ignored = 0;
     VirtualProtect(entry, sizeof(patch), oldProtection, &ignored);
     g_mouseLookDeltaPatched = true;
+    g_mouseLookStubDelta = reinterpret_cast<const volatile float*>(stub + AlignUp(b.code.size(), 8) + 8 * kDelta);
 
-    Log("Installed mouse-look simulation-delta scaling at RVA 0x%llX.",
+    Log("Installed mouse-look tick-length scaling (n/120, unscaled) at RVA 0x%llX.",
         static_cast<unsigned long long>(g_layout->mouseLookDeltaSiteRva +
                                         kMouseLookDeltaPatchOffset));
     return true;
