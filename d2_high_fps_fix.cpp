@@ -5794,8 +5794,10 @@ void NoteLateLatchDiagnostics(LateLatchGate gate, const float raw[9], const floa
 }
 
 // Called from ApplyPrediction with the tick's view axis; true replaces the
-// presented rotation with the latched one.
-bool ApplyMouseLateLatch(const unsigned char* game, const float raw[9], float presented[9]) {
+// presented rotation with the latched one. record = false (the HUD's
+// re-evaluation of the same frame) skips the diagnostics.
+bool ApplyMouseLateLatch(const unsigned char* game, const float raw[9], float presented[9],
+                         bool record = true) {
     if (!g_mouseLateLatch || !g_lateLatchRuntimeEnabled.load(std::memory_order_relaxed) ||
         g_d2Build == D2_BUILD_UNKNOWN) {
         return false;
@@ -5804,7 +5806,9 @@ bool ApplyMouseLateLatch(const unsigned char* game, const float raw[9], float pr
     float latched[9]{};
     memcpy(latched, raw, sizeof(latched));
     const LateLatchGate gate = ComputeLateLatch(game, raw, latched, sample);
-    NoteLateLatchDiagnostics(gate, raw, presented, latched, sample);
+    if (record) {
+        NoteLateLatchDiagnostics(gate, raw, presented, latched, sample);
+    }
     if (gate != kLatchApplied && gate != kLatchIdle) {
         return false;
     }
@@ -16937,10 +16941,17 @@ bool EvaluatePredictionWithoutAdvancing(const void* view, const Transform& raw, 
     }
     PredictionState scratch = g_prediction;
     double alpha = 0.0;
-    return PredictCamera(scratch, view, scaledTime, simulationTime, raw, UseRealTimeTurnPrediction(),
-                         kMaximumStateInterval * SampleIntervalScale(), predicted, alpha,
-                         CameraBehindDelay()) &&
-           IsFinite(predicted);
+    const bool realTimeTurn = UseRealTimeTurnPrediction();
+    if (!PredictCamera(scratch, view, scaledTime, simulationTime, raw, realTimeTurn,
+                       kMaximumStateInterval * SampleIntervalScale(), predicted, alpha,
+                       CameraBehindDelay())) {
+        return false;
+    }
+    // The same latched rotation the view gets, so markers turn with it.
+    if (realTimeTurn) {
+        ApplyMouseLateLatch(game, raw.axis, predicted.axis, false);
+    }
+    return IsFinite(predicted);
 }
 
 // Tick-frame marker pose check (HudMarkersAfterCamera). Each marker update
