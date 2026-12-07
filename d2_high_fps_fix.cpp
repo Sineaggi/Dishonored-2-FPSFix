@@ -7716,7 +7716,7 @@ void TryStabilizeMouseSensitivity() {
     if (value == 1) {
         if (g_mouseStabilizationState.compare_exchange_strong(expected, 2)) {
             Log("Mouse sensitivity is stable: g_fixMouseSensibility=1 with the "
-                "simulation-delta look scaling.");
+                "tick-length (n/120) look scaling.");
         }
         return;
     }
