@@ -19432,7 +19432,8 @@ thread_local bool t_hudNoTickStateUpdate = false;
 // Return RVA of the in-game state slot +0x28 call that is running on this
 // thread (tick frames and the bodies after the copy), 0 outside it.
 thread_local std::uintptr_t t_hudSlotCaller = 0;
-// HudMarkersAfterCamera: 0 not installed, 1 build call patched, 2 record appended.
+// HudMarkersAfterCamera: 0 not installed, 1 build call patched, 2 record appended,
+// 3 skipped (idMemLocal check failed).
 int g_hudOrderState = 0;
 std::uint64_t g_hudNoTickSlotCalls = 0;
 bool g_hudPoseValid = false;   // this frame's markers used g_hudPose
@@ -19719,7 +19720,8 @@ void NoteHudPoseAtCopy(const Transform& rendered) {
         static_cast<unsigned long long>(g_hudStats[1].frames), mean(g_hudStats[1], g_hudStats[1].sumAngle),
         g_hudStats[1].maxAngle, mean(g_hudStats[1], g_hudStats[1].sumDistance));
     LogTickMarkerStats();
-    Log("HudMarkersAfterCamera: order record %s.", g_hudOrderState == 2 ? "appended before the graph build"
+    Log("HudMarkersAfterCamera: order record %s.", g_hudOrderState == 3 ? "not appended (allocator check failed)"
+                                                  : g_hudOrderState == 2 ? "appended before the graph build"
                                                   : g_hudOrderState == 1 ? "patched, but the graph build has not run since"
                                                                          : "not installed");
 }
@@ -19754,6 +19756,28 @@ extern "C" void __fastcall AppendMarkerAfterCameraRecord() {
     }
     const std::uintptr_t base = g_executableBase;
     const auto* reason = reinterpret_cast<const char*>(base + ByBuild(0x1B655A0, 0x1E93F90));
+    // The list storage must live in heap 0 (the process heap), like the
+    // records the CRT initializers add. At the build call the main thread's
+    // heap-stack top is heap 2, the per-map heap that the next map change
+    // destroys (0x131400 [0x183100]); the build itself pushes heap 0 only
+    // after this point (0x7E9428 [0x94C625]). idMemLocal getter 0x1548E0
+    // [0x1B0D50]; vt+0x48 Push(index), vt+0x50 Pop(expected index), vt+0xA8
+    // current heap index.
+    using MemGetterFn = void*(__fastcall*)();
+    using HeapIndexFn = void(__fastcall*)(void* mem, int index);
+    using CurrentHeapFn = int(__fastcall*)(void* mem);
+    void* mem = reinterpret_cast<MemGetterFn>(base + ByBuild(0x1548E0, 0x1B0D50))();
+    void** vtable = mem != nullptr ? *static_cast<void***>(mem) : nullptr;
+    if (vtable == nullptr || reinterpret_cast<std::uintptr_t>(vtable) != base + ByBuild(0x1AE5098, 0x1E3D138)) {
+        g_hudOrderState = 3;
+        return;
+    }
+    reinterpret_cast<HeapIndexFn>(vtable[0x48 / 8])(mem, 0);
+    if (reinterpret_cast<CurrentHeapFn>(vtable[0xA8 / 8])(mem) != 0) {
+        reinterpret_cast<HeapIndexFn>(vtable[0x50 / 8])(mem, 0);
+        g_hudOrderState = 3;
+        return;
+    }
     if (g_d2Build == D2_BUILD_STEAM) {
         using AddStageDependencyFn = void(__fastcall*)(void* descriptor, const void* type, int stage,
                                                        const char* reason, bool exactType);
@@ -19768,6 +19792,7 @@ extern "C" void __fastcall AppendMarkerAfterCameraRecord() {
         record.exactType = false;
         reinterpret_cast<ListAppendFn>(base + 0x840800)(reinterpret_cast<void*>(base + 0x3C3FCA8), &record);
     }
+    reinterpret_cast<HeapIndexFn>(vtable[0x50 / 8])(mem, 0);
     g_hudOrderState = 2;
 }
 
