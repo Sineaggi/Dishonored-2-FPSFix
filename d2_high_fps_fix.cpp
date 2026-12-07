@@ -19432,6 +19432,8 @@ thread_local bool t_hudNoTickStateUpdate = false;
 // Return RVA of the in-game state slot +0x28 call that is running on this
 // thread (tick frames and the bodies after the copy), 0 outside it.
 thread_local std::uintptr_t t_hudSlotCaller = 0;
+// HudMarkersAfterCamera: 0 not installed, 1 build call patched, 2 record appended.
+int g_hudOrderState = 0;
 std::uint64_t g_hudNoTickSlotCalls = 0;
 bool g_hudPoseValid = false;   // this frame's markers used g_hudPose
 bool g_hudPosePredicted = false;
@@ -19737,7 +19739,6 @@ constexpr D2Addr kMarkerUpdateAddr = {
 // inlines it, so the record is built here and passed to the list append
 // 0x840800 with the list at descriptor+0xA8. The build call's rel32 is pointed
 // at a stub that appends once and jumps to the build with the registers intact.
-int g_hudOrderState = 0;  // 0 not installed, 1 call patched, 2 record appended
 std::atomic<bool> g_hudOrderAppended{false};
 
 struct ComponentDependencyRecord {  // 0x18 bytes, copied by the list append
