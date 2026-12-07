@@ -513,7 +513,7 @@ bool g_verboseLog = false;
 bool g_stabilizeMouseSensitivity = false;
 // [Fix] HudCameraPrediction: 0 off, 1 on, 2 diagnostic (alternates off/on
 // every 5 s and logs both). See HookInGameSlot28 / HookMarkerUpdate.
-int g_hudCameraPrediction = 0;
+int g_hudCameraPrediction = 1;
 bool g_stabilizeFirstPersonHands = false;
 bool g_realTimeTurnPrediction = false;
 bool g_sunCascadeReuseFix = true;  // [Fix] SunCascadeReuseFix (vanilla sun cascade collapse after loads)
@@ -1293,7 +1293,7 @@ void LoadConfiguration() {
     }
     g_stabilizeMouseSensitivity = GetPrivateProfileIntW(
         L"Fix", L"StabilizeMouseSensitivity", 1, path) != 0;
-    g_hudCameraPrediction = static_cast<int>(GetPrivateProfileIntW(L"Fix", L"HudCameraPrediction", 0, path));
+    g_hudCameraPrediction = static_cast<int>(GetPrivateProfileIntW(L"Fix", L"HudCameraPrediction", 1, path));
     g_stabilizeFirstPersonHands = GetPrivateProfileIntW(
         L"Fix", L"StabilizeFirstPersonHands", 0, path) != 0;
     g_realTimeTurnPrediction = GetPrivateProfileIntW(
