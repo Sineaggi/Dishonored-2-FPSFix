@@ -71,12 +71,9 @@ int wmain(int argumentCount, wchar_t** arguments) {
     g_stabilizeFirstPersonHands = true;
     g_interpolateWorldTransforms = true;
     g_interpolateCinematicTransforms = true;
-    g_interpolateShadowTransforms = true;
     g_interpolateFirstPersonSkeletons = true;
     g_interpolateWorldSkeletons = true;
     g_interpolateCinematicSkeletons = true;
-    g_enableAdaptiveInterpolation = true;
-    g_fullInterpolationInCutscenes = true;
 
     // Mirrors VerifyExecutableLayout, which also checks the host process name.
     IdentifyExecutableByHash(arguments[1]);
@@ -87,7 +84,6 @@ int wmain(int argumentCount, wchar_t** arguments) {
     const GameBuildLayout* selected = nullptr;
     int layoutMatches = 0;
     for (const GameBuildLayout* candidate : kKnownLayouts) {
-        g_interpolateShadowTransforms = candidate->shadowCasterBuildSupported;
         g_layout = candidate;
         if (ValidateSelectedLayout(layout)) {
             ++layoutMatches;
@@ -103,7 +99,6 @@ int wmain(int argumentCount, wchar_t** arguments) {
         return Fail("more than one known layout validated");
     }
     g_layout = selected;
-    g_interpolateShadowTransforms = selected->shadowCasterBuildSupported;
     if (!NameMatches(g_layout->name, arguments[2])) {
         std::fprintf(stderr, "FAIL: selected profile '%s'\n", g_layout->name);
         return 1;
@@ -129,7 +124,7 @@ int wmain(int argumentCount, wchar_t** arguments) {
         return Fail("view-copy call site does not reach HookCopyView");
     }
 
-    // Expect `lea rax,[rcx+clock+0xC8]; nop` between the unchanged neighbours.
+    // Expect `call stub; nop dword [rax+0]` between the unchanged neighbours.
     if (!InstallMouseLookDeltaPatch()) {
         return Fail("mouse-look delta patch was not installed");
     }
@@ -137,24 +132,12 @@ int wmain(int argumentCount, wchar_t** arguments) {
         g_executableBase + g_layout->mouseLookDeltaSiteRva);
     const unsigned char* lookPatch = look + kMouseLookDeltaPatchOffset;
     const std::size_t lookTail = kMouseLookDeltaPatchOffset + kMouseLookDeltaPatchLength;
-    std::uint32_t lookDisplacement = 0;
-    memcpy(&lookDisplacement, lookPatch + 3, sizeof(lookDisplacement));
     if (memcmp(look, kExpectedMouseLookDeltaSite, kMouseLookDeltaPatchOffset) != 0 ||
-        lookPatch[0] != 0x48 || lookPatch[1] != 0x8D || lookPatch[2] != 0x81 ||
-        lookDisplacement != kClockOffset + kSimulationTimerDeltaOffset ||
-        lookPatch[7] != 0x66 || lookPatch[8] != 0x90 ||
+        lookPatch[0] != 0xE8 || lookPatch[5] != 0x0F || lookPatch[6] != 0x1F ||
+        lookPatch[7] != 0x40 || lookPatch[8] != 0x00 ||
         memcmp(look + lookTail, kExpectedMouseLookDeltaSite + lookTail,
                sizeof(kExpectedMouseLookDeltaSite) - lookTail) != 0) {
-        return Fail("mouse-look delta read was not patched to the simulation timer");
-    }
-
-    if (!InstallRenderModelGpuCopyHook() ||
-        !HookIsInstalled(g_layout->renderModelGpuCopy.rva,
-                         g_layout->renderModelGpuCopy.bytes.data(),
-                         g_layout->renderModelGpuCopy.length,
-                         reinterpret_cast<const void*>(&HookRenderModelGpuCopy),
-                         g_renderModelGpuCopyTrampoline)) {
-        return Fail("renderer GPU-copy hook or trampoline is wrong");
+        return Fail("mouse-look delta read was not patched to the tick-length stub");
     }
 
     if (!InstallSkinnedPoseUploadHook() ||
@@ -166,28 +149,9 @@ int wmain(int argumentCount, wchar_t** arguments) {
         return Fail("skinned-pose upload hook or trampoline is wrong");
     }
 
-    if (g_layout->shadowCasterBuildSupported) {
-        const std::array<const void*, 2> hooks = {
-            reinterpret_cast<const void*>(&HookShadowCasterBuildA),
-            reinterpret_cast<const void*>(&HookShadowCasterBuildB),
-        };
-        if (!InstallShadowCasterBuildHooks()) {
-            return Fail("shadow caster-build hooks were not installed");
-        }
-        for (std::size_t index = 0; index < hooks.size(); ++index) {
-            const HookSiteLayout& site = g_layout->shadowCasterBuild[index];
-            if (!HookIsInstalled(site.rva, site.bytes.data(), site.length, hooks[index],
-                                 g_shadowCasterBuildTrampolines[index])) {
-                return Fail("shadow caster-build hook or trampoline is wrong");
-            }
-        }
-    } else if (InstallShadowCasterBuildHooks()) {
-        return Fail("shadow hooks were installed for a profile without them");
-    }
-
     // Do not FreeLibrary: hooks in the mapping point into this process.
-    std::printf("PASS: %s profile validated; camera, mouse-look, GPU-copy, skeletal%s hooks "
+    std::printf("PASS: %s profile validated; camera, mouse-look and skeletal hooks "
                 "installed and verified on a private mapping.\n",
-                g_layout->name, g_layout->shadowCasterBuildSupported ? ", shadow" : "");
+                g_layout->name);
     return 0;
 }
