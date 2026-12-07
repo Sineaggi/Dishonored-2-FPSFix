@@ -19468,16 +19468,18 @@ std::uint64_t __fastcall HookMarkerUpdate(std::uint64_t a, std::uint64_t b, std:
 }
 
 void NoteHudPoseAtCopy(const Transform& rendered) {
-    if (!g_hudPoseValid) {
+    if (g_hudCameraPrediction == 0) {
         return;
     }
-    g_hudPoseValid = false;
-    HudPoseStats& stats = g_hudStats[g_hudPosePredicted ? 1 : 0];
-    const double angle = RotationDistanceDegrees(g_hudPose, rendered);
-    ++stats.frames;
-    stats.sumAngle += angle;
-    stats.maxAngle = std::max(stats.maxAngle, angle);
-    stats.sumDistance += PositionDistance(g_hudPose, rendered);
+    if (g_hudPoseValid) {
+        g_hudPoseValid = false;
+        HudPoseStats& stats = g_hudStats[g_hudPosePredicted ? 1 : 0];
+        const double angle = RotationDistanceDegrees(g_hudPose, rendered);
+        ++stats.frames;
+        stats.sumAngle += angle;
+        stats.maxAngle = std::max(stats.maxAngle, angle);
+        stats.sumDistance += PositionDistance(g_hudPose, rendered);
+    }
     LARGE_INTEGER now{};
     LARGE_INTEGER frequency{};
     QueryPerformanceCounter(&now);
