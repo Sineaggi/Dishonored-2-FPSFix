@@ -9175,9 +9175,8 @@ void EvaluateBuildPalette(std::uint32_t handle, bool undrawn) {
         }
         const double pairInterval = slot.histCurTime - slot.histPrevTime;
         if (slot.histPair && pairInterval > kTimeEpsilon) {
-            const double alpha =
-                Clamp((context.scaledTime - slot.histPrevTime) / pairInterval, kMinimumAlpha,
-                      kMaximumAlpha);
+            const double alpha = PresentBehindAlpha(context.scaledTime - context.presentDelay,
+                                                    slot.histPrevTime, slot.histCurTime);
             interpolated = d2_pose::InterpolateJointPalettes(
                 slot.histPrev.data(), slot.histCur.data(), joints, alpha, slot.buildRows.data(),
                 false);
