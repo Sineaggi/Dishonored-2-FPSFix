@@ -7724,7 +7724,7 @@ void TryStabilizeMouseSensitivity() {
     if (g_mouseStabilizationState.compare_exchange_strong(expected, 1)) {
         InterlockedExchange(fixMouseSensibility, 1);
         Log("Stabilized mouse sensitivity by applying g_fixMouseSensibility=1 with "
-            "the simulation-delta look scaling.");
+            "tick-length (n/120) look scaling.");
     }
 }
 
