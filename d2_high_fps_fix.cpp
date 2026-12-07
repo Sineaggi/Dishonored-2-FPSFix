@@ -521,8 +521,8 @@ HRESULT PacedPresentForward(IDXGISwapChain* swapChain, UINT flags, bool present1
                             const DXGI_PRESENT_PARAMETERS* parameters);
 // Set while the overlay creates its throwaway probe swap chain.
 std::atomic<bool> g_creatingProbeSwapChain{false};
-extern std::atomic<int> g_screenParticleMode;
-void CycleScreenParticleMode();
+extern std::atomic<bool> g_screenParticleCorrection;
+void ToggleScreenParticleCorrection();
 bool InstallInlineHook(std::uintptr_t rva, const unsigned char* expected, std::size_t length,
                        const void* hook, void** original, const char* description);
 // The running exe's build in d2_addresses.h terms, set with the layout.
@@ -1074,10 +1074,9 @@ void LoadConfiguration() {
         L"Interpolation", L"RenderWorldExportLog", 0, path) != 0;
     g_sourceLevelHands = g_sourceLevelWrites &&
         GetPrivateProfileIntW(L"Interpolation", L"SourceLevelHands", 1, path) != 0;
-    g_screenParticleMode.store(g_sourceLevelHands
-        ? std::max(0, std::min(3, static_cast<int>(GetPrivateProfileIntW(
-              L"Interpolation", L"ScreenParticleCorrection", 3, path))))
-        : 0, std::memory_order_relaxed);
+    g_screenParticleCorrection.store(g_sourceLevelHands && GetPrivateProfileIntW(
+        L"Interpolation", L"ScreenParticleCorrection", 1, path) != 0,
+        std::memory_order_relaxed);
     g_enableTelemetry = GetPrivateProfileIntW(
         L"Diagnostics", L"Telemetry", 0, path) != 0;
     g_toggleSounds = GetPrivateProfileIntW(
@@ -5217,7 +5216,7 @@ void ApplyPrediction(void* destination, const void* source) {
     const bool altIsDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
     const bool shiftIsDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
     if (f10IsDown && !g_f10WasDown && controlIsDown && altIsDown) {
-        CycleScreenParticleMode();
+        ToggleScreenParticleCorrection();
     } else if (f10IsDown && !g_f10WasDown && controlIsDown && shiftIsDown) {
         ToggleRealTimeTurnPrediction();
     } else if (f10IsDown && !g_f10WasDown && controlIsDown && g_overlay) {
@@ -5623,15 +5622,6 @@ struct SourceTrack {
     bool assemblyPart = false;
     // First-person (depth-hacked) model corrected to the predicted camera.
     bool hands = false;
-    // Screen particle (camera blood and similar): its particles are emitted
-    // in world space at the tick camera, so like the hands it is moved by the
-    // camera correction instead of being interpolated.
-    bool screenParticle = false;
-    // Mode 2: the emitter pose (+0x1860 origin, +0x186C axis) the engine last
-    // placed, and what this track wrote there.
-    std::array<float, 12> poseBase{};
-    std::array<float, 12> poseExpected{};
-    int screenMode = 0;
     // TeleportLog: last teleport serial checked, and whether the owner was
     // teleported (idEntity::Teleport_r) between the two samples of the pair.
     std::uint64_t teleportSince = 0;
@@ -5741,15 +5731,7 @@ bool SourceHandsActive() {
 
 // Writes the engine's committed matrices back (when ours are still in place)
 // and forgets the track.
-void RestoreScreenParticlePose(SourceTrack& track);
-
 void RestoreAndDropSourceTrack(SourceTrack& track, bool registered) {
-    if (registered && track.screenParticle && track.screenMode == 2) {
-        RestoreScreenParticlePose(track);
-        track = {};
-        ++g_sourceCounters.drops;
-        return;
-    }
     if (registered && !track.fresh) {
         const Matrix4 raw = ReadMatrix(static_cast<const unsigned char*>(track.model),
                                        kRenderModelMatrixOffset);
@@ -6247,18 +6229,10 @@ void UpdateSourceHandsTrack(SourceTrack& track, const PresentationContext& conte
 constexpr std::size_t kParticleSystemModelOffset = 0x08;
 constexpr std::size_t kParticleSystemFlagsOffset = 0x24;
 constexpr unsigned char kParticleSystemScreenFlag = 0x40;
-constexpr std::size_t kScreenParticleCapacity = 32;
 using ParticleUpdateFn = std::uint64_t(__fastcall*)(void*, float, void*, void*);
 ParticleUpdateFn g_originalParticleUpdate = nullptr;
-std::atomic<int> g_screenParticleMode{3};
+std::atomic<bool> g_screenParticleCorrection{true};
 bool g_screenParticleHookInstalled = false;
-
-struct ScreenParticleEntry {
-    void* model = nullptr;
-    std::uint64_t seenCounter = 0;
-};
-SRWLOCK g_screenParticleLock = SRWLOCK_INIT;
-std::array<ScreenParticleEntry, kScreenParticleCapacity> g_screenParticles{};
 
 void CorrectEmitterPoseNow(unsigned char* model, void* placementContext);
 
@@ -6288,111 +6262,10 @@ extern "C" std::uint64_t __fastcall HookParticleUpdate(void* system, float delta
     if (model == nullptr) {
         return result;
     }
-    if (g_screenParticleMode.load(std::memory_order_relaxed) == 3 && SourceHandsActive()) {
+    if (g_screenParticleCorrection.load(std::memory_order_relaxed) && SourceHandsActive()) {
         CorrectEmitterPoseNow(static_cast<unsigned char*>(model), fourth);
     }
-    const std::uint64_t now = ReadPerformanceCounter();
-    AcquireSRWLockExclusive(&g_screenParticleLock);
-    ScreenParticleEntry* slot = nullptr;
-    ScreenParticleEntry* oldest = &g_screenParticles[0];
-    for (ScreenParticleEntry& entry : g_screenParticles) {
-        if (entry.model == model) {
-            slot = &entry;
-            break;
-        }
-        if (entry.seenCounter < oldest->seenCounter) {
-            oldest = &entry;
-        }
-    }
-    if (slot == nullptr) {
-        slot = oldest;
-        slot->model = model;
-    }
-    slot->seenCounter = now;
-    ReleaseSRWLockExclusive(&g_screenParticleLock);
     return result;
-}
-
-// True when the particle update placed this model as a screen particle within
-// the last quarter second.
-bool ScreenParticleSeenRecently(const void* model) {
-    LARGE_INTEGER frequency{};
-    QueryPerformanceFrequency(&frequency);
-    const std::uint64_t now = ReadPerformanceCounter();
-    bool seen = false;
-    AcquireSRWLockShared(&g_screenParticleLock);
-    for (const ScreenParticleEntry& entry : g_screenParticles) {
-        if (entry.model == model) {
-            seen = now - entry.seenCounter < static_cast<std::uint64_t>(frequency.QuadPart / 4);
-            break;
-        }
-    }
-    ReleaseSRWLockShared(&g_screenParticleLock);
-    return seen;
-}
-
-// Creates hands-style tracks for this world's recently placed screen
-// particles (the flush only offers models that were marked dirty).
-void RegisterScreenParticleModels(const SourceWorldView& view) {
-    void* models[kScreenParticleCapacity]{};
-    std::size_t count = 0;
-    LARGE_INTEGER frequency{};
-    QueryPerformanceFrequency(&frequency);
-    const std::uint64_t now = ReadPerformanceCounter();
-    AcquireSRWLockShared(&g_screenParticleLock);
-    for (const ScreenParticleEntry& entry : g_screenParticles) {
-        if (entry.model != nullptr &&
-            now - entry.seenCounter < static_cast<std::uint64_t>(frequency.QuadPart / 4)) {
-            models[count++] = entry.model;
-        }
-    }
-    ReleaseSRWLockShared(&g_screenParticleLock);
-    for (std::size_t index = 0; index < count; ++index) {
-        void* model = models[index];
-        SourceTrack* existing = FindSourceTrack(model);
-        if (existing != nullptr) {
-            if (!existing->screenParticle) {
-                // Previously tracked as something else: hand it over. Only a
-                // model this world still lists may be written to.
-                RestoreAndDropSourceTrack(
-                    *existing, existing->world == view.world &&
-                                   SourceModelRegistered(view, model, existing->handle));
-            } else {
-                continue;
-            }
-        }
-        if (model == nullptr) {
-            continue;
-        }
-        std::uint16_t handle = 0;
-        memcpy(&handle, static_cast<unsigned char*>(model) + kRenderModelHandleOffset,
-               sizeof(handle));
-        if (!SourceModelRegistered(view, model, handle)) {
-            continue;  // Another world, or not registered yet.
-        }
-        SourceTrack* track = CreateSourceTrack(model);
-        if (track == nullptr) {
-            ++g_sourceCounters.capacityMisses;
-            continue;
-        }
-        std::uintptr_t vtable = 0;
-        memcpy(&vtable, model, sizeof(vtable));
-        track->world = view.world;
-        track->handle = handle;
-        track->vtable = vtable;
-        track->fresh = true;
-        track->dirty = true;
-        track->hands = true;
-        track->screenParticle = true;
-        track->screenMode = g_screenParticleMode.load(std::memory_order_relaxed);
-        static bool logged = false;
-        if (!logged) {
-            logged = true;
-            Log("Screen particles: correcting a screen-particle model to the predicted "
-                "camera (first seen at serial %llu).",
-                static_cast<unsigned long long>(g_presentationSerial.load()));
-        }
-    }
 }
 
 constexpr std::size_t kRenderModelOriginOffset = 0x1860;
@@ -6408,67 +6281,7 @@ void WriteEmitterPose(unsigned char* model, const std::array<float, 12>& pose) {
     memcpy(model + kRenderModelAxisOffset, pose.data() + 3, 9 * sizeof(float));
 }
 
-void RestoreScreenParticlePose(SourceTrack& track) {
-    auto* bytes = static_cast<unsigned char*>(track.model);
-    std::array<float, 12> raw{};
-    ReadEmitterPose(bytes, raw);
-    if (raw == track.poseExpected && raw != track.poseBase) {
-        WriteEmitterPose(bytes, track.poseBase);
-        ++g_sourceCounters.restores;
-    }
-}
-
-// Mode 2: moves the particle system's emitter pose (origin/axis, from which the
-// particle geometry is built) by the camera correction. The pose is laid out
-// as Commit (0x1095F0) uses it: matrix column j is axis row j, column 3 the
-// origin.
-void UpdateScreenParticlePoseTrack(SourceTrack& track, std::uint64_t& writes) {
-    auto* bytes = static_cast<unsigned char*>(track.model);
-    std::array<float, 12> raw{};
-    ReadEmitterPose(bytes, raw);
-    if (track.fresh || raw != track.poseExpected) {
-        track.poseBase = raw;  // placed again by the particle update
-    }
-    track.fresh = false;
-    track.dirty = false;
-    RenderCorrectionState correction{};
-    if (!ReadRenderCorrection(correction)) {
-        if (raw != track.poseBase) {
-            WriteEmitterPose(bytes, track.poseBase);
-            ++g_sourceCounters.restores;
-        }
-        track.poseExpected = track.poseBase;
-        return;
-    }
-    const std::array<float, 12>& base = track.poseBase;
-    Matrix4 pose{};
-    for (int row = 0; row < 3; ++row) {
-        for (int column = 0; column < 3; ++column) {
-            pose.values[row * 4 + column] = base[3 + column * 3 + row];
-        }
-        pose.values[row * 4 + 3] = base[row];
-    }
-    pose.values[15] = 1.0f;
-    const Matrix4 corrected = MultiplyMatrices4(correction.currentDelta, pose);
-    if (!IsFinite(corrected)) {
-        return;
-    }
-    std::array<float, 12> output{};
-    for (int row = 0; row < 3; ++row) {
-        output[row] = corrected.values[row * 4 + 3];
-        for (int column = 0; column < 3; ++column) {
-            output[3 + column * 3 + row] = corrected.values[row * 4 + column];
-        }
-    }
-    if (output != raw) {
-        WriteEmitterPose(bytes, output);
-        ++writes;
-        ++g_sourceCounters.handsWrites;
-    }
-    track.poseExpected = output;
-}
-
-// Mode 3: the placement (0x227190) runs once per rendered frame on a job
+// The placement (0x227190) runs once per rendered frame on a job
 // thread and rewrites the emitter pose from the unpredicted camera, after the
 // flush, so the pose is corrected right after the placement instead.
 bool WriteCorrectedEmitterPose(unsigned char* model, const std::array<float, 12>& base,
@@ -6504,12 +6317,6 @@ void ClearScreenParticleState(const char* reason) {
         placement = ScreenParticlePlacement{};
     }
     ReleaseSRWLockExclusive(&g_screenPlacementLock);
-    AcquireSRWLockExclusive(&g_screenParticleLock);
-    for (ScreenParticleEntry& entry : g_screenParticles) {
-        hadEntries = hadEntries || entry.model != nullptr;
-        entry = ScreenParticleEntry{};
-    }
-    ReleaseSRWLockExclusive(&g_screenParticleLock);
     static std::atomic<int> logged{0};
     if (hadEntries && logged.fetch_add(1) < 8) {
         Log("Screen particles: forgot the listed screen-particle models (%s).", reason);
@@ -6658,7 +6465,7 @@ void NoteScreenPlacementOutcome(ScreenPlacementState state) {
 }
 
 void RefreshScreenParticlesForCamera(const Transform& predicted) {
-    if (g_screenParticleMode.load(std::memory_order_relaxed) != 3 || !SourceHandsActive()) {
+    if (!g_screenParticleCorrection.load(std::memory_order_relaxed) || !SourceHandsActive()) {
         return;
     }
     LARGE_INTEGER frequency{};
@@ -6701,28 +6508,20 @@ void RefreshScreenParticlesForCamera(const Transform& predicted) {
     ReleaseSRWLockExclusive(&g_screenPlacementLock);
 }
 
-// Ctrl+Alt+F10 cycles ScreenParticleCorrection: off, model matrix, emitter
-// pose after the flush, emitter pose at placement.
-void CycleScreenParticleMode() {
+// Ctrl+Alt+F10 toggles ScreenParticleCorrection.
+void ToggleScreenParticleCorrection() {
     if (!g_screenParticleHookInstalled) {
         PlayToggleCue(ToggleCue::Unavailable);
         return;
     }
-    const int next = (g_screenParticleMode.load(std::memory_order_relaxed) + 1) % 4;
-    g_screenParticleMode.store(next, std::memory_order_relaxed);
-    if (next == 0) {
-        PlayToggleCue(ToggleCue::Off);
-    } else {
-        PlayProfileCue(next);
-    }
-    static const char* const kNames[] = {"off", "model matrix (+0x20)",
-                                         "emitter pose after the flush",
-                                         "emitter pose at placement"};
-    Log("Ctrl+Alt+F10: screen-particle correction %s.", kNames[next]);
+    const bool next = !g_screenParticleCorrection.load(std::memory_order_relaxed);
+    g_screenParticleCorrection.store(next, std::memory_order_relaxed);
+    PlayToggleCue(next ? ToggleCue::On : ToggleCue::Off);
+    Log("Ctrl+Alt+F10: screen-particle correction %s.", next ? "on" : "off");
 }
 
 bool InstallScreenParticleHook() {
-    if (g_screenParticleMode.load(std::memory_order_relaxed) == 0 ||
+    if (!g_screenParticleCorrection.load(std::memory_order_relaxed) ||
         g_d2Build == D2_BUILD_UNKNOWN) {
         return false;
     }
@@ -6730,7 +6529,7 @@ bool InstallScreenParticleHook() {
     if (!InstallBuildHook(D2A_Particle_system_update_227190,
                           reinterpret_cast<const void*>(&HookParticleUpdate), &original,
                           "screen-particle update")) {
-        g_screenParticleMode.store(0, std::memory_order_relaxed);
+        g_screenParticleCorrection.store(false, std::memory_order_relaxed);
         return false;
     }
     g_originalParticleUpdate = reinterpret_cast<ParticleUpdateFn>(original);
@@ -6759,10 +6558,6 @@ void ProcessSourceLevelTracks(void* world, const PresentationContext& context,
 
     ++g_sourceFlushSerial;
     RegisterSourceDirtyModels(view, dirty, worldActive, handsActive);
-    if (handsActive && (g_screenParticleMode.load(std::memory_order_relaxed) == 1 ||
-                        g_screenParticleMode.load(std::memory_order_relaxed) == 2)) {
-        RegisterScreenParticleModels(view);
-    }
     std::uint64_t writes = 0;
     std::uint64_t active = 0;
     std::uint64_t activeParts = 0;
@@ -6783,14 +6578,7 @@ void ProcessSourceLevelTracks(void* world, const PresentationContext& context,
             ++g_sourceCounters.deadTracks;
             continue;
         }
-        if (track.screenParticle &&
-            (!ScreenParticleSeenRecently(track.model) ||
-             track.screenMode != g_screenParticleMode.load(std::memory_order_relaxed))) {
-            // The particle system stopped or the model went back to the pool.
-            RestoreAndDropSourceTrack(track, true);
-            continue;
-        }
-        if (!track.screenParticle && SourceModelIsFirstPerson(track.model) != track.hands) {
+        if (SourceModelIsFirstPerson(track.model) != track.hands) {
             // Switched between first-person and world rendering.
             RestoreAndDropSourceTrack(track, true);
             ++g_sourceCounters.ineligible;
@@ -6802,9 +6590,7 @@ void ProcessSourceLevelTracks(void* world, const PresentationContext& context,
         }
         // A lost dirty notification (overflow) is still caught by the
         // expected-matrix comparison in the update.
-        if (track.screenParticle && track.screenMode == 2) {
-            UpdateScreenParticlePoseTrack(track, writes);
-        } else if (track.hands) {
+        if (track.hands) {
             UpdateSourceHandsTrack(track, context, writes);
         } else {
             UpdateSourceTrack(track, context, writes);
@@ -15173,15 +14959,6 @@ bool PurgeFreedModels() {
         }
     }
     ReleaseSRWLockExclusive(&g_screenPlacementLock);
-    // Models the particle hook saw: RegisterScreenParticleModels reads them
-    // later in this flush.
-    AcquireSRWLockExclusive(&g_screenParticleLock);
-    for (ScreenParticleEntry& entry : g_screenParticles) {
-        if (entry.model != nullptr && freed(entry.model)) {
-            entry = ScreenParticleEntry{};
-        }
-    }
-    ReleaseSRWLockExclusive(&g_screenParticleLock);
     ForgetRenderWorldExportModels(g_freedModelsScratch);
     return worldFreed;
 }
@@ -15775,8 +15552,8 @@ constexpr FpsFixCvarDefinition kFpsFixCvars[] = {
     {"fpsfix_hands", "1", kCvarFlagBool, "FPSFix: first-person hands correction", 0, 1, false},
     {"fpsfix_blood", "0", kCvarFlagBool, "FPSFix: keep the camera blood effect on (Alt+F10)",
      0, 1, false},
-    {"fpsfix_screenParticles", "3", kCvarFlagInteger,
-     "FPSFix: screen-particle correction 0 off, 1 matrix, 2 pose, 3 placement", 0, 3, false},
+    {"fpsfix_screenParticles", "1", kCvarFlagBool,
+     "FPSFix: screen-particle correction (Ctrl+Alt+F10)", 0, 1, false},
     {"fpsfix_fps", "0", kCvarFlagInteger, "FPSFix: frames per second (read-only)", 0, 100000,
      true},
     {"fpsfix_poseMs", "0", kCvarFlagFloat, "FPSFix: plugin pose ms per frame (read-only)", 0,
@@ -15938,7 +15715,8 @@ LONG FpsFixRuntimeValue(FpsFixCvar which) {
         case FpsFixCvar::Hands:
             return g_firstPersonHandsRuntimeEnabled.load(std::memory_order_relaxed) ? 1 : 0;
         case FpsFixCvar::Blood: return g_forceBloodEffect.load(std::memory_order_relaxed) ? 1 : 0;
-        case FpsFixCvar::ScreenParticles: return g_screenParticleMode.load(std::memory_order_relaxed);
+        case FpsFixCvar::ScreenParticles:
+            return g_screenParticleCorrection.load(std::memory_order_relaxed) ? 1 : 0;
         default: return 0;
     }
 }
@@ -15965,8 +15743,7 @@ void ApplyFpsFixCvar(FpsFixCvar which, LONG value) {
             break;
         case FpsFixCvar::ScreenParticles:
             if (g_screenParticleHookInstalled) {
-                g_screenParticleMode.store(std::max<LONG>(0, std::min<LONG>(3, value)),
-                                           std::memory_order_relaxed);
+                g_screenParticleCorrection.store(on, std::memory_order_relaxed);
             }
             break;
         default:

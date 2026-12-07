@@ -103,7 +103,6 @@ void Reset() {
     g_sourceDirty.clear();
     g_sourcePending.fill(SourcePendingEntry{});
     g_screenPlacements.fill(ScreenParticlePlacement{});
-    g_screenParticles.fill(ScreenParticleEntry{});
     g_sourceFlushInProgress.store(false);
     // The previous test's worlds are treated as freed by the engine, which is
     // the only thing that makes a world unknown.
@@ -270,21 +269,6 @@ void TestParticleOfReplacedWorldIsNotWritten() {
     Check(before == after, "a particle of a replaced world is not written");
 }
 
-// Modes 1 and 2 hand an ordinary track over to the particle path.
-void TestParticleHandoverChecksRegistration() {
-    FreshWorlds();
-    Track(*g_worldA, g_model);
-    g_screenParticleMode.store(1);
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    g_screenParticles[0].model = g_model;
-    g_screenParticles[0].seenCounter = static_cast<std::uint64_t>(now.QuadPart);
-    Unregister(*g_worldA, 3);
-    FreeModel(g_model);
-    Check(RunGuarded(&StepFlushA), "handing over a freed model's track does not touch it");
-    g_screenParticleMode.store(3);
-}
-
 // Untracked, committed before, and no longer listed, but still mapped: only
 // the live list can tell.
 void TestUnlistedModelIsNotTracked() {
@@ -383,7 +367,6 @@ int main() {
     TestParticleFreedWithLevel();
     TestUnregisteredParticleIsNotWritten();
     TestParticleOfReplacedWorldIsNotWritten();
-    TestParticleHandoverChecksRegistration();
     TestUnlistedModelIsNotTracked();
     TestPlacementOfOldGenerationIsNotWritten();
     TestWorldChangeForgetsPlacements();
