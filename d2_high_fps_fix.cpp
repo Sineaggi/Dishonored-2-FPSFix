@@ -8041,10 +8041,12 @@ void UpdateAutoAbSchedule(const PresentationContext& context) {
 
 const void* g_lastCopySource = nullptr;
 void NoteHudPoseAtCopy(const Transform& rendered);
+void NoteHudRawAtCopy(const void* source);
 
 extern "C" void* __fastcall HookCopyView(void* destination, const void* source) {
     void* result = g_originalCopyView(destination, source);
     g_lastCopySource = source;
+    NoteHudRawAtCopy(source);
     const Transform rawCamera = ReadTransform(destination);
     NoteCameraCutCopyView(source, rawCamera);
     UpdateClockTimeScaleMonitor();
@@ -19368,6 +19370,11 @@ std::uint64_t g_hudCalls = 0;
 std::uint64_t g_hudApplied = 0;
 std::uint64_t g_hudCacheRebuilt = 0;
 std::uint64_t g_hudRestoreSkipped = 0;
+// Check that the view the copy reads holds the same pose bytes it had before
+// the first marker swap of the frame (the swap leaves nothing behind).
+bool g_hudRawCheckPending = false;
+std::uint64_t g_hudRawChecks = 0;
+std::uint64_t g_hudRawChanged = 0;
 LARGE_INTEGER g_hudLastLog{};
 
 std::uint64_t __fastcall HookInGameSlot28(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d,
@@ -19383,6 +19390,39 @@ std::uint64_t __fastcall HookInGameSlot28(std::uint64_t a, std::uint64_t b, std:
     const std::uint64_t result = g_originalInGameSlot28(a, b, c, d, e, f, g, h, i, j, k, l);
     t_hudNoTickStateUpdate = false;
     return result;
+}
+
+// The stored pose fields (origin, its duplicate, axis), compared bytewise:
+// a float round trip through Transform is not exact.
+struct ViewPoseBytes {
+    unsigned char origin[12];
+    unsigned char originDuplicate[12];
+    unsigned char axis[36];
+};
+ViewPoseBytes ReadViewPoseBytes(const void* view) {
+    const auto* bytes = static_cast<const unsigned char*>(view);
+    ViewPoseBytes pose{};
+    memcpy(pose.origin, bytes + kViewOriginOffset, sizeof(pose.origin));
+    memcpy(pose.originDuplicate, bytes + kViewOriginDuplicateOffset, sizeof(pose.originDuplicate));
+    memcpy(pose.axis, bytes + kViewAxisOffset, sizeof(pose.axis));
+    return pose;
+}
+
+ViewPoseBytes g_hudRawBytes{};
+
+void NoteHudRawAtCopy(const void* source) {
+    if (!g_hudRawCheckPending) {
+        return;
+    }
+    g_hudRawCheckPending = false;
+    ++g_hudRawChecks;
+    if (source == nullptr) {
+        return;
+    }
+    const ViewPoseBytes now = ReadViewPoseBytes(source);
+    if (memcmp(&now, &g_hudRawBytes, sizeof(now)) != 0) {
+        ++g_hudRawChanged;
+    }
 }
 
 bool HudPredictionOnNow() {
@@ -19448,8 +19488,12 @@ std::uint64_t __fastcall HookMarkerUpdate(std::uint64_t a, std::uint64_t b, std:
         return g_originalMarkerUpdate(a, b, c, d, e, f, g, h, i, j, k, l);
     }
     auto* stamp = reinterpret_cast<std::uint32_t*>(static_cast<unsigned char*>(view) + kViewProjectionStampOffset);
+    if (!g_hudRawCheckPending) {
+        g_hudRawBytes = ReadViewPoseBytes(view);
+        g_hudRawCheckPending = true;
+    }
     WriteTransform(view, predicted);
-    const Transform written = ReadTransform(view);  // as stored (float)
+    const ViewPoseBytes written = ReadViewPoseBytes(view);  // exactly as stored
     const std::uint32_t staleStamp = *stamp - 1;
     *stamp = staleStamp;
     const std::uint64_t result = g_originalMarkerUpdate(a, b, c, d, e, f, g, h, i, j, k, l);
@@ -19457,8 +19501,8 @@ std::uint64_t __fastcall HookMarkerUpdate(std::uint64_t a, std::uint64_t b, std:
     if (*stamp != staleStamp) {
         ++g_hudCacheRebuilt;  // the markers projected with the predicted pose
     }
-    const Transform after = ReadTransform(view);
-    if (PositionDistance(after, written) == 0.0 && RotationDistanceDegrees(after, written) == 0.0) {
+    const ViewPoseBytes after = ReadViewPoseBytes(view);
+    if (memcmp(&after, &written, sizeof(after)) == 0) {
         WriteTransform(view, raw);
     } else {
         ++g_hudRestoreSkipped;  // something wrote the view meanwhile: keep its write
@@ -19489,12 +19533,13 @@ void NoteHudPoseAtCopy(const Transform& rendered) {
     }
     g_hudLastLog = now;
     const auto mean = [](const HudPoseStats& s, double sum) { return s.frames ? sum / s.frames : 0.0; };
-    Log("HudCameraPrediction: no-tick state updates %llu, marker calls %llu, applied %llu, cache rebuilt %llu, restore skipped %llu; "
+    Log("HudCameraPrediction: no-tick state updates %llu, marker calls %llu, applied %llu, cache rebuilt %llu, restore skipped %llu, view pose changed at copy %llu of %llu; "
         "HUD pose vs rendered camera, raw (off) frames %llu mean %.4f max %.4f deg mean %.4f units, "
         "predicted (on) frames %llu mean %.4f max %.4f deg mean %.4f units.",
         static_cast<unsigned long long>(g_hudNoTickSlotCalls),
         static_cast<unsigned long long>(g_hudCalls), static_cast<unsigned long long>(g_hudApplied),
         static_cast<unsigned long long>(g_hudCacheRebuilt), static_cast<unsigned long long>(g_hudRestoreSkipped),
+        static_cast<unsigned long long>(g_hudRawChanged), static_cast<unsigned long long>(g_hudRawChecks),
         static_cast<unsigned long long>(g_hudStats[0].frames), mean(g_hudStats[0], g_hudStats[0].sumAngle),
         g_hudStats[0].maxAngle, mean(g_hudStats[0], g_hudStats[0].sumDistance),
         static_cast<unsigned long long>(g_hudStats[1].frames), mean(g_hudStats[1], g_hudStats[1].sumAngle),
