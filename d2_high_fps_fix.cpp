@@ -10782,7 +10782,7 @@ struct D2RWDrawOwner {
     std::uint32_t flushSerial;    // newest flush serial when the draw was recorded
     std::uint32_t viewSerial;     // kind 1: main-view serial its matrices were built for, else 0
     std::uint32_t entry;          // kind 2: draw entry index (model+0x228 table)
-    std::uint32_t firstInstance;  // kind 2: instanceBufferIndex position of instance 0 (u16 item+4 + list base)
+    std::uint32_t firstInstance;  // kind 2: GPU instance-buffer position of instance 0 (instanceBase, 0 in practice, + draw.firstIndex)
     std::uint32_t instanceCount;  // kind 2
     // Version 2 (D2RW_CurrentDrawOwnerEx): kind 2's static-world instance ids,
     // instanceIds[0 .. instanceCount), u32 each: the CPU list 0x2A1BE0 copied
@@ -11507,8 +11507,13 @@ extern "C" void __fastcall SetShadowStaticOwner(const unsigned char* frame, cons
                               reinterpret_cast<const unsigned char*>(g_executableBase), tlsRva));
         const auto* ids = list != nullptr ? ReadAt<const std::uint32_t*>(list, 0) : nullptr;
         const std::uint32_t idCount = list != nullptr ? ReadAt<std::uint32_t>(list, 8) & 0xFFFFFF : 0;
-        if (ids != nullptr && owner.firstInstance + owner.instanceCount <= idCount) {
-            owner.instanceIds = ids + owner.firstInstance;
+        // The CPU id list index is draw.firstIndex (first) alone. firstInstance
+        // (= instanceBase + first) is the GPU-buffer position the shader reads
+        // (rp_instanceBufferOffset); instanceBase is [model+0x178], which the
+        // recorders zero before Map, so the two agree today (re-corpus
+        // notes/fpsfix-requests.md item 2).
+        if (ids != nullptr && end >= first && first + owner.instanceCount <= idCount) {
+            owner.instanceIds = ids + first;
         } else {
             g_shadowOwnerNoIds.fetch_add(1, std::memory_order_relaxed);
         }
