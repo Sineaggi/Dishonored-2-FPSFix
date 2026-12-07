@@ -27,8 +27,7 @@ Dishonored 2 version 1.77.9.0:
 The Steam executable reports the same version but is a separate, newer
 compile: every code and global-data address differs and several hooked
 functions begin with different instructions, while the engine data structures
-the patch reads are unchanged. The unsupported `ShadowTransforms` prototype is
-not mapped for Steam and is disabled there.
+the patch reads are unchanged.
 
 The SHA-256 is an identity diagnostic rather than a hard allowlist. Before
 installing any hook, the ASI verifies that the host is a PE32+ x64
@@ -61,7 +60,7 @@ Camera prediction, FPS unlocking, mouse stabilization, first-person root correct
 Two areas are deliberately unsupported:
 
 - Simulated cloth, including the cinematic hoodie/garment case, still advances at the native simulation cadence.
-- `ShadowTransforms` must remain `0`. The investigated shadow boundary was rejected because it could crash during transitions or cause caster flicker.
+- Shadow casters use the game's own committed matrices; there is no separate shadow interpolation.
 
 ## Build
 
@@ -172,24 +171,16 @@ Edit `d2-high-fps-fix.ini` while the game is closed.
 
 Camera prediction and the enabled first-person root correction are **on by default**; no key press is needed. Press **F10** in game only for an A/B comparison: it turns them off, and pressing it again turns them back on. **Ctrl+Shift+F10** switches camera rotation between the real-time and simulation-time rules for an A/B comparison of turning. Neither key changes the FPS limit or the separate interpolation options.
 
-For development performance comparisons, set
-`Diagnostics/InterpolationABProbe=1`. The in-session controls are:
+For comparisons of the interpolation layers:
 
-- **Ctrl+F11** starts or stops a clean measurement segment. Stop it while
-  travelling between test locations so those frames are excluded.
 - **F11** toggles all configured world, skeletal, and cinematic interpolation
-  layers. If a segment is active, the old mode is summarized and a new segment
-  starts automatically.
+  layers.
 - **Alt+F11** cycles through **All**, **Transforms only**, **Skeletons only**,
-  and **Off**. This is the preferred control for isolating the two expensive
-  interpolation families in one game session.
-- **Shift+F11** toggles only first-person root stabilization so the shared
-  renderer-model hook can be measured independently.
+  and **Off**.
+- **Shift+F11** toggles only first-person root stabilization.
 
-Every segment discards its first two seconds as warm-up and writes its mode,
-presentation-serial range, average FPS, frame-time percentiles, simulation-tick
-cadence, and interpolation work counters to `d2-high-fps-fix.log`. These keys do
-not change camera prediction, mouse stabilization, or the FPS unlock.
+These keys do not change camera prediction, mouse stabilization, or the FPS
+unlock.
 
 ### Interpolation settings
 
@@ -201,43 +192,11 @@ The following validated layers are enabled by default and can be disabled indepe
 - `CinematicTransforms=1`
 - `CinematicSkeletons=1`
 
-The supplied configuration enables all five together for the complete validated presentation path. Unsupported models, invalid layouts, discontinuities, teleports, identity changes, and missing history snap to the current native state instead of being blended.
+The supplied configuration enables all five together for the complete validated presentation path. Every layer presents one 120 Hz tick behind: it blends the last two game states and never extrapolates past the newest one, so objects cannot overshoot when they stop or turn. The added delay is at most one tick (8.3 ms) and tracks the actual lead of the frame over the newest state. Camera rotation is the exception: it follows the real time since the last mouse-look update, so turning does not take the extra tick. Unsupported models, invalid layouts, discontinuities, teleports, identity changes, and missing history snap to the current native state instead of being blended.
 
 `FirstPersonSkeletons` also covers first-person models that move relative to the camera, such as the held weapon following the animated hand. Their motion relative to the camera is interpolated at the same presentation time as the hand animation and placed under the smoothed camera. Without this, a weapon steps at the simulation rate, which is most visible while time is slowed, for example in the power wheel. Models fixed to the camera keep the plain `StabilizeFirstPersonHands` correction.
 
-`AdaptivePerformanceGate=1` monitors presentation cadence through the fixed
-120 Hz simulation clock. When full interpolation cannot retain useful native-
-rate headroom, it disables skeletal interpolation first and keeps the cheaper
-transform layer active when practical. If transforms alone remain below the
-guard, it disables them too. Recovery uses the recently measured cost of each
-layer and requires sustained headroom. If the active reduced profile becomes
-materially faster than the scene in which that cost was learned, the gate makes
-one controlled re-probe and relearns the local cost if it fails. This prevents
-a stale expensive-scene estimate as well as a simple on/off cycle around 120
-FPS. Selecting a profile manually with F11 or Alt+F11 suspends the adaptive gate
-until the next launch. This controller is enabled by default. Set
-`AdaptivePerformanceGate=0` to keep every individually enabled interpolation
-layer active continuously, regardless of measured performance.
-
-`FullInterpolationInCutscenes=1` (the default) exempts cutscenes from the
-adaptive gate. While the game's own cinematic state is active, such as during
-vehicle rides, every enabled interpolation layer stays on even if the frame
-rate drops, and those frames are not used for the gate's measurements. When
-the cutscene ends, the gate returns to the mode it had chosen for gameplay.
-The plugin reads the engine's game-logic state stack for this and logs each
-state change and cutscene start/end. Set it to `0` to let the adaptive gate
-manage cutscenes like gameplay.
-
-`FullInterpolationInSlowMotion=1` (the default) does the same while the game
-slows time, such as during kill cams, executions, and slowed-time powers. Slow
-motion makes the game run fewer, longer simulation ticks, so new states arrive
-less often than frames, at any frame rate. That is what the interpolation
-layers smooth, but below about 130 FPS the adaptive gate would otherwise have
-turned them off. The plugin reads the slow-down factor directly from the engine
-clock, which slows two of its timers together, and logs each detected period.
-Set it to `0` to let the adaptive gate manage slow motion like normal play.
-
-Two slow-motion adjustments apply regardless of that setting. Every layer, the
+Two slow-motion adjustments apply. Every layer, the
 camera included, accepts the longer gap between simulation samples instead of
 treating it as a stall. Ownerless skinned character models, such as some that
 appear in takedowns, are also interpolated while time is slowed. Outside slow
@@ -246,14 +205,11 @@ joints.
 
 Leave these settings unchanged:
 
-- `ShadowTransforms=0` — required; the prototype is not safe for normal use.
 - `Telemetry=0` — normal play does not need the development telemetry block.
 
 `TimeScaleLog=1` logs the engine clock's time scales whenever they change and
 summarizes each detected slow-motion period, a few lines per event. Set it to
 `0` to omit these lines.
-
-For ordinary play, keep `InterpolationABProbe=0`.
 
 ## Uninstall
 

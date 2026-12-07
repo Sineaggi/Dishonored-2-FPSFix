@@ -19,7 +19,7 @@ renderer-view call and deep-copy target signatures, relevant vtable targets,
 and every enabled hook signature of that profile. A different-hash executable
 is accepted only if a profile's complete runtime layout still matches.
 Relocated or changed layouts fail closed and require a separately researched
-profile. ShadowTransforms is not available on the Steam build.
+profile.
 
 Choose an installation
 ----------------------
@@ -61,18 +61,12 @@ RealTimeTurnPrediction=1 keeps mouse turning even at frame rates that are not
 a multiple of 120, such as 90 or 144 FPS. Ctrl+Shift+F10 switches camera rotation
 between this rule and the previous simulation-time rule for an A/B comparison.
 
-The adaptive performance controller is enabled by default. It sheds skeletal
-interpolation first, then transform interpolation, when maintaining those
-layers would leave too little native-120-Hz headroom, and restores them after
-sustained recovery. Set AdaptivePerformanceGate=0 in d2-high-fps-fix.ini to
-keep every individually enabled interpolation layer active continuously.
-During cutscenes the controller keeps every enabled layer active and does not
-measure; set FullInterpolationInCutscenes=0 to let it manage cutscenes too.
-It does the same while the game slows time, such as during kill cams and
-slowed-time powers; set FullInterpolationInSlowMotion=0 to let it manage slow
-motion too. During slow motion every layer also accepts the longer gaps between
-simulation samples, and ownerless character models, such as some in takedowns,
-are interpolated as well.
+The interpolation layers present one 120 Hz tick behind: they blend the last
+two game states and never extrapolate, so objects cannot overshoot. The added
+delay is at most one tick (8.3 ms). Camera rotation stays current. During slow
+motion every layer accepts the longer gaps between simulation samples, and
+ownerless character models, such as some in takedowns, are interpolated as
+well.
 
 StabilizeMouseSensitivity=1 makes the turn per mouse count independent of the
 frame rate, above and below 120 FPS, and matches the unmodified game at its
@@ -88,8 +82,7 @@ temporary renderer-owned camera, model-matrix, and joint-palette data.
 Unsupported content snaps to the native state. Simulated cloth is not
 interpolated and may still look stepped in some cinematics.
 
-Keep ShadowTransforms=0. The experimental shadow path is not safe for normal
-use. Keep Telemetry=0 unless developing the patch.
+Keep Telemetry=0 unless developing the patch.
 
 Diagnostics
 -----------
