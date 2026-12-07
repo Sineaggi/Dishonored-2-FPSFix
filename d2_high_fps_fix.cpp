@@ -182,7 +182,6 @@ struct GameBuildLayout {
     std::uintptr_t frameLimiterCvarRva;
     std::uintptr_t copyViewRva;
     std::uintptr_t copyCallsiteRva;
-    HookSiteLayout renderModelGpuCopy;
     VtableLayout renderModelStaticVtable;
     VtableLayout skinnedModelVtable;
     HookSiteLayout skinnedPoseUpload;
@@ -254,12 +253,6 @@ constexpr GameBuildLayout kGogLayout = {
     0x288E8B0,
     0x64A90,
     0xA395A6,
-    {0x3ACD00, 19, {
-        0x48, 0x89, 0x5C, 0x24, 0x08,
-        0xF3, 0x0F, 0x11, 0x54, 0x24, 0x18,
-        0x57,
-        0x48, 0x81, 0xEC, 0xC0, 0x00, 0x00, 0x00,
-    }},
     {0x1E55208, {0x224400, 0x2243F0, 0x2243E0, 0x2DA6D0}},
     {0x1E55008, {0x224400, 0x2243F0, 0x2243E0, 0x2CF590}},
     {0x2D0C80, 17, {
@@ -330,12 +323,6 @@ constexpr GameBuildLayout kSteamLayout = {
     0x25B1E00,
     0x444C0,
     0x8AC8EF,
-    {0x319560, 16, {
-        0x48, 0x89, 0x5C, 0x24, 0x10,
-        0x48, 0x89, 0x6C, 0x24, 0x18,
-        0x48, 0x89, 0x74, 0x24, 0x20,
-        0x57,
-    }},
     {0x1B0DD88, {0x1BD8A0, 0x1BE8C0, 0x1BDD40, 0x2681F0}},
     {0x1B0D628, {0x1BD8A0, 0x1BE8C0, 0x1BDD40, 0x25D690}},
     {0x25F930, 17, {
@@ -381,9 +368,7 @@ constexpr std::array<const GameBuildLayout*, 2> kKnownLayouts = {
 
 constexpr bool KnownLayoutHookLengthsAreValid() {
     for (const GameBuildLayout* layout : kKnownLayouts) {
-        if (layout->renderModelGpuCopy.length < kAbsoluteJumpLength ||
-            layout->renderModelGpuCopy.length > kMaximumHookLength ||
-            layout->skinnedPoseUpload.length < kAbsoluteJumpLength ||
+        if (layout->skinnedPoseUpload.length < kAbsoluteJumpLength ||
             layout->skinnedPoseUpload.length > kMaximumHookLength) {
             return false;
         }
@@ -409,7 +394,6 @@ constexpr std::size_t kRenderModelSize = 0x1CD0;
 constexpr std::size_t kRenderModelMatrixOffset = 0x20;
 constexpr std::size_t kRenderModelPreviousMatrixOffset = 0x60;
 constexpr std::size_t kRenderModelInverseMatrixOffset = 0xA0;
-constexpr std::size_t kRenderModelPreviousInverseMatrixOffset = 0xE0;
 constexpr std::size_t kRenderModelViewMatrixOffset = 0x120;
 constexpr std::size_t kRenderModelPreviousViewMatrixOffset = 0x160;
 constexpr std::size_t kRenderModelMvpMatrixOffset = 0x1A0;
@@ -468,13 +452,7 @@ constexpr double kNativeSimulationStep = 0.008333334;
 constexpr double kMaximumWorldStateInterval = 0.050;
 constexpr double kMaximumWorldPositionJump = 64.0;
 constexpr double kMaximumWorldRotationJumpDegrees = 90.0;
-constexpr std::size_t kWorldTransformCapacity = 8192;
-constexpr std::size_t kWorldTransformProbeLimit = 64;
 constexpr std::uint64_t kWorldTransformStaleFrames = 600;
-constexpr std::size_t kWorldTrackReportCapacity = 16;
-constexpr std::size_t kNonRigidTrackCapacity = 1024;
-constexpr std::size_t kNonRigidTrackProbeLimit = 32;
-constexpr std::size_t kNonRigidTrackReportCapacity = 8;
 constexpr std::size_t kShadowCorrectionCapacity = 4096;
 constexpr std::size_t kShadowCorrectionProbeLimit = 32;
 constexpr std::uint64_t kShadowCorrectionMaximumAge = 2;
@@ -495,7 +473,6 @@ HMODULE g_pluginModule = nullptr;
 std::uintptr_t g_executableBase = 0;
 void* g_relay = nullptr;
 std::array<void*, 2> g_shadowCasterBuildTrampolines{};
-void* g_renderModelGpuCopyTrampoline = nullptr;
 void* g_skinnedPoseUploadTrampoline = nullptr;
 bool g_mouseLookDeltaPatched = false;
 // The float the mouse-look stub fills each tick (n/120), for the
@@ -650,7 +627,6 @@ bool g_autoAbQuitWhenDone = false;
 bool g_sourceLevelTransforms = false;
 bool g_sourceLevelWrites = false;
 bool g_sourceLevelHands = false;
-bool g_renderModelGpuCopyHookSkipped = false;
 bool g_sourceLevelInstalled = false;
 // AutoContinueLoadScreen without SourceLevelTransforms: only the render-world
 // flush slot is hooked, and the hook does nothing but the load-screen check.
@@ -661,7 +637,6 @@ bool g_renderWorldExportEnabled = true;
 // counts once per second (for testing the export).
 bool g_renderWorldExportLog = false;
 bool g_shadowDrawTrace = false;  // [Diagnostics] ShadowDrawTrace: shadow draw callers
-std::atomic<bool> g_sourceLevelRuntimeEnabled{true};
 std::atomic<std::uint64_t> g_abSourceFlushTicks{0};
 std::atomic<std::uint64_t> g_abSourceFlushOriginalTicks{0};
 std::atomic<std::uint64_t> g_abSourceWrites{0};
@@ -669,27 +644,21 @@ bool SourceLevelWritesSelected();
 void LogWindMaterials();
 void ReadTestLoadSettings();
 bool SourceHandsSelected();
-void ObserveSourceLevelRendererCall();
 bool g_logTimeScale = false;
 std::atomic<bool> g_adaptiveInterpolationManualOverride{false};
 std::atomic<int> g_unlockState{0};
 // 0 = not resolved yet, 1 = engine limiter in use, 2 = unavailable.
 std::atomic<int> g_frameLimiterState{0};
 std::atomic<int> g_mouseStabilizationState{0};
-std::atomic<int> g_firstPersonRenderState{0};
 std::atomic<int> g_worldTransformRenderState{0};
 std::atomic<std::uint64_t> g_worldTransformAdjustedCount{0};
-std::atomic<std::uint64_t> g_worldTransformCapacityMissCount{0};
 std::atomic<std::uint64_t> g_shadowMatrixCalls{0};
-std::atomic<std::uint64_t> g_shadowCorrectionPublications{0};
 std::atomic<std::uint64_t> g_shadowMatrixDirectMatches{0};
 std::atomic<std::uint64_t> g_shadowMatrixContentMatches{0};
 std::atomic<std::uint64_t> g_shadowMatrixAmbiguousMatches{0};
 std::atomic<std::uint64_t> g_shadowMatrixAdjusted{0};
 std::atomic<std::uint64_t> g_shadowMatrixCacheMisses{0};
 std::atomic<std::uint64_t> g_shadowMatrixUnreadable{0};
-std::atomic<std::uint64_t> g_shadowCorrectionPointerCapacityMisses{0};
-std::atomic<std::uint64_t> g_shadowCorrectionContentCapacityMisses{0};
 std::atomic<std::uint64_t> g_shadowCasterProxyCalls{0};
 std::atomic<std::uint64_t> g_shadowCasterProxyLists{0};
 std::atomic<std::uint64_t> g_shadowCasterProxyCapacityMisses{0};
@@ -743,7 +712,6 @@ struct ObservedWorldVtable {
 
 WorldTransformDiagnostics g_worldDiagnostics;
 std::array<ObservedWorldVtable, 8> g_observedWorldVtables{};
-std::atomic<std::uint64_t> g_nextWorldDiagnosticsSerial{600};
 
 struct SharedTelemetry {
     volatile LONG64 sequence;
@@ -767,8 +735,6 @@ double g_lastAlpha = std::numeric_limits<double>::quiet_NaN();
 using CopyViewFn = void*(__fastcall*)(void*, const void*);
 CopyViewFn g_originalCopyView = nullptr;
 
-using RenderModelGpuCopyFn = void(__fastcall*)(void*, void*, float, void*);
-RenderModelGpuCopyFn g_originalRenderModelGpuCopy = nullptr;
 
 using ShadowCasterBuildFnA = unsigned char(__fastcall*)(
     void*, void*, std::uint64_t*, float*, void*, float);
@@ -883,57 +849,6 @@ bool RuntimeTransformInterpolationEnabled();
 bool RuntimeSkeletalInterpolationEnabled();
 bool RuntimeFirstPersonHandsEnabled();
 
-struct WorldTransformTrack {
-    const void* renderModel = nullptr;
-    const void* owner = nullptr;
-    const void* modelAsset = nullptr;
-    std::uintptr_t vtable = 0;
-    double previousTime = 0.0;
-    double currentTime = 0.0;
-    Matrix4 previous{};
-    Matrix4 current{};
-    Matrix4 previousPresented{};
-    Matrix4 lastPresented{};
-    std::uint64_t lastSeenSerial = 0;
-    std::uint64_t lastPresentedSerial = 0;
-    std::uint64_t diagnosticId = 0;
-    std::uint64_t firstSeenSerial = 0;
-    std::uint64_t firstMotionSerial = 0;
-    std::uint64_t lastMotionSerial = 0;
-    std::uint64_t lastCorrectionSerial = 0;
-    std::uint64_t motionSamples = 0;
-    std::uint64_t correctionBuilds = 0;
-    std::uint64_t reportedMotionSamples = 0;
-    std::uint64_t reportedCorrectionBuilds = 0;
-    std::uint64_t discontinuities = 0;
-    std::uint64_t currentMatrixHash = 0;
-    bool hasPair = false;
-    bool hasLastPresented = false;
-    bool reflected = false;
-};
-
-struct NonRigidWorldTrack {
-    const void* renderModel = nullptr;
-    const void* owner = nullptr;
-    double simulationTime = 0.0;
-    Matrix4 current{};
-    std::uint64_t diagnosticId = 0;
-    std::uint64_t firstSeenSerial = 0;
-    std::uint64_t lastSeenSerial = 0;
-    std::uint64_t firstChangeSerial = 0;
-    std::uint64_t lastChangeSerial = 0;
-    std::uint64_t changes = 0;
-    std::uint64_t reportedChanges = 0;
-    bool currentRigid = false;
-    bool previousRigid = false;
-};
-
-SRWLOCK g_worldTransformLock = SRWLOCK_INIT;
-std::array<WorldTransformTrack, kWorldTransformCapacity> g_worldTransforms{};
-std::atomic<std::uint64_t> g_nextWorldTrackId{1};
-std::array<NonRigidWorldTrack, kNonRigidTrackCapacity> g_nonRigidWorldTracks{};
-std::atomic<std::uint64_t> g_nextNonRigidTrackId{1};
-std::atomic<std::uint64_t> g_nonRigidTrackCapacityMissCount{0};
 
 struct ShadowCorrectionEntry {
     const void* matrix = nullptr;
@@ -1445,10 +1360,6 @@ void LoadConfiguration() {
             "transforms-only, skeletons-only, and off; Shift+F11 toggles only "
             "first-person root stabilization. Camera prediction, mouse "
             "stabilization, and the FPS unlock remain unchanged.");
-        if (g_sourceLevelWrites) {
-            Log("A/B control: Ctrl+Shift+F11 switches world transforms between "
-                "the source-level (render-world flush) and per-draw methods.");
-        }
         if (g_enableAdaptiveInterpolation) {
             Log("Adaptive interpolation is suspended while "
                 "InterpolationABProbe=1 so benchmark profiles remain fixed.");
@@ -1767,9 +1678,7 @@ bool ValidateHookSignatures(const ExecutableImageLayout& image) {
         g_interpolateCinematicSkeletons;
 
     if (rendererModelFeatures) {
-        if (!ValidateHookSite(image, g_layout->renderModelGpuCopy,
-                              "renderer model GPU-copy hook") ||
-            !ValidateVtable(image, g_layout->renderModelStaticVtable,
+        if (!ValidateVtable(image, g_layout->renderModelStaticVtable,
                             "static render-model vtable") ||
             !ValidateVtable(image, g_layout->skinnedModelVtable,
                             "skinned render-model vtable")) {
@@ -1947,7 +1856,7 @@ bool VerifyExecutableLayout() {
         g_sourceLevelWrites = false;
         g_sourceLevelHands = false;
         Log("SourceLevelTransforms is not supported on the %s executable; the "
-            "source-level layer was disabled and the per-draw path is used.",
+            "source-level layer was disabled, so world transforms are not interpolated.",
             selected->name);
     }
 
@@ -2362,54 +2271,6 @@ void WriteMatrix(unsigned char* object, std::size_t offset, const Matrix4& matri
     memcpy(object + offset, &matrix, sizeof(matrix));
 }
 
-bool CorrectMatrixSet(unsigned char* object,
-                      std::size_t modelOffset, std::size_t inverseModelOffset,
-                      std::size_t modelViewOffset, std::size_t modelViewProjectionOffset,
-                      const Matrix4& delta, const Matrix4& inverseDelta) {
-    const Matrix4 model = ReadMatrix(object, modelOffset);
-    const Matrix4 inverseModel = ReadMatrix(object, inverseModelOffset);
-    const Matrix4 modelView = ReadMatrix(object, modelViewOffset);
-    const Matrix4 modelViewProjection = ReadMatrix(object, modelViewProjectionOffset);
-    if (!IsFinite(model) || !IsFinite(inverseModel) || !IsFinite(modelView) ||
-        !IsFinite(modelViewProjection)) {
-        return false;
-    }
-
-    const Matrix4 correctedModel = MultiplyMatrices4(delta, model);
-    const Matrix4 correctedInverseModel = MultiplyMatrices4(inverseModel, inverseDelta);
-    const Matrix4 modelToCorrectedModel = MultiplyMatrices4(inverseModel, correctedModel);
-    const Matrix4 correctedModelView = MultiplyMatrices4(modelView, modelToCorrectedModel);
-    const Matrix4 correctedModelViewProjection =
-        MultiplyMatrices4(modelViewProjection, modelToCorrectedModel);
-    if (!IsFinite(correctedModel) || !IsFinite(correctedInverseModel) ||
-        !IsFinite(correctedModelView) || !IsFinite(correctedModelViewProjection)) {
-        return false;
-    }
-
-    WriteMatrix(object, modelOffset, correctedModel);
-    WriteMatrix(object, inverseModelOffset, correctedInverseModel);
-    WriteMatrix(object, modelViewOffset, correctedModelView);
-    WriteMatrix(object, modelViewProjectionOffset, correctedModelViewProjection);
-    return true;
-}
-
-bool CorrectRenderModelClone(unsigned char* object, const RenderCorrectionState& state) {
-    return CorrectMatrixSet(object,
-                            kRenderModelMatrixOffset,
-                            kRenderModelInverseMatrixOffset,
-                            kRenderModelViewMatrixOffset,
-                            kRenderModelMvpMatrixOffset,
-                            state.currentDelta,
-                            state.currentInverseDelta) &&
-           CorrectMatrixSet(object,
-                            kRenderModelPreviousMatrixOffset,
-                            kRenderModelPreviousInverseMatrixOffset,
-                            kRenderModelPreviousViewMatrixOffset,
-                            kRenderModelPreviousMvpMatrixOffset,
-                            state.previousDelta,
-                            state.previousInverseDelta);
-}
-
 struct WorldMatrixCorrection {
     Matrix4 currentDelta{};
     Matrix4 currentInverseDelta{};
@@ -2737,14 +2598,6 @@ bool ValidateWorldTransformInterpolationMath() {
                                rejectedReflected);
 }
 
-std::size_t WorldTransformHash(const void* renderModel, const void* owner) {
-    std::uintptr_t value = reinterpret_cast<std::uintptr_t>(renderModel) >> 4;
-    value ^= (reinterpret_cast<std::uintptr_t>(owner) >> 4) +
-             static_cast<std::uintptr_t>(0x9E3779B97F4A7C15ULL) +
-             (value << 6) + (value >> 2);
-    return static_cast<std::size_t>(value) & (kWorldTransformCapacity - 1);
-}
-
 std::uint64_t MatrixContentHash(const Matrix4& matrix) {
     const auto* bytes = reinterpret_cast<const unsigned char*>(&matrix);
     std::uint64_t hash = 1469598103934665603ULL;
@@ -2769,131 +2622,6 @@ std::size_t ShadowMatrixContentHash(std::uint64_t matrixHash) {
     matrixHash ^= matrixHash >> 33;
     return static_cast<std::size_t>(matrixHash) &
            (kShadowCorrectionCapacity - 1);
-}
-
-bool MatrixElementsDiffer(const Matrix4& left, const Matrix4& right,
-                          float epsilon = 1.0e-4f) {
-    for (std::size_t index = 0; index < 16; ++index) {
-        if (std::abs(left.values[index] - right.values[index]) > epsilon) {
-            return true;
-        }
-    }
-    return false;
-}
-
-NonRigidWorldTrack* FindNonRigidWorldTrack(const void* renderModel,
-                                           const void* owner,
-                                           std::uint64_t presentationSerial,
-                                           bool create) {
-    static_assert((kNonRigidTrackCapacity & (kNonRigidTrackCapacity - 1)) == 0,
-                  "Non-rigid track capacity must be a power of two");
-    const std::size_t base =
-        WorldTransformHash(renderModel, owner) & (kNonRigidTrackCapacity - 1);
-    NonRigidWorldTrack* empty = nullptr;
-    NonRigidWorldTrack* stale = nullptr;
-    for (std::size_t probe = 0; probe < kNonRigidTrackProbeLimit; ++probe) {
-        NonRigidWorldTrack& entry =
-            g_nonRigidWorldTracks[(base + probe) & (kNonRigidTrackCapacity - 1)];
-        if (entry.renderModel == renderModel && entry.owner == owner) {
-            return &entry;
-        }
-        if (entry.renderModel == nullptr && empty == nullptr) {
-            empty = &entry;
-        } else if (entry.renderModel != nullptr && stale == nullptr &&
-                   entry.lastSeenSerial + kWorldTransformStaleFrames <
-                       presentationSerial) {
-            stale = &entry;
-        }
-    }
-    if (!create) {
-        return nullptr;
-    }
-    NonRigidWorldTrack* result = empty != nullptr ? empty : stale;
-    if (result == nullptr) {
-        g_nonRigidTrackCapacityMissCount.fetch_add(1, std::memory_order_relaxed);
-        return nullptr;
-    }
-    *result = {};
-    result->renderModel = renderModel;
-    result->owner = owner;
-    result->diagnosticId =
-        g_nextNonRigidTrackId.fetch_add(1, std::memory_order_relaxed);
-    result->firstSeenSerial = presentationSerial;
-    return result;
-}
-
-void RecordNonRigidWorldModel(const void* renderModel, const void* owner,
-                              const PresentationContext& context,
-                              const Matrix4& current, bool currentRigid,
-                              bool previousRigid) {
-    AcquireSRWLockExclusive(&g_worldTransformLock);
-    NonRigidWorldTrack* track =
-        FindNonRigidWorldTrack(renderModel, owner, context.serial, false);
-    if (track == nullptr) {
-        track = FindNonRigidWorldTrack(renderModel, owner, context.serial, true);
-        if (track != nullptr) {
-            track->simulationTime = context.simulationTime;
-            track->current = current;
-        }
-    } else if (context.simulationTime > track->simulationTime + kTimeEpsilon) {
-        if (MatrixElementsDiffer(track->current, current)) {
-            if (track->changes == 0) {
-                track->firstChangeSerial = context.serial;
-            }
-            track->lastChangeSerial = context.serial;
-            ++track->changes;
-        }
-        track->simulationTime = context.simulationTime;
-        track->current = current;
-    } else if (context.simulationTime < track->simulationTime - kTimeEpsilon) {
-        track->simulationTime = context.simulationTime;
-        track->current = current;
-    }
-    if (track != nullptr) {
-        track->lastSeenSerial = context.serial;
-        track->currentRigid = currentRigid;
-        track->previousRigid = previousRigid;
-    }
-    ReleaseSRWLockExclusive(&g_worldTransformLock);
-}
-
-WorldTransformTrack* FindWorldTransformTrack(const void* renderModel, const void* owner,
-                                             std::uint64_t presentationSerial,
-                                             bool create) {
-    static_assert((kWorldTransformCapacity & (kWorldTransformCapacity - 1)) == 0,
-                  "World transform capacity must be a power of two");
-    const std::size_t base = WorldTransformHash(renderModel, owner);
-    WorldTransformTrack* empty = nullptr;
-    WorldTransformTrack* stale = nullptr;
-    for (std::size_t probe = 0; probe < kWorldTransformProbeLimit; ++probe) {
-        WorldTransformTrack& entry =
-            g_worldTransforms[(base + probe) & (kWorldTransformCapacity - 1)];
-        if (entry.renderModel == renderModel && entry.owner == owner) {
-            return &entry;
-        }
-        if (entry.renderModel == nullptr && empty == nullptr) {
-            empty = &entry;
-        } else if (entry.renderModel != nullptr && stale == nullptr &&
-                   entry.lastSeenSerial + kWorldTransformStaleFrames <
-                       presentationSerial) {
-            stale = &entry;
-        }
-    }
-    if (!create) {
-        return nullptr;
-    }
-    WorldTransformTrack* result = empty != nullptr ? empty : stale;
-    if (result == nullptr) {
-        g_worldTransformCapacityMissCount.fetch_add(1, std::memory_order_relaxed);
-        return nullptr;
-    }
-    *result = {};
-    result->renderModel = renderModel;
-    result->owner = owner;
-    result->diagnosticId =
-        g_nextWorldTrackId.fetch_add(1, std::memory_order_relaxed);
-    result->firstSeenSerial = presentationSerial;
-    return result;
 }
 
 // Ownerless exact-skinned models are limited to small cinematic controls,
@@ -3009,281 +2737,6 @@ bool IsEligibleWorldRenderModel(const void* renderModel, const void*& owner,
     return true;
 }
 
-bool BuildWorldTransformCorrection(const void* renderModel,
-                                   const PresentationContext& context,
-                                   WorldMatrixCorrection& correction) {
-    const void* owner = nullptr;
-    const void* modelAsset = nullptr;
-    std::uintptr_t vtable = 0;
-    bool cinematic = false;
-    if (!context.valid ||
-        !IsEligibleWorldRenderModel(renderModel, owner, vtable, modelAsset,
-                                    cinematic)) {
-        return false;
-    }
-    const auto* bytes = static_cast<const unsigned char*>(renderModel);
-    const Matrix4 rawCurrent = ReadMatrix(bytes, kRenderModelMatrixOffset);
-    const Matrix4 rawPrevious = ReadMatrix(bytes, kRenderModelPreviousMatrixOffset);
-    Transform rawCurrentTransform{};
-    Transform rawPreviousTransform{};
-    const bool currentRigid = ReadRigidTransform(rawCurrent, rawCurrentTransform);
-    const bool previousRigid = ReadRigidTransform(rawPrevious, rawPreviousTransform);
-    double currentScale = 1.0;
-    double previousScale = 1.0;
-    bool currentReflected = false;
-    bool previousReflected = false;
-    const bool currentSupported = currentRigid ||
-        ReadWorldTransform(rawCurrent, rawCurrentTransform, currentScale,
-                           currentReflected);
-    const bool previousSupported = previousRigid ||
-        ReadWorldTransform(rawPrevious, rawPreviousTransform, previousScale,
-                           previousReflected);
-    if (!currentSupported || !previousSupported) {
-        g_worldDiagnostics.nonRigidRejected.fetch_add(1, std::memory_order_relaxed);
-        if (!currentSupported) {
-            g_worldDiagnostics.currentNonRigidRejected.fetch_add(
-                1, std::memory_order_relaxed);
-        }
-        if (!previousSupported) {
-            g_worldDiagnostics.previousNonRigidRejected.fetch_add(
-                1, std::memory_order_relaxed);
-        }
-        RecordNonRigidWorldModel(renderModel, owner, context, rawCurrent,
-                                 currentRigid, previousRigid);
-        return false;
-    }
-    if (currentReflected != previousReflected) {
-        g_worldDiagnostics.reflectionParityRejected.fetch_add(
-            1, std::memory_order_relaxed);
-        return false;
-    }
-    if (std::abs(currentScale - 1.0) > 1.0e-4 ||
-        std::abs(previousScale - 1.0) > 1.0e-4) {
-        g_worldDiagnostics.uniformScaled.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (currentReflected || previousReflected) {
-        g_worldDiagnostics.reflectedRigid.fetch_add(1, std::memory_order_relaxed);
-    }
-    g_worldDiagnostics.rigid.fetch_add(1, std::memory_order_relaxed);
-
-    AcquireSRWLockExclusive(&g_worldTransformLock);
-    WorldTransformTrack* track =
-        FindWorldTransformTrack(renderModel, owner, context.serial, false);
-    if (track == nullptr) {
-        track = FindWorldTransformTrack(renderModel, owner, context.serial, true);
-        if (track == nullptr) {
-            ReleaseSRWLockExclusive(&g_worldTransformLock);
-            return false;
-        }
-        track->currentTime = context.simulationTime;
-        track->current = rawCurrent;
-        track->currentMatrixHash = MatrixContentHash(rawCurrent);
-        track->reflected = currentReflected;
-        track->vtable = vtable;
-        track->modelAsset = modelAsset;
-        track->lastSeenSerial = context.serial;
-        g_worldDiagnostics.tracksCreated.fetch_add(1, std::memory_order_relaxed);
-        ReleaseSRWLockExclusive(&g_worldTransformLock);
-        return false;
-    }
-
-    if (track->vtable != vtable || track->modelAsset != modelAsset) {
-        const std::uint64_t diagnosticId =
-            g_nextWorldTrackId.fetch_add(1, std::memory_order_relaxed);
-        *track = {};
-        track->renderModel = renderModel;
-        track->owner = owner;
-        track->modelAsset = modelAsset;
-        track->vtable = vtable;
-        track->diagnosticId = diagnosticId;
-        track->firstSeenSerial = context.serial;
-        track->currentTime = context.simulationTime;
-        track->current = rawCurrent;
-        track->currentMatrixHash = MatrixContentHash(rawCurrent);
-        track->reflected = currentReflected;
-        track->lastSeenSerial = context.serial;
-        g_worldDiagnostics.tracksCreated.fetch_add(1,
-                                                   std::memory_order_relaxed);
-        ReleaseSRWLockExclusive(&g_worldTransformLock);
-        return false;
-    }
-
-    track->lastSeenSerial = context.serial;
-    const double maximumInterval = kMaximumWorldStateInterval * context.intervalScale;
-    if (context.simulationTime < track->currentTime - kTimeEpsilon ||
-        context.simulationTime - track->currentTime > maximumInterval) {
-        g_worldDiagnostics.discontinuityRejected.fetch_add(1,
-                                                           std::memory_order_relaxed);
-        const void* savedModel = track->renderModel;
-        const void* savedOwner = track->owner;
-        const void* savedModelAsset = track->modelAsset;
-        const std::uintptr_t savedVtable = track->vtable;
-        const std::uint64_t savedDiagnosticId = track->diagnosticId;
-        const std::uint64_t savedFirstSeenSerial = track->firstSeenSerial;
-        const std::uint64_t savedFirstMotionSerial = track->firstMotionSerial;
-        const std::uint64_t savedLastMotionSerial = track->lastMotionSerial;
-        const std::uint64_t savedLastCorrectionSerial =
-            track->lastCorrectionSerial;
-        const std::uint64_t savedMotionSamples = track->motionSamples;
-        const std::uint64_t savedCorrectionBuilds = track->correctionBuilds;
-        const std::uint64_t savedReportedMotionSamples =
-            track->reportedMotionSamples;
-        const std::uint64_t savedReportedCorrectionBuilds =
-            track->reportedCorrectionBuilds;
-        const std::uint64_t savedDiscontinuities = track->discontinuities + 1;
-        *track = {};
-        track->renderModel = savedModel;
-        track->owner = savedOwner;
-        track->modelAsset = savedModelAsset;
-        track->vtable = savedVtable;
-        track->diagnosticId = savedDiagnosticId;
-        track->firstSeenSerial = savedFirstSeenSerial;
-        track->firstMotionSerial = savedFirstMotionSerial;
-        track->lastMotionSerial = savedLastMotionSerial;
-        track->lastCorrectionSerial = savedLastCorrectionSerial;
-        track->motionSamples = savedMotionSamples;
-        track->correctionBuilds = savedCorrectionBuilds;
-        track->reportedMotionSamples = savedReportedMotionSamples;
-        track->reportedCorrectionBuilds = savedReportedCorrectionBuilds;
-        track->discontinuities = savedDiscontinuities;
-        track->currentTime = context.simulationTime;
-        track->current = rawCurrent;
-        track->currentMatrixHash = MatrixContentHash(rawCurrent);
-        track->reflected = currentReflected;
-        track->lastSeenSerial = context.serial;
-        ReleaseSRWLockExclusive(&g_worldTransformLock);
-        return false;
-    }
-
-    if (context.simulationTime > track->currentTime + kTimeEpsilon) {
-        const bool moved = WorldMatricesDiffer(track->current, rawCurrent);
-        track->previousTime = track->currentTime;
-        track->previous = track->current;
-        track->currentTime = context.simulationTime;
-        track->current = rawCurrent;
-        track->currentMatrixHash = MatrixContentHash(rawCurrent);
-        track->hasPair = true;
-        g_worldDiagnostics.samplePairs.fetch_add(1, std::memory_order_relaxed);
-        if (moved) {
-            g_worldDiagnostics.moving.fetch_add(1, std::memory_order_relaxed);
-            if (track->motionSamples == 0) {
-                track->firstMotionSerial = context.serial;
-            }
-            track->lastMotionSerial = context.serial;
-            ++track->motionSamples;
-            if (currentReflected) {
-                g_worldDiagnostics.reflectedMoving.fetch_add(
-                    1, std::memory_order_relaxed);
-            }
-        }
-    } else if (WorldMatricesDiffer(track->current, rawCurrent)) {
-        // More than one root transform for the same model and simulation time
-        // is ambiguous (for example a reused/transient renderer object).
-        track->current = rawCurrent;
-        track->currentMatrixHash = MatrixContentHash(rawCurrent);
-        track->hasPair = false;
-        track->hasLastPresented = false;
-        g_worldDiagnostics.sameTimeMutationRejected.fetch_add(
-            1, std::memory_order_relaxed);
-        ReleaseSRWLockExclusive(&g_worldTransformLock);
-        return false;
-    }
-
-    const double interval = track->currentTime - track->previousTime;
-    Transform previousTransform{};
-    Transform currentTransform{};
-    double trackedPreviousScale = 1.0;
-    double trackedCurrentScale = 1.0;
-    bool trackedPreviousReflected = false;
-    bool trackedCurrentReflected = false;
-    const bool trackedPreviousSupported =
-        ReadWorldTransform(track->previous, previousTransform,
-                           trackedPreviousScale, trackedPreviousReflected);
-    const bool trackedCurrentSupported =
-        ReadWorldTransform(track->current, currentTransform,
-                           trackedCurrentScale, trackedCurrentReflected);
-    const bool reflectionParityMismatch =
-        trackedPreviousSupported && trackedCurrentSupported &&
-        trackedPreviousReflected != trackedCurrentReflected;
-    const bool invalidPair = !track->hasPair || !(interval > kTimeEpsilon) ||
-                             interval > maximumInterval ||
-                             !trackedPreviousSupported ||
-                             !trackedCurrentSupported ||
-                             reflectionParityMismatch;
-    const bool excessiveJump =
-        !invalidPair &&
-        (PositionDistance(previousTransform, currentTransform) >
-             kMaximumWorldPositionJump ||
-         RotationDistanceDegrees(previousTransform, currentTransform) >
-             kMaximumWorldRotationJumpDegrees ||
-         trackedCurrentScale / trackedPreviousScale > 1.10 ||
-         trackedPreviousScale / trackedCurrentScale > 1.10);
-    if (invalidPair || excessiveJump) {
-        if (reflectionParityMismatch) {
-            g_worldDiagnostics.reflectionParityRejected.fetch_add(
-                1, std::memory_order_relaxed);
-        }
-        if (excessiveJump) {
-            g_worldDiagnostics.jumpRejected.fetch_add(1, std::memory_order_relaxed);
-        }
-        track->hasPair = false;
-        track->hasLastPresented = false;
-        ReleaseSRWLockExclusive(&g_worldTransformLock);
-        return false;
-    }
-
-    const double alpha =
-        PresentBehindAlpha(context.scaledTime - context.presentDelay, track->previousTime, track->currentTime);
-    Matrix4 target{};
-    if (!InterpolateWorldMatrices(track->previous, track->current, alpha,
-                                  target)) {
-        track->hasPair = false;
-        track->hasLastPresented = false;
-        g_worldDiagnostics.reflectionParityRejected.fetch_add(
-            1, std::memory_order_relaxed);
-        ReleaseSRWLockExclusive(&g_worldTransformLock);
-        return false;
-    }
-
-    if (track->lastPresentedSerial != context.serial) {
-        if (track->hasLastPresented &&
-            track->lastPresentedSerial + 1 == context.serial) {
-            track->previousPresented = track->lastPresented;
-        } else {
-            track->previousPresented = target;
-        }
-        track->lastPresented = target;
-        track->lastPresentedSerial = context.serial;
-        track->hasLastPresented = true;
-    }
-
-    correction.presentationSerial = context.serial;
-    const bool currentChanged = WorldMatricesDiffer(rawCurrent, target);
-    const bool previousChanged =
-        WorldMatricesDiffer(rawPrevious, track->previousPresented);
-    const bool valid =
-        BuildWorldCorrection(rawCurrent, target, correction.currentDelta,
-                             correction.currentInverseDelta) &&
-        BuildWorldCorrection(rawPrevious, track->previousPresented,
-                             correction.previousDelta,
-                             correction.previousInverseDelta);
-    const bool corrected = valid && (currentChanged || previousChanged);
-    if (corrected) {
-        track->lastCorrectionSerial = context.serial;
-        ++track->correctionBuilds;
-        if (track->reflected) {
-            g_worldDiagnostics.reflectedAdjusted.fetch_add(
-                1, std::memory_order_relaxed);
-        }
-        if (cinematic) {
-            g_worldDiagnostics.cinematicAdjusted.fetch_add(
-                1, std::memory_order_relaxed);
-        }
-    }
-    ReleaseSRWLockExclusive(&g_worldTransformLock);
-    return corrected;
-}
-
 // First-person models follow the camera, which the camera correction already
 // moves to its presentation pose. A model that also moves relative to the
 // camera, such as the held weapon following the animated hand, otherwise keeps
@@ -3323,7 +2776,6 @@ struct FirstPersonTransformDiagnostics {
 SRWLOCK g_firstPersonTrackLock = SRWLOCK_INIT;
 std::array<FirstPersonTrack, kFirstPersonTrackCapacity> g_firstPersonTracks{};
 FirstPersonTransformDiagnostics g_firstPersonTransformDiagnostics;
-std::atomic<int> g_firstPersonTransformRenderState{0};
 
 FirstPersonTrack* FindFirstPersonTrack(const void* renderModel, const void* owner,
                                        std::uint64_t serial) {
@@ -3481,30 +2933,6 @@ bool EvaluateFirstPersonAttachment(const void* renderModel, std::uintptr_t vtabl
     return true;
 }
 
-bool BuildFirstPersonCorrection(const void* renderModel, std::uintptr_t vtable,
-                                const RenderCorrectionState& camera,
-                                const PresentationContext& context,
-                                WorldMatrixCorrection& correction) {
-    const auto* bytes = static_cast<const unsigned char*>(renderModel);
-    const Matrix4 rawCurrent = ReadMatrix(bytes, kRenderModelMatrixOffset);
-    const Matrix4 rawPrevious = ReadMatrix(bytes, kRenderModelPreviousMatrixOffset);
-    Matrix4 presented{};
-    Matrix4 previousPresented{};
-    if (!EvaluateFirstPersonAttachment(renderModel, vtable, rawCurrent, camera, context,
-                                       presented, previousPresented)) {
-        return false;
-    }
-    correction.presentationSerial = context.serial;
-    if (!BuildWorldCorrection(rawCurrent, presented, correction.currentDelta,
-                              correction.currentInverseDelta) ||
-        !BuildWorldCorrection(rawPrevious, previousPresented, correction.previousDelta,
-                              correction.previousInverseDelta)) {
-        return false;
-    }
-    g_firstPersonTransformDiagnostics.adjusted.fetch_add(1, std::memory_order_relaxed);
-    return true;
-}
-
 ShadowCorrectionEntry* FindShadowCorrectionByPointer(const void* matrix,
                                                      std::uint64_t serial,
                                                      bool create) {
@@ -3532,79 +2960,6 @@ ShadowCorrectionEntry* FindShadowCorrectionByPointer(const void* matrix,
         }
     }
     return create ? stale : nullptr;
-}
-
-ShadowCorrectionEntry* FindShadowCorrectionByContent(
-    const void* matrix, std::uint64_t matrixHash, std::uint64_t serial,
-    bool create) {
-    const std::size_t base = ShadowMatrixContentHash(matrixHash);
-    ShadowCorrectionEntry* stale = nullptr;
-    for (std::size_t probe = 0; probe < kShadowCorrectionProbeLimit; ++probe) {
-        ShadowCorrectionEntry& entry =
-            g_shadowCorrectionsByContent[(base + probe) &
-                                         (kShadowCorrectionCapacity - 1)];
-        if (entry.matrix == matrix && entry.matrixHash == matrixHash) {
-            return &entry;
-        }
-        if (entry.matrix == nullptr) {
-            if (!create) {
-                return nullptr;
-            }
-            return &entry;
-        }
-        if (stale == nullptr &&
-            entry.presentationSerial + kWorldTransformStaleFrames < serial) {
-            stale = &entry;
-        }
-    }
-    return create ? stale : nullptr;
-}
-
-void PublishShadowCorrection(const void* renderModel,
-                             const WorldMatrixCorrection& correction) {
-    if (!RuntimeTransformInterpolationEnabled() ||
-        !g_interpolateShadowTransforms ||
-        renderModel == nullptr ||
-        correction.presentationSerial == 0) {
-        return;
-    }
-    const auto* matrix = static_cast<const unsigned char*>(renderModel) +
-                         kRenderModelMatrixOffset;
-    Matrix4 raw{};
-    memcpy(&raw, matrix, sizeof(raw));
-    const std::uint64_t matrixHash = MatrixContentHash(raw);
-
-    bool pointerPublished = false;
-    bool contentPublished = false;
-    AcquireSRWLockExclusive(&g_shadowCorrectionLock);
-    ShadowCorrectionEntry* pointerEntry = FindShadowCorrectionByPointer(
-        matrix, correction.presentationSerial, true);
-    ShadowCorrectionEntry* contentEntry = FindShadowCorrectionByContent(
-        matrix, matrixHash, correction.presentationSerial, true);
-    const ShadowCorrectionEntry value{
-        matrix, matrixHash, correction.currentDelta,
-        correction.presentationSerial};
-    if (pointerEntry != nullptr) {
-        *pointerEntry = value;
-        pointerPublished = true;
-    }
-    if (contentEntry != nullptr) {
-        *contentEntry = value;
-        contentPublished = true;
-    }
-    ReleaseSRWLockExclusive(&g_shadowCorrectionLock);
-
-    if (pointerPublished) {
-        g_shadowCorrectionPublications.fetch_add(1,
-                                                  std::memory_order_relaxed);
-    } else {
-        g_shadowCorrectionPointerCapacityMisses.fetch_add(
-            1, std::memory_order_relaxed);
-    }
-    if (!contentPublished) {
-        g_shadowCorrectionContentCapacityMisses.fetch_add(
-            1, std::memory_order_relaxed);
-    }
 }
 
 bool ReadShadowCorrection(const void* matrix, const Matrix4& raw,
@@ -3800,423 +3155,6 @@ extern "C" unsigned char __fastcall HookShadowCasterBuildB(
         maskIndex, maskContext);
     storage.active = false;
     return result;
-}
-
-struct WorldTrackReport {
-    const void* renderModel = nullptr;
-    const void* owner = nullptr;
-    const void* modelAsset = nullptr;
-    std::uintptr_t vtableRva = 0;
-    std::uint64_t diagnosticId = 0;
-    std::uint64_t firstSeenSerial = 0;
-    std::uint64_t firstMotionSerial = 0;
-    std::uint64_t lastMotionSerial = 0;
-    std::uint64_t lastCorrectionSerial = 0;
-    std::uint64_t motionDelta = 0;
-    std::uint64_t correctionDelta = 0;
-    std::uint64_t motionTotal = 0;
-    std::uint64_t correctionTotal = 0;
-    std::uint64_t discontinuities = 0;
-    Vec3 origin{};
-    bool reflected = false;
-};
-
-struct NonRigidTrackReport {
-    const void* renderModel = nullptr;
-    const void* owner = nullptr;
-    std::uint64_t diagnosticId = 0;
-    std::uint64_t firstSeenSerial = 0;
-    std::uint64_t firstChangeSerial = 0;
-    std::uint64_t lastChangeSerial = 0;
-    std::uint64_t changeDelta = 0;
-    std::uint64_t changeTotal = 0;
-    bool currentRigid = false;
-    bool previousRigid = false;
-    Matrix4 current{};
-};
-
-struct AffineMatrixMetrics {
-    double rowLength[3]{};
-    double maximumRowDot = 0.0;
-    double determinant = 0.0;
-    double bottomError = 0.0;
-};
-
-AffineMatrixMetrics MeasureAffineMatrix(const Matrix4& matrix) {
-    AffineMatrixMetrics metrics{};
-    const auto rowDot = [&](int left, int right) {
-        return static_cast<double>(matrix.values[left * 4]) *
-                   matrix.values[right * 4] +
-               static_cast<double>(matrix.values[left * 4 + 1]) *
-                   matrix.values[right * 4 + 1] +
-               static_cast<double>(matrix.values[left * 4 + 2]) *
-                   matrix.values[right * 4 + 2];
-    };
-    for (int row = 0; row < 3; ++row) {
-        metrics.rowLength[row] = std::sqrt(std::max(0.0, rowDot(row, row)));
-    }
-    metrics.maximumRowDot = std::max({std::abs(rowDot(0, 1)),
-                                      std::abs(rowDot(0, 2)),
-                                      std::abs(rowDot(1, 2))});
-    metrics.determinant =
-        matrix.values[0] * (matrix.values[5] * matrix.values[10] -
-                            matrix.values[6] * matrix.values[9]) -
-        matrix.values[1] * (matrix.values[4] * matrix.values[10] -
-                            matrix.values[6] * matrix.values[8]) +
-        matrix.values[2] * (matrix.values[4] * matrix.values[9] -
-                            matrix.values[5] * matrix.values[8]);
-    metrics.bottomError =
-        std::max({std::abs(static_cast<double>(matrix.values[12])),
-                  std::abs(static_cast<double>(matrix.values[13])),
-                  std::abs(static_cast<double>(matrix.values[14])),
-                  std::abs(static_cast<double>(matrix.values[15] - 1.0f))});
-    return metrics;
-}
-
-std::size_t CollectWorldTrackReports(
-    std::array<WorldTrackReport, kWorldTrackReportCapacity>& reports,
-    std::size_t& pendingCount) {
-    std::size_t reportCount = 0;
-    pendingCount = 0;
-    AcquireSRWLockExclusive(&g_worldTransformLock);
-    for (const WorldTransformTrack& track : g_worldTransforms) {
-        if (track.renderModel == nullptr) {
-            continue;
-        }
-        if (track.motionSamples != track.reportedMotionSamples ||
-            track.correctionBuilds != track.reportedCorrectionBuilds) {
-            ++pendingCount;
-        }
-    }
-
-    // Report moving-but-uncorrected tracks first, then reflected moving tracks,
-    // then all other activity. This keeps the vehicle diagnostic visible even
-    // in scenes with hundreds of animated models.
-    for (int pass = 0; pass < 3 && reportCount < reports.size(); ++pass) {
-        for (WorldTransformTrack& track : g_worldTransforms) {
-            if (track.renderModel == nullptr) {
-                continue;
-            }
-            const std::uint64_t motionDelta =
-                track.motionSamples - track.reportedMotionSamples;
-            const std::uint64_t correctionDelta =
-                track.correctionBuilds - track.reportedCorrectionBuilds;
-            if (motionDelta == 0 && correctionDelta == 0) {
-                continue;
-            }
-            const bool uncorrectedMotion = motionDelta != 0 && correctionDelta == 0;
-            const bool reflectedMotion = track.reflected && motionDelta != 0;
-            if ((pass == 0 && !uncorrectedMotion) ||
-                (pass == 1 && (uncorrectedMotion || !reflectedMotion)) ||
-                (pass == 2 && (uncorrectedMotion || reflectedMotion))) {
-                continue;
-            }
-
-            WorldTrackReport& report = reports[reportCount++];
-            report.renderModel = track.renderModel;
-            report.owner = track.owner;
-            report.modelAsset = track.modelAsset;
-            report.vtableRva = track.vtable >= g_executableBase ?
-                track.vtable - g_executableBase : track.vtable;
-            report.diagnosticId = track.diagnosticId;
-            report.firstSeenSerial = track.firstSeenSerial;
-            report.firstMotionSerial = track.firstMotionSerial;
-            report.lastMotionSerial = track.lastMotionSerial;
-            report.lastCorrectionSerial = track.lastCorrectionSerial;
-            report.motionDelta = motionDelta;
-            report.correctionDelta = correctionDelta;
-            report.motionTotal = track.motionSamples;
-            report.correctionTotal = track.correctionBuilds;
-            report.discontinuities = track.discontinuities;
-            report.origin = {track.current.values[3], track.current.values[7],
-                             track.current.values[11]};
-            report.reflected = track.reflected;
-            track.reportedMotionSamples = track.motionSamples;
-            track.reportedCorrectionBuilds = track.correctionBuilds;
-            if (reportCount == reports.size()) {
-                break;
-            }
-        }
-    }
-    ReleaseSRWLockExclusive(&g_worldTransformLock);
-    return reportCount;
-}
-
-std::size_t CollectNonRigidTrackReports(
-    std::array<NonRigidTrackReport, kNonRigidTrackReportCapacity>& reports,
-    std::size_t& pendingCount) {
-    std::size_t reportCount = 0;
-    pendingCount = 0;
-    AcquireSRWLockExclusive(&g_worldTransformLock);
-    for (NonRigidWorldTrack& track : g_nonRigidWorldTracks) {
-        if (track.renderModel == nullptr || track.changes == track.reportedChanges) {
-            continue;
-        }
-        ++pendingCount;
-        if (reportCount == reports.size()) {
-            continue;
-        }
-        NonRigidTrackReport& report = reports[reportCount++];
-        report.renderModel = track.renderModel;
-        report.owner = track.owner;
-        report.diagnosticId = track.diagnosticId;
-        report.firstSeenSerial = track.firstSeenSerial;
-        report.firstChangeSerial = track.firstChangeSerial;
-        report.lastChangeSerial = track.lastChangeSerial;
-        report.changeDelta = track.changes - track.reportedChanges;
-        report.changeTotal = track.changes;
-        report.currentRigid = track.currentRigid;
-        report.previousRigid = track.previousRigid;
-        report.current = track.current;
-        track.reportedChanges = track.changes;
-    }
-    ReleaseSRWLockExclusive(&g_worldTransformLock);
-    return reportCount;
-}
-
-void MaybeLogWorldTransformDiagnostics(const PresentationContext& context) {
-    if ((!g_interpolateWorldTransforms &&
-         !g_interpolateCinematicTransforms) || !context.valid) {
-        return;
-    }
-    std::uint64_t next = g_nextWorldDiagnosticsSerial.load(std::memory_order_relaxed);
-    if (context.serial < next ||
-        !g_nextWorldDiagnosticsSerial.compare_exchange_strong(
-            next, context.serial + 1200, std::memory_order_relaxed)) {
-        return;
-    }
-
-    char observed[384]{};
-    std::size_t offset = 0;
-    for (const ObservedWorldVtable& observation : g_observedWorldVtables) {
-        const std::uintptr_t rva = observation.rva.load(std::memory_order_relaxed);
-        const std::uint64_t count = observation.count.load(std::memory_order_relaxed);
-        if (rva == 0 || count == 0 || offset >= sizeof(observed)) {
-            continue;
-        }
-        const int written = sprintf_s(
-            observed + offset, sizeof(observed) - offset,
-            "%s0x%llX:%llu", offset == 0 ? "" : ",",
-            static_cast<unsigned long long>(rva),
-            static_cast<unsigned long long>(count));
-        if (written < 0) {
-            break;
-        }
-        offset += static_cast<std::size_t>(written);
-    }
-
-    LogVerbose("World diagnostics frame=%llu: candidates=%llu, exactStatic=%llu, "
-        "exactSkinned=%llu, "
-        "eligible=%llu, supported=%llu, uniformScaled=%llu, "
-        "reflected[supported=%llu moving=%llu adjusted=%llu], moving=%llu, "
-        "tracks=%llu, pairs=%llu, "
-        "adjusted=%llu(skinned=%llu), rejected[vtable=%llu depth=%llu owner=%llu "
-        "nonRigid=%llu(current=%llu previous=%llu) discontinuity=%llu "
-        "sameTime=%llu jump=%llu reflectionParity=%llu], capacityMiss=%llu "
-        "nonRigidCapacityMiss=%llu, "
-        "observedVtables=[%s].",
-        static_cast<unsigned long long>(context.serial),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.candidates.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.exactStaticType.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.exactSkinnedType.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.eligible.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.rigid.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.uniformScaled.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.reflectedRigid.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.reflectedMoving.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.reflectedAdjusted.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.moving.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.tracksCreated.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.samplePairs.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldTransformAdjustedCount.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.skinnedAdjusted.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.vtableRejected.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.depthHackRejected.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.ownerRejected.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.nonRigidRejected.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.currentNonRigidRejected.load(
-                std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.previousNonRigidRejected.load(
-                std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.discontinuityRejected.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.sameTimeMutationRejected.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.jumpRejected.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.reflectionParityRejected.load(
-                std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldTransformCapacityMissCount.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_nonRigidTrackCapacityMissCount.load(std::memory_order_relaxed)),
-        observed);
-
-    LogVerbose("World cinematic frame=%llu: eligible=%llu adjusted=%llu "
-        "slowMotionCharacters=%llu.",
-        static_cast<unsigned long long>(context.serial),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.cinematicEligible.load(
-                std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.cinematicAdjusted.load(
-                std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            g_worldDiagnostics.slowMotionCharacters.load(
-                std::memory_order_relaxed)));
-
-    const FirstPersonTransformDiagnostics& firstPerson =
-        g_firstPersonTransformDiagnostics;
-    LogVerbose("First-person transform frame=%llu: candidates=%llu tracks=%llu "
-        "moving=%llu adjusted=%llu rejected[discontinuity=%llu sameTime=%llu "
-        "jump=%llu] capacityMiss=%llu.",
-        static_cast<unsigned long long>(context.serial),
-        static_cast<unsigned long long>(
-            firstPerson.candidates.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            firstPerson.tracksCreated.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            firstPerson.moving.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            firstPerson.adjusted.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            firstPerson.discontinuityRejected.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            firstPerson.sameTimeMutationRejected.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            firstPerson.jumpRejected.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(
-            firstPerson.capacityMiss.load(std::memory_order_relaxed)));
-
-    if (g_interpolateShadowTransforms) {
-        Log("Shadow transform frame=%llu: calls=%llu published=%llu "
-            "matches[direct=%llu content=%llu ambiguous=%llu] adjusted=%llu "
-            "cacheMiss=%llu unreadable=%llu "
-            "proxy[calls=%llu lists=%llu capacityMiss=%llu] "
-            "capacityMiss[pointer=%llu content=%llu].",
-            static_cast<unsigned long long>(context.serial),
-            static_cast<unsigned long long>(
-                g_shadowMatrixCalls.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(
-                g_shadowCorrectionPublications.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(
-                g_shadowMatrixDirectMatches.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(
-                g_shadowMatrixContentMatches.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(
-                g_shadowMatrixAmbiguousMatches.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(
-                g_shadowMatrixAdjusted.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(
-                g_shadowMatrixCacheMisses.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(
-                g_shadowMatrixUnreadable.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(
-                g_shadowCasterProxyCalls.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(
-                g_shadowCasterProxyLists.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(
-                g_shadowCasterProxyCapacityMisses.load(
-                    std::memory_order_relaxed)),
-            static_cast<unsigned long long>(
-                g_shadowCorrectionPointerCapacityMisses.load(
-                    std::memory_order_relaxed)),
-            static_cast<unsigned long long>(
-                g_shadowCorrectionContentCapacityMisses.load(
-                    std::memory_order_relaxed)));
-    }
-
-    std::array<WorldTrackReport, kWorldTrackReportCapacity> reports{};
-    std::size_t pendingCount = 0;
-    const std::size_t reportCount = CollectWorldTrackReports(reports, pendingCount);
-    for (std::size_t index = 0; index < reportCount; ++index) {
-        const WorldTrackReport& report = reports[index];
-        Log("World track frame=%llu id=%llu model=%p owner=%p asset=%p "
-            "vtableRva=0x%llX "
-            "reflected=%u "
-            "delta[motion=%llu corrected=%llu] total[motion=%llu corrected=%llu] "
-            "serial[first=%llu firstMotion=%llu lastMotion=%llu "
-            "lastCorrection=%llu] discontinuities=%llu origin=(%.3f,%.3f,%.3f).",
-            static_cast<unsigned long long>(context.serial),
-            static_cast<unsigned long long>(report.diagnosticId),
-            report.renderModel, report.owner, report.modelAsset,
-            static_cast<unsigned long long>(report.vtableRva),
-            report.reflected ? 1U : 0U,
-            static_cast<unsigned long long>(report.motionDelta),
-            static_cast<unsigned long long>(report.correctionDelta),
-            static_cast<unsigned long long>(report.motionTotal),
-            static_cast<unsigned long long>(report.correctionTotal),
-            static_cast<unsigned long long>(report.firstSeenSerial),
-            static_cast<unsigned long long>(report.firstMotionSerial),
-            static_cast<unsigned long long>(report.lastMotionSerial),
-            static_cast<unsigned long long>(report.lastCorrectionSerial),
-            static_cast<unsigned long long>(report.discontinuities),
-            report.origin.x, report.origin.y, report.origin.z);
-    }
-    if (pendingCount > reportCount) {
-        Log("World track frame=%llu: reported %llu of %llu changed tracks; "
-            "remaining tracks carry forward to the next diagnostic window.",
-            static_cast<unsigned long long>(context.serial),
-            static_cast<unsigned long long>(reportCount),
-            static_cast<unsigned long long>(pendingCount));
-    }
-
-    std::array<NonRigidTrackReport, kNonRigidTrackReportCapacity>
-        nonRigidReports{};
-    std::size_t nonRigidPendingCount = 0;
-    const std::size_t nonRigidReportCount =
-        CollectNonRigidTrackReports(nonRigidReports, nonRigidPendingCount);
-    for (std::size_t index = 0; index < nonRigidReportCount; ++index) {
-        const NonRigidTrackReport& report = nonRigidReports[index];
-        const AffineMatrixMetrics metrics = MeasureAffineMatrix(report.current);
-        Log("Non-rigid world track frame=%llu id=%llu model=%p owner=%p "
-            "deltaChanges=%llu totalChanges=%llu rigid[current=%u previous=%u] "
-            "serial[first=%llu firstChange=%llu lastChange=%llu] "
-            "origin=(%.3f,%.3f,%.3f) rowLength=(%.5f,%.5f,%.5f) "
-            "maxRowDot=%.6f determinant=%.6f bottomError=%.6f.",
-            static_cast<unsigned long long>(context.serial),
-            static_cast<unsigned long long>(report.diagnosticId),
-            report.renderModel, report.owner,
-            static_cast<unsigned long long>(report.changeDelta),
-            static_cast<unsigned long long>(report.changeTotal),
-            report.currentRigid ? 1U : 0U, report.previousRigid ? 1U : 0U,
-            static_cast<unsigned long long>(report.firstSeenSerial),
-            static_cast<unsigned long long>(report.firstChangeSerial),
-            static_cast<unsigned long long>(report.lastChangeSerial),
-            static_cast<double>(report.current.values[3]),
-            static_cast<double>(report.current.values[7]),
-            static_cast<double>(report.current.values[11]),
-            metrics.rowLength[0], metrics.rowLength[1], metrics.rowLength[2],
-            metrics.maximumRowDot, metrics.determinant, metrics.bottomError);
-    }
-    if (nonRigidPendingCount > nonRigidReportCount) {
-        Log("Non-rigid world track frame=%llu: reported %llu of %llu changed "
-            "tracks; remaining tracks carry forward.",
-            static_cast<unsigned long long>(context.serial),
-            static_cast<unsigned long long>(nonRigidReportCount),
-            static_cast<unsigned long long>(nonRigidPendingCount));
-    }
 }
 
 // Change detection for joint palettes. Processes eight bytes per step (a
@@ -5644,40 +4582,10 @@ void MaybeLogSkeletalDiagnostics(const PresentationContext& context) {
     }
 }
 
-bool CorrectWorldRenderModelClone(unsigned char* object,
-                                  const WorldMatrixCorrection& correction) {
-    return CorrectMatrixSet(object,
-                            kRenderModelMatrixOffset,
-                            kRenderModelInverseMatrixOffset,
-                            kRenderModelViewMatrixOffset,
-                            kRenderModelMvpMatrixOffset,
-                            correction.currentDelta,
-                            correction.currentInverseDelta) &&
-           CorrectMatrixSet(object,
-                            kRenderModelPreviousMatrixOffset,
-                            kRenderModelPreviousInverseMatrixOffset,
-                            kRenderModelPreviousViewMatrixOffset,
-                            kRenderModelPreviousMvpMatrixOffset,
-                            correction.previousDelta,
-                            correction.previousInverseDelta);
-}
-
 std::uint64_t ReadPerformanceCounter() {
     LARGE_INTEGER counter{};
     QueryPerformanceCounter(&counter);
     return static_cast<std::uint64_t>(counter.QuadPart);
-}
-
-void CallOriginalRenderModelGpuCopy(void* state, void* renderContext,
-                                    float parameter, void* drawSurface) {
-    if (!g_enableInterpolationAbProbe) {
-        g_originalRenderModelGpuCopy(state, renderContext, parameter, drawSurface);
-        return;
-    }
-    const std::uint64_t start = ReadPerformanceCounter();
-    g_originalRenderModelGpuCopy(state, renderContext, parameter, drawSurface);
-    g_abRenderModelOriginalTicks.fetch_add(ReadPerformanceCounter() - start,
-                                           std::memory_order_relaxed);
 }
 
 std::uint64_t CallOriginalSkinnedPoseUpload(void* renderModel,
@@ -5691,142 +4599,6 @@ std::uint64_t CallOriginalSkinnedPoseUpload(void* renderModel,
     g_abSkeletalOriginalTicks.fetch_add(ReadPerformanceCounter() - start,
                                         std::memory_order_relaxed);
     return result;
-}
-
-void HookRenderModelGpuCopyBody(
-    void* state, void* renderContext, float parameter, void* drawSurface) {
-    if (g_enableInterpolationAbProbe) {
-        g_abRenderModelHookCalls.fetch_add(1, std::memory_order_relaxed);
-    }
-    if (g_sourceLevelInstalled) {
-        ObserveSourceLevelRendererCall();
-    }
-    // Source mode corrects first-person models after the render-world flush.
-    const bool firstPersonHandsEnabled =
-        RuntimeFirstPersonHandsEnabled() && !SourceHandsSelected();
-    // The source-level layer already wrote presentation matrices into the
-    // render models; the per-draw world path would treat them as raw input.
-    const bool transformInterpolationEnabled =
-        RuntimeTransformInterpolationEnabled() &&
-        (g_interpolateWorldTransforms || g_interpolateCinematicTransforms) &&
-        !SourceLevelWritesSelected();
-    if ((!firstPersonHandsEnabled && !transformInterpolationEnabled) ||
-        g_renderModelGpuCopyTrampoline == nullptr ||
-        drawSurface == nullptr) {
-        CallOriginalRenderModelGpuCopy(state, renderContext, parameter, drawSurface);
-        return;
-    }
-
-    void* renderModel = nullptr;
-    memcpy(&renderModel, static_cast<unsigned char*>(drawSurface) + 8, sizeof(renderModel));
-    if (renderModel == nullptr) {
-        CallOriginalRenderModelGpuCopy(state, renderContext, parameter, drawSurface);
-        return;
-    }
-
-    std::uintptr_t renderModelVtable = 0;
-    memcpy(&renderModelVtable, renderModel, sizeof(renderModelVtable));
-    const bool exactSkinned =
-        renderModelVtable == g_executableBase + g_layout->skinnedModelVtable.rva;
-    bool correctedFirstPerson = false;
-    bool firstPersonMoving = false;
-    std::uint64_t correctionSerial = 0;
-    RenderCorrectionState firstPersonCorrection{};
-    WorldMatrixCorrection worldCorrection{};
-    bool hasCorrection = false;
-
-    if (firstPersonHandsEnabled && IsPlayerDepthHackObject(renderModel)) {
-        if (ReadRenderCorrection(firstPersonCorrection)) {
-            hasCorrection = true;
-            correctedFirstPerson = true;
-            correctionSerial = firstPersonCorrection.serial;
-            // Follow the hand palettes: interpolate attachments only while the
-            // first-person skeletal layer runs, so the two never disagree.
-            PresentationContext context{};
-            firstPersonMoving = g_interpolateFirstPersonSkeletons &&
-                RuntimeSkeletalInterpolationEnabled() &&
-                ReadPresentationContext(context) &&
-                BuildFirstPersonCorrection(renderModel, renderModelVtable,
-                                           firstPersonCorrection, context,
-                                           worldCorrection);
-        }
-    } else if (transformInterpolationEnabled) {
-        PresentationContext context{};
-        if (ReadPresentationContext(context) &&
-            BuildWorldTransformCorrection(renderModel, context,
-                                          worldCorrection)) {
-            hasCorrection = true;
-            correctionSerial = worldCorrection.presentationSerial;
-        }
-    }
-
-    if (!hasCorrection) {
-        CallOriginalRenderModelGpuCopy(state, renderContext, parameter, drawSurface);
-        return;
-    }
-
-    const std::size_t renderModelCloneSize =
-        exactSkinned ? kSkinnedModelSize : kRenderModelSize;
-    if (renderModel == nullptr) {
-        CallOriginalRenderModelGpuCopy(state, renderContext, parameter,
-                                     drawSurface);
-        return;
-    }
-    alignas(16) unsigned char renderModelClone[kSkinnedModelSize];
-    memcpy(renderModelClone, renderModel, renderModelCloneSize);
-    const bool corrected = correctedFirstPerson && !firstPersonMoving
-        ? CorrectRenderModelClone(renderModelClone, firstPersonCorrection)
-        : CorrectWorldRenderModelClone(renderModelClone, worldCorrection);
-    if (!corrected) {
-        CallOriginalRenderModelGpuCopy(state, renderContext, parameter,
-                                     drawSurface);
-        return;
-    }
-    if (!correctedFirstPerson) {
-        PublishShadowCorrection(renderModel, worldCorrection);
-    }
-
-    alignas(16) unsigned char drawSurfaceProxy[16]{};
-    memcpy(drawSurfaceProxy, drawSurface, sizeof(drawSurfaceProxy));
-    void* renderModelClonePointer = renderModelClone;
-    memcpy(drawSurfaceProxy + 8, &renderModelClonePointer, sizeof(renderModelClonePointer));
-    CallOriginalRenderModelGpuCopy(state, renderContext, parameter, drawSurfaceProxy);
-
-    // The original function caches the source pointer in its renderer-local state.
-    // Keep that cache tied to the real model rather than this stack-only clone.
-    memcpy(state, &renderModel, sizeof(renderModel));
-
-    if (correctedFirstPerson) {
-        if (g_enableInterpolationAbProbe) {
-            g_abFirstPersonRootCorrections.fetch_add(
-                1, std::memory_order_relaxed);
-        }
-        int expected = 0;
-        if (g_firstPersonRenderState.compare_exchange_strong(expected, 1)) {
-            Log("Applied first-person correction at the renderer GPU-parameter boundary "
-                "(camera serial %llu).",
-                static_cast<unsigned long long>(correctionSerial));
-        }
-        expected = 0;
-        if (firstPersonMoving &&
-            g_firstPersonTransformRenderState.compare_exchange_strong(expected, 1)) {
-            Log("Applied first-person transform interpolation to a model moving "
-                "relative to the camera (presentation serial %llu).",
-                static_cast<unsigned long long>(worldCorrection.presentationSerial));
-        }
-    } else {
-        g_worldTransformAdjustedCount.fetch_add(1, std::memory_order_relaxed);
-        if (exactSkinned) {
-            g_worldDiagnostics.skinnedAdjusted.fetch_add(
-                1, std::memory_order_relaxed);
-        }
-        int expected = 0;
-        if (g_worldTransformRenderState.compare_exchange_strong(expected, 1)) {
-            Log("Applied experimental world-transform interpolation at the renderer "
-                "GPU-parameter boundary (presentation serial %llu).",
-                static_cast<unsigned long long>(correctionSerial));
-        }
-    }
 }
 
 void CompareUploadWithExport(const void* renderModel, std::uint64_t outputChecksum);
@@ -5950,18 +4722,6 @@ std::uint64_t HookSkinnedPoseUploadBody(
     return UploadCpuPalette(renderModel, renderContext);
 }
 
-extern "C" void __fastcall HookRenderModelGpuCopy(
-    void* state, void* renderContext, float parameter, void* drawSurface) {
-    if (!g_enableInterpolationAbProbe) {
-        HookRenderModelGpuCopyBody(state, renderContext, parameter, drawSurface);
-        return;
-    }
-    const std::uint64_t start = ReadPerformanceCounter();
-    HookRenderModelGpuCopyBody(state, renderContext, parameter, drawSurface);
-    g_abRenderModelHookTicks.fetch_add(ReadPerformanceCounter() - start,
-                                       std::memory_order_relaxed);
-}
-
 extern "C" std::uint64_t __fastcall HookSkinnedPoseUpload(
     void* renderModel, void* renderContext) {
     if (!g_enableInterpolationAbProbe) {
@@ -6083,7 +4843,6 @@ void PublishPresentationContext() {
     g_presentationContext = context;
     ReleaseSRWLockExclusive(&g_presentationContextLock);
     g_presentationSerial.store(context.serial, std::memory_order_release);
-    MaybeLogWorldTransformDiagnostics(context);
     MaybeLogSkeletalDiagnostics(context);
 }
 
@@ -7115,8 +5874,6 @@ enum class ToggleCue {
     Unavailable,
     SegmentStart,
     SegmentStop,
-    MethodSource,
-    MethodPerDraw,
 };
 
 SRWLOCK g_toggleToneLock = SRWLOCK_INIT;
@@ -7186,12 +5943,6 @@ void PlayToggleCue(ToggleCue cue) {
         case ToggleCue::SegmentStop:
             QueueToggleTones({{1800, 25}, {0, 60}, {1800, 25}});
             break;
-        case ToggleCue::MethodSource:
-            QueueToggleTones({{1200, 80}, {1500, 110}});
-            break;
-        case ToggleCue::MethodPerDraw:
-            QueueToggleTones({{450, 80}, {330, 110}});
-            break;
     }
 }
 
@@ -7224,35 +5975,7 @@ void HandleInterpolationAbControls() {
             (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
         const bool shiftIsDown =
             (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-        if (controlIsDown && shiftIsDown) {
-            if (g_renderModelGpuCopyHookSkipped) {
-                PlayToggleCue(ToggleCue::Unavailable);
-                Log("Ctrl+Shift+F11: the per-draw hook is not installed in source "
-                    "mode; set Diagnostics/InterpolationABProbe=1 to compare methods.");
-            } else if (!g_sourceLevelInstalled || !g_sourceLevelWrites) {
-                PlayToggleCue(ToggleCue::Unavailable);
-                Log("Ctrl+Shift+F11: the source-level transform method is not "
-                    "available (requires SourceLevelTransforms=1 and "
-                    "SourceLevelWrites=1 on a supported executable).");
-            } else {
-                const bool wasCapturing = g_interpolationAbProbe.capturing;
-                if (wasCapturing) {
-                    StopInterpolationAbSegment("Ctrl+Shift+F11 method change");
-                }
-                const bool nowSource = !g_sourceLevelRuntimeEnabled.load(
-                    std::memory_order_relaxed);
-                g_sourceLevelRuntimeEnabled.store(nowSource,
-                                                  std::memory_order_relaxed);
-                PlayToggleCue(nowSource ? ToggleCue::MethodSource
-                                        : ToggleCue::MethodPerDraw);
-                Log("Ctrl+Shift+F11: world-transform method is now %s%s.",
-                    nowSource ? "source-level (render-world flush)" : "per-draw",
-                    wasCapturing ? "; the running A/B segment was restarted" : "");
-                if (wasCapturing) {
-                    StartInterpolationAbSegment();
-                }
-            }
-        } else if (controlIsDown) {
+        if (controlIsDown) {
             if (!g_enableInterpolationAbProbe) {
                 PlayToggleCue(ToggleCue::Unavailable);
                 Log("Ctrl+F11: A/B measurement is unavailable because "
@@ -7789,9 +6512,6 @@ void ApplyAutoAbProfile(const AutoAbProfile& profile) {
                                                  std::memory_order_relaxed);
     g_skeletalInterpolationRuntimeEnabled.store(profile.skeletons,
                                                 std::memory_order_relaxed);
-    if (g_sourceLevelInstalled && g_sourceLevelWrites) {
-        g_sourceLevelRuntimeEnabled.store(profile.source, std::memory_order_relaxed);
-    }
 }
 
 AutoAbResult CaptureAutoAbResult(std::size_t profile, int round) {
@@ -8221,7 +6941,6 @@ struct SourceLevelDiagnosticsSnapshot {
 std::atomic<DWORD> g_sourceFlushThreadId{0};
 std::atomic<DWORD> g_sourceRendererThreadId{0};
 std::atomic<std::uint64_t> g_sourceLastFlushSerial{0};
-std::atomic<std::uint64_t> g_sourceLastRendererSerial{0};
 std::atomic<bool> g_sourceFlushInProgress{false};
 double g_sourceLastFlushSimulationTime = std::numeric_limits<double>::quiet_NaN();
 std::uint64_t g_sourceLastLogCounter = 0;
@@ -8361,35 +7080,12 @@ struct SourceTrack {
 std::array<SourceTrack, kSourceTrackCapacity> g_sourceTracks{};
 
 bool SourceLevelWritesSelected() {
-    return g_sourceLevelInstalled && g_sourceLevelWrites &&
-           g_sourceLevelRuntimeEnabled.load(std::memory_order_relaxed);
+    return g_sourceLevelInstalled && g_sourceLevelWrites;
 }
 
 bool SourceLevelWritesActive() {
     return SourceLevelWritesSelected() && RuntimeTransformInterpolationEnabled() &&
            (g_interpolateWorldTransforms || g_interpolateCinematicTransforms);
-}
-
-void ObserveSourceLevelRendererCall() {
-    if (g_sourceFlushInProgress.load(std::memory_order_acquire)) {
-        g_sourceDiagnostics.rendererCallsDuringFlush.fetch_add(
-            1, std::memory_order_relaxed);
-    }
-    const std::uint64_t serial = g_presentationSerial.load(std::memory_order_acquire);
-    std::uint64_t last = g_sourceLastRendererSerial.load(std::memory_order_relaxed);
-    if (serial == last ||
-        !g_sourceLastRendererSerial.compare_exchange_strong(
-            last, serial, std::memory_order_relaxed)) {
-        return;
-    }
-    g_sourceRendererThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
-    if (g_sourceLastFlushSerial.load(std::memory_order_acquire) == serial) {
-        g_sourceDiagnostics.rendererFirstAfterFlush.fetch_add(
-            1, std::memory_order_relaxed);
-    } else {
-        g_sourceDiagnostics.rendererFirstBeforeFlush.fetch_add(
-            1, std::memory_order_relaxed);
-    }
 }
 
 std::size_t SourceTrackHash(const void* model) {
@@ -9650,7 +8346,6 @@ void MaybeLogSourceLevelDiagnostics(std::uint64_t serial) {
         "timeReset=%llu nonRigid=%llu]; assemblies markDirty=%llu transform=%llu "
         "partTransform=%llu partTracks=%llu linked candidates=%llu created=%llu; "
         "hands dirty=%llu created=%llu tracks=%llu writes=%llu; firstCommits=%llu; "
-        "per-draw hook %s; "
         "writes %s.",
         seconds, frames, flushes,
         frames != 0 ? static_cast<double>(flushes) / static_cast<double>(frames) : 0.0,
@@ -9702,8 +8397,6 @@ void MaybeLogSourceLevelDiagnostics(std::uint64_t serial) {
         static_cast<unsigned long long>(current.plain.activeHandsTracks),
         delta(current.plain.handsWrites, last.plain.handsWrites),
         delta(current.plain.firstCommits, last.plain.firstCommits),
-        g_renderModelGpuCopyHookSkipped ? "not installed" :
-            (g_renderModelGpuCopyTrampoline != nullptr ? "installed" : "off"),
         SourceLevelWritesActive() ? "active" :
             (g_sourceLevelWrites ? "configured but inactive" : "disabled (Phase A)"));
     g_sourceLastLogSnapshot = current;
@@ -14943,7 +13636,7 @@ bool InstallSourceLevelHooks() {
         static_cast<unsigned long long>(layout.skinnedModelVtable.rva +
                                         layout.renderModelMarkDirtySlot),
         static_cast<unsigned long long>(layout.renderModelMarkDirtyRva),
-        g_sourceLevelWrites ? "on (per-draw world transforms are skipped)"
+        g_sourceLevelWrites ? "on"
                             : "off (logging only)",
         g_sourceLevelWrites && !(g_interpolateWorldTransforms ||
                                  g_interpolateCinematicTransforms)
@@ -17357,61 +16050,6 @@ bool InstallMouseLookDeltaPatch() {
     return true;
 }
 
-bool InstallRenderModelGpuCopyHook() {
-    if (!g_stabilizeFirstPersonHands && !g_interpolateWorldTransforms &&
-        !g_interpolateCinematicTransforms) {
-        Log("Renderer model GPU-copy features are disabled by configuration.");
-        return false;
-    }
-
-    auto* entry = reinterpret_cast<unsigned char*>(
-        g_executableBase + g_layout->renderModelGpuCopy.rva);
-    const std::size_t hookLength = g_layout->renderModelGpuCopy.length;
-    if (memcmp(entry, g_layout->renderModelGpuCopy.bytes.data(), hookLength) != 0) {
-        Log("Renderer GPU-copy bytes do not match; renderer model features were not installed.");
-        return false;
-    }
-
-    const std::size_t trampolineSize = hookLength + kAbsoluteJumpLength;
-    auto* trampoline = AllocateHookTrampoline();
-    if (trampoline == nullptr) {
-        Log("Unable to allocate the renderer GPU-copy trampoline; "
-            "hands stabilization was not installed.");
-        return false;
-    }
-    memcpy(trampoline, entry, hookLength);
-    WriteAbsoluteIndirectJump(trampoline + hookLength, entry + hookLength);
-    FlushInstructionCache(GetCurrentProcess(), trampoline, trampolineSize);
-
-    unsigned char patch[kMaximumHookLength]{};
-    memset(patch, 0x90, hookLength);
-    WriteAbsoluteIndirectJump(patch,
-                              reinterpret_cast<const void*>(&HookRenderModelGpuCopy));
-
-    DWORD oldProtection = 0;
-    if (!VirtualProtect(entry, hookLength, PAGE_EXECUTE_READWRITE, &oldProtection)) {
-        VirtualFree(trampoline, 0, MEM_RELEASE);
-        Log("VirtualProtect failed at the renderer GPU-copy boundary; "
-            "renderer model features were not installed.");
-        return false;
-    }
-    g_originalRenderModelGpuCopy = reinterpret_cast<RenderModelGpuCopyFn>(trampoline);
-    g_renderModelGpuCopyTrampoline = trampoline;
-    RegisterTrampolineUnwind(trampoline, entry, "GPU-copy");
-    memcpy(entry, patch, hookLength);
-    FlushInstructionCache(GetCurrentProcess(), entry, hookLength);
-    DWORD ignored = 0;
-    VirtualProtect(entry, hookLength, oldProtection, &ignored);
-
-    Log("Installed renderer model GPU-copy hook at RVA 0x%llX "
-        "(first-person roots=%u, world transforms=%u, cinematic transforms=%u).",
-        static_cast<unsigned long long>(g_layout->renderModelGpuCopy.rva),
-        g_stabilizeFirstPersonHands ? 1U : 0U,
-        g_interpolateWorldTransforms ? 1U : 0U,
-        g_interpolateCinematicTransforms ? 1U : 0U);
-    return true;
-}
-
 bool InstallSkinnedPoseUploadHook() {
     if (!g_interpolateWorldSkeletons &&
         !g_interpolateFirstPersonSkeletons &&
@@ -18631,7 +17269,6 @@ using CvarSetIntegerDirectFn = void(__fastcall*)(void*, int, bool);
 enum class FpsFixCvar {
     Camera,
     Transforms,
-    Source,
     Skeletons,
     Hands,
     Blood,
@@ -18658,8 +17295,6 @@ constexpr FpsFixCvarDefinition kFpsFixCvars[] = {
     {"fpsfix_camera", "1", kCvarFlagBool, "FPSFix: high-FPS camera prediction (F10)", 0, 1, false},
     {"fpsfix_transforms", "1", kCvarFlagBool, "FPSFix: world transform interpolation", 0, 1,
      false},
-    {"fpsfix_source", "1", kCvarFlagBool,
-     "FPSFix: source-level (1) or per-draw (0) transform method", 0, 1, false},
     {"fpsfix_skeletons", "1", kCvarFlagBool, "FPSFix: skeletal interpolation", 0, 1, false},
     {"fpsfix_hands", "1", kCvarFlagBool, "FPSFix: first-person hands correction", 0, 1, false},
     {"fpsfix_blood", "0", kCvarFlagBool, "FPSFix: keep the camera blood effect on (Alt+F10)",
@@ -18826,7 +17461,6 @@ LONG FpsFixRuntimeValue(FpsFixCvar which) {
         case FpsFixCvar::Camera: return g_enabled.load(std::memory_order_relaxed) ? 1 : 0;
         case FpsFixCvar::Transforms:
             return g_transformInterpolationRuntimeEnabled.load(std::memory_order_relaxed) ? 1 : 0;
-        case FpsFixCvar::Source: return SourceLevelWritesSelected() ? 1 : 0;
         case FpsFixCvar::Skeletons:
             return g_skeletalInterpolationRuntimeEnabled.load(std::memory_order_relaxed) ? 1 : 0;
         case FpsFixCvar::Hands:
@@ -18848,11 +17482,6 @@ void ApplyFpsFixCvar(FpsFixCvar which, LONG value) {
             break;
         case FpsFixCvar::Transforms:
             g_transformInterpolationRuntimeEnabled.store(on, std::memory_order_relaxed);
-            break;
-        case FpsFixCvar::Source:
-            if (g_sourceLevelInstalled && g_sourceLevelWrites) {
-                g_sourceLevelRuntimeEnabled.store(on, std::memory_order_relaxed);
-            }
             break;
         case FpsFixCvar::Skeletons:
             g_skeletalInterpolationRuntimeEnabled.store(on, std::memory_order_relaxed);
@@ -19837,19 +18466,6 @@ DWORD WINAPI InstallThread(void*) {
             InstallScreenParticleHook();
         }
         InstallCameraCutLogHooks();
-        // In source mode both the world and first-person layers run after the
-        // flush; the per-draw hook is kept only for the A/B comparison.
-        const bool perDrawNeeded =
-            !(g_sourceLevelInstalled && g_sourceLevelWrites &&
-              (g_sourceLevelHands || !g_stabilizeFirstPersonHands)) ||
-            g_enableInterpolationAbProbe;
-        if (perDrawNeeded) {
-            InstallRenderModelGpuCopyHook();
-        } else {
-            g_renderModelGpuCopyHookSkipped = true;
-            Log("Renderer model GPU-copy hook not installed: source-level world and "
-                "first-person transforms run after the render-world flush.");
-        }
         InstallSkinnedPoseUploadHook();
         InstallShadowCasterBuildHooks();
         if (g_renderWorldExportEnabled) {

@@ -444,6 +444,28 @@ void TestSlowMotionOverride() {
     g_slowMotionActive.store(false);
 }
 
+// The old per-draw hands path, kept here as a test helper: the presented
+// matrix as a correction of the engine's committed one.
+bool BuildFirstPersonCorrection(const void* renderModel, std::uintptr_t vtable,
+                                const RenderCorrectionState& camera,
+                                const PresentationContext& context,
+                                WorldMatrixCorrection& correction) {
+    const auto* bytes = static_cast<const unsigned char*>(renderModel);
+    const Matrix4 rawCurrent = ReadMatrix(bytes, kRenderModelMatrixOffset);
+    const Matrix4 rawPrevious = ReadMatrix(bytes, kRenderModelPreviousMatrixOffset);
+    Matrix4 presented{};
+    Matrix4 previousPresented{};
+    if (!EvaluateFirstPersonAttachment(renderModel, vtable, rawCurrent, camera, context,
+                                       presented, previousPresented)) {
+        return false;
+    }
+    correction.presentationSerial = context.serial;
+    return BuildWorldCorrection(rawCurrent, presented, correction.currentDelta,
+                                correction.currentInverseDelta) &&
+           BuildWorldCorrection(rawPrevious, previousPresented, correction.previousDelta,
+                                correction.previousInverseDelta);
+}
+
 struct FirstPersonRunResult {
     double rms = 0.0;
     std::uint32_t corrected = 0;
