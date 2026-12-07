@@ -61,6 +61,10 @@ RealTimeTurnPrediction=1 keeps mouse turning even at frame rates that are not
 a multiple of 120, such as 90 or 144 FPS. Ctrl+Shift+F10 switches camera rotation
 between this rule and the previous simulation-time rule for an A/B comparison.
 
+MouseLateLatch=1: above 120 FPS, frames between game ticks show the turn your
+queued mouse input will produce at the next tick, instead of waiting for it.
+Below 120 FPS it changes nothing. Alt+Shift+F10 toggles it for comparison.
+
 The interpolation layers present one 120 Hz tick behind: they blend the last
 two game states and never extrapolate, so objects cannot overshoot. The added
 delay is at most one tick (8.3 ms). Camera rotation stays current. During slow

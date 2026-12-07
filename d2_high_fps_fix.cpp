@@ -446,6 +446,9 @@ bool g_mouseLookDeltaPatched = false;
 // RenderWorldExportLog-independent check below ([Diagnostics] MouseDeltaLog).
 const volatile float* g_mouseLookStubDelta = nullptr;
 bool g_mouseDeltaLog = false;
+// [Fix] MouseLateLatch / [Diagnostics] LateLatchLog; see ComputeLateLatch.
+bool g_mouseLateLatch = true;
+bool g_lateLatchLog = false;
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_transformInterpolationRuntimeEnabled{true};
 std::atomic<bool> g_skeletalInterpolationRuntimeEnabled{true};
@@ -1068,6 +1071,8 @@ void LoadConfiguration() {
     g_cameraCutLog = GetPrivateProfileIntW(L"Diagnostics", L"CameraCutLog", 0, path) != 0;
     g_teleportLog = GetPrivateProfileIntW(L"Diagnostics", L"TeleportLog", 0, path) != 0;
     g_mouseDeltaLog = GetPrivateProfileIntW(L"Diagnostics", L"MouseDeltaLog", 0, path) != 0;
+    g_mouseLateLatch = GetPrivateProfileIntW(L"Fix", L"MouseLateLatch", 1, path) != 0;
+    g_lateLatchLog = GetPrivateProfileIntW(L"Diagnostics", L"LateLatchLog", 0, path) != 0;
     g_shadowDrawTrace = GetPrivateProfileIntW(L"Diagnostics", L"ShadowDrawTrace", 0, path) != 0;
     ReadTestLoadSettings();
     g_renderWorldExportLog = g_renderWorldExportEnabled && GetPrivateProfileIntW(
@@ -1143,6 +1148,8 @@ void LoadConfiguration() {
         g_sourceLevelTransforms ? 1U : 0U, g_sourceLevelWrites ? 1U : 0U,
         g_sourceLevelHands ? 1U : 0U, g_toggleSounds ? 1U : 0U,
         g_overlay ? 1U : 0U, g_autoContinueLoadScreen ? 1U : 0U);
+    Log("Configuration: MouseLateLatch=%u, LateLatchLog=%u.",
+        g_mouseLateLatch ? 1U : 0U, g_lateLatchLog ? 1U : 0U);
     if (g_realTimeTurnPrediction) {
         Log("In ordinary play, camera rotation follows the real time between "
             "game frames, as mouse look does; Ctrl+Shift+F10 switches to the "
@@ -5202,6 +5209,590 @@ void TryStabilizeMouseSensitivity() {
     }
 }
 
+void* ReadPlayerEntity();
+
+// ---------------------------------------------------------------------------
+// Mouse late latch ([Fix] MouseLateLatch).
+//
+// The game turns the view only on its 120 Hz tick. Mouse events are queued on
+// every frame (input manager game+0x1F52C8, dispatch 0x7E6FC0 [GOG 0x94ADA0])
+// and handed to the player only on a tick frame, which then empties the list.
+// So at the view copy of a frame that ran no tick, the list holds exactly the
+// mouse input the next tick will turn by. The latch applies that turn to the
+// copied view now, computed the way the tick will compute it (listener
+// 0x7F9EA0, scaler 0x7FB5C0 with the n/120 patch, pitch 0x7F1400, yaw through
+// arkPhysicsPlayer::Update 0x1B4760; GOG 0x961200 / 0x960770 / 0x959100 /
+// 0x219450). Below 120 FPS every frame runs a tick, the list is always empty
+// at the copy, and the latch changes nothing.
+//
+// Mapping and gates: /mnt/project-files/dishonored2-fpsfix/latelatch-pieceC.md
+// (static RE, Steam + GOG). Every gate fails closed to the existing rotation
+// rule; any input the latch cannot reproduce (pad, other states and camera
+// modes) leaves the frame to the tick.
+std::atomic<bool> g_lateLatchRuntimeEnabled{true};
+
+constexpr std::uintptr_t kInputEventListOffset = 0x1F52D8;
+constexpr std::size_t kInputEventSize = 0x14;
+constexpr std::int32_t kInputActionLook = 6;
+constexpr std::int32_t kInputKeyMouse = 0xEA;
+constexpr std::uint32_t kInputEventLimit = 8192;
+
+constexpr std::size_t kStateMachineRegistryOffset = 0x90;
+constexpr std::size_t kStateMachineControllerOffset = 0x2F8;
+constexpr std::size_t kStateMachinePhysicsOffset = 0x308;
+constexpr std::size_t kStateMachineCameraOffset = 0x310;
+constexpr std::size_t kPhysicsComponentControllerOffset = 0x48;
+constexpr std::size_t kStateRegistryStatesOffset = 0x10;
+constexpr int kPlayerStateIdCount = 0x5A;
+constexpr std::size_t kPlayerStateActiveOffset = 0x20;
+constexpr std::size_t kControllerBindingSetOffset = 0x28;
+constexpr std::size_t kControllerIsPadOffset = 0xDC;
+constexpr std::size_t kCameraCurrentModeOffset = 0x25200;
+constexpr std::size_t kCameraTargetModeOffset = 0x25204;
+constexpr std::size_t kCameraPitchLimitAOffset = 0x251A4;
+constexpr std::size_t kCameraPitchLimitBOffset = 0x251A8;
+constexpr std::size_t kCameraMouseTurnSpeedOffset = 0x251B0;
+constexpr std::size_t kCameraCodeLockOffset = 0x251B9;
+constexpr std::size_t kCameraPitchOffset = 0x25264;
+constexpr std::size_t kCameraPitchRateOffset = 0x252AC;
+constexpr std::uint32_t kCameraFreeLookModeMask = 0x14748;
+constexpr std::size_t kTurnAccelerationOffset = 0xA4;
+constexpr std::size_t kTurnDecelerationOffset = 0xA8;
+constexpr std::size_t kTurnInstantOffset = 0xAC;
+constexpr std::size_t kPhysicsYawRateOffset = 0xBC;
+constexpr std::size_t kPhysicsYawOffset = 0xD0;
+constexpr std::size_t kInputsTextInputOffset = 0xA540;
+constexpr std::size_t kGameLogicStateObjectOffset = 0x10;
+constexpr std::size_t kGameLogicStateBlocksInputOffset = 0x79;
+constexpr int kNativeTicksPerSecond = 120;
+// The view must follow the entity yaw and camera pitch this closely for the
+// latch to trust that it was built as Rz(yaw) * pitch (default camera path).
+constexpr double kLatchFrameToleranceRadians = 5.0 * kPi / 180.0;
+
+using ComponentLookupFn = void*(__fastcall*)(void*, const void*, std::uintptr_t);
+
+enum LateLatchGate : int {
+    kLatchApplied = 0,     // input queued and applied
+    kLatchIdle,            // no input queued (rotation held at the tick)
+    kLatchNoPlayer,
+    kLatchNoComponents,
+    kLatchNoClock,         // no tick seen yet (tick length unknown)
+    kLatchCvars,
+    kLatchLogicState,
+    kLatchInputs,
+    kLatchCameraMode,
+    kLatchNotNavigating,
+    kLatchPad,
+    kLatchOtherInput,
+    kLatchViewFrame,
+    kLatchPitchSign,
+    kLatchGateCount,
+};
+const char* const kLateLatchGateNames[kLatchGateCount] = {
+    "applied", "idle", "no player", "no components", "no tick yet", "cvars",
+    "logic state", "input routing", "camera mode", "not navigating", "pad",
+    "non-mouse look", "view frame", "pitch sign",
+};
+
+struct LateLatchState {
+    // From the last tick frame: tick count n and simulation delta dtE.
+    bool haveTick = false;
+    int tickCount = 0;
+    double tickDelta = 0.0;
+    // +1 when the view's forward z is +sin(pitch), -1 when it is -sin(pitch);
+    // 0 until a frame pitched far enough to tell.
+    int pitchSign = 0;
+    int navigationStateId = -1;
+    const void* navigationRegistry = nullptr;
+    int cvarState = 0;  // 0 unchecked, 1 valid, 2 invalid
+    // Diagnostics (LateLatchLog).
+    std::uint64_t gates[kLatchGateCount]{};
+    bool lastFrameLatched = false;
+    float lastLatchedAxis[9]{};
+    float lastRawAxis[9]{};
+    double lastPredictedYaw = 0.0;
+    double lastPredictedPitch = 0.0;
+    double lastTickYaw = 0.0;
+    double lastTickPitch = 0.0;
+    std::uint64_t compared = 0;
+    double sumLatchedError = 0.0;
+    double sumUnlatchedError = 0.0;
+    double sumYawError = 0.0;
+    double sumYawTurn = 0.0;
+    double sumPitchError = 0.0;
+    double sumPitchTurn = 0.0;
+    LARGE_INTEGER lastLog{};
+    bool loggedFrame = false;
+};
+LateLatchState g_lateLatch;
+
+double WrapRadians(double angle) {
+    while (angle > kPi) angle -= 2.0 * kPi;
+    while (angle <= -kPi) angle += 2.0 * kPi;
+    return angle;
+}
+
+// The per-tick turn-rate acceleration limit (0x7FCBF0 -> 0x1B3A00 [GOG
+// 0x2193A0]): speeding up uses the acceleration, anything else the
+// deceleration, unless the instant flag is set.
+double LimitTurnRate(double rate, double previous, const unsigned char* turn, double dt) {
+    if (ReadAt<unsigned char>(turn, kTurnInstantOffset) != 0) {
+        return rate;
+    }
+    const bool speedingUp = rate * previous >= 0.0 && std::abs(rate) >= std::abs(previous);
+    const double accel = ReadAt<float>(turn, speedingUp ? kTurnAccelerationOffset
+                                                        : kTurnDecelerationOffset);
+    const double step = accel * dt;
+    const double difference = rate - previous;
+    if (std::abs(difference) > step) {
+        return previous + (difference > 0.0 ? step : -step);
+    }
+    return rate;
+}
+
+// The part of the next tick's turn that queued input already decides: the
+// limited rate, but never past the unlimited one and never against it (a rate
+// the limit carries over from earlier ticks still lands at the tick, as before).
+double LatchedTurnRate(double rate, double limited) {
+    return Clamp(rate, std::min(0.0, limited), std::max(0.0, limited));
+}
+
+const unsigned char* LateLatchCvar(std::uintptr_t rva, const char* name) {
+    if (rva == 0) {
+        return nullptr;
+    }
+    const auto* cvar = reinterpret_cast<const unsigned char*>(g_executableBase + rva);
+    const char* cvarName = nullptr;
+    if (!IsReadableMemory(cvar, kCVarNameOffset + sizeof(cvarName))) {
+        return nullptr;
+    }
+    memcpy(&cvarName, cvar + kCVarNameOffset, sizeof(cvarName));
+    const std::size_t length = strlen(name) + 1;
+    if (cvarName == nullptr || !IsReadableMemory(cvarName, length) ||
+        memcmp(cvarName, name, length) != 0) {
+        return nullptr;
+    }
+    return cvar;
+}
+
+struct LateLatchCvars {
+    const unsigned char* clamp = nullptr;
+    const unsigned char* sensitivity = nullptr;
+    const unsigned char* invert = nullptr;
+};
+LateLatchCvars g_lateLatchCvars;
+
+bool ResolveLateLatchCvars() {
+    LateLatchState& state = g_lateLatch;
+    if (state.cvarState == 0) {
+        // Steam g_invertMouseYAxis is inferred from the shared registration
+        // layout (GOG 0x3BF2F00 = clamp + 0x280); the name check decides.
+        g_lateLatchCvars.clamp = LateLatchCvar(ByBuild(0x3991E30, 0x3BF2C80), "g_mouseClamp");
+        g_lateLatchCvars.sensitivity =
+            LateLatchCvar(ByBuild(0x3991EB0, 0x3BF2D00), "g_mouseSensitivity");
+        g_lateLatchCvars.invert =
+            LateLatchCvar(ByBuild(0x39920B0, 0x3BF2F00), "g_invertMouseYAxis");
+        const bool valid = g_lateLatchCvars.clamp != nullptr &&
+                           g_lateLatchCvars.sensitivity != nullptr &&
+                           g_lateLatchCvars.invert != nullptr;
+        if (!valid) {
+            // The constructors may not have run yet; only a non-null wrong
+            // name is final.
+            const char* name = nullptr;
+            const std::uintptr_t rva = ByBuild(0x3991E30, 0x3BF2C80);
+            if (rva != 0) {
+                memcpy(&name, reinterpret_cast<const unsigned char*>(g_executableBase + rva) +
+                                  kCVarNameOffset, sizeof(name));
+            }
+            if (name == nullptr) {
+                return false;
+            }
+            Log("MouseLateLatch: the mouse cvars (g_mouseClamp %p, g_mouseSensitivity %p, "
+                "g_invertMouseYAxis %p) were not found on the %s build; the latch is off.",
+                static_cast<const void*>(g_lateLatchCvars.clamp),
+                static_cast<const void*>(g_lateLatchCvars.sensitivity),
+                static_cast<const void*>(g_lateLatchCvars.invert), BuildName());
+            state.cvarState = 2;
+            return false;
+        }
+        state.cvarState = 1;
+    }
+    return state.cvarState == 1;
+}
+
+const unsigned char* LateLatchInputs() {
+    if (g_d2Build == D2_BUILD_STEAM) {
+        const unsigned char* inputs = nullptr;
+        memcpy(&inputs, reinterpret_cast<const void*>(g_executableBase + 0x2274340),
+               sizeof(inputs));
+        return inputs;
+    }
+    if (g_d2Build == D2_BUILD_GOG) {
+        return reinterpret_cast<const unsigned char*>(g_executableBase + 0x2880710);
+    }
+    return nullptr;
+}
+
+// arkGameLogicManager 0x787AA0: the top state's input-block byte.
+bool GameLogicBlocksInput(const unsigned char* game) {
+    const unsigned char* manager = game + kGameLogicManagerOffset;
+    const std::uint32_t count =
+        ReadAt<std::uint32_t>(manager, kGameLogicStackCountOffset) & 0xFFFFFF;
+    const auto* ids = ReadAt<const std::int32_t*>(manager, kGameLogicStackDataOffset);
+    if (count == 0 || count > kGameLogicStackLimit || ids == nullptr) {
+        return true;
+    }
+    const std::int32_t top = ids[count - 1];
+    if (top < 0 || top >= 0x80) {
+        return true;
+    }
+    const auto* state = ReadAt<const unsigned char*>(
+        manager, kGameLogicStatesOffset + static_cast<std::size_t>(top) * sizeof(void*));
+    if (state == nullptr) {
+        return false;
+    }
+    const auto* object = ReadAt<const unsigned char*>(state, kGameLogicStateObjectOffset);
+    return object == nullptr || ReadAt<unsigned char>(object, kGameLogicStateBlocksInputOffset) != 0;
+}
+
+// The default camera mode, the one whose pitch 0x7F1400 runs
+// (camera tick 0x7F6361..0x7F63EF [GOG 0x958106..0x95818D]); blends excluded.
+bool CameraTakesMouseLook(const unsigned char* camera) {
+    const std::int32_t mode = ReadAt<std::int32_t>(camera, kCameraCurrentModeOffset);
+    if (mode != ReadAt<std::int32_t>(camera, kCameraTargetModeOffset) ||
+        mode == 2 || mode == 4 || mode == 5 || mode == 0xB || mode == 0xD ||
+        ReadAt<unsigned char>(camera, kCameraCodeLockOffset) != 0) {
+        return false;
+    }
+    return mode < 0 || mode > 16 || ((kCameraFreeLookModeMask >> mode) & 1U) == 0;
+}
+
+// arkPlayerStateNavigation's active byte. Its id comes from a decl at runtime,
+// so it is found once per registry by its vtable.
+bool NavigationStateActive(const unsigned char* machine) {
+    LateLatchState& state = g_lateLatch;
+    const auto* registry = ReadAt<const unsigned char*>(machine, kStateMachineRegistryOffset);
+    if (registry == nullptr) {
+        return false;
+    }
+    const std::uintptr_t vtable = g_executableBase + ByBuild(0x1C3F198, 0x1EC6798);
+    if (registry != state.navigationRegistry) {
+        state.navigationRegistry = registry;
+        state.navigationStateId = -1;
+        for (int id = 0; id < kPlayerStateIdCount; ++id) {
+            const auto* candidate = ReadAt<const unsigned char*>(
+                registry, kStateRegistryStatesOffset + static_cast<std::size_t>(id) * sizeof(void*));
+            if (candidate != nullptr && ReadAt<std::uintptr_t>(candidate, 0) == vtable) {
+                state.navigationStateId = id;
+                break;
+            }
+        }
+    }
+    if (state.navigationStateId < 0) {
+        return false;
+    }
+    const auto* navigation = ReadAt<const unsigned char*>(
+        registry, kStateRegistryStatesOffset +
+                      static_cast<std::size_t>(state.navigationStateId) * sizeof(void*));
+    return navigation != nullptr &&
+           ReadAt<std::uintptr_t>(navigation, 0) == vtable &&
+           ReadAt<unsigned char>(navigation, kPlayerStateActiveOffset) != 0;
+}
+
+struct LateLatchSample {
+    double yaw = 0.0;        // entity yaw (cc+0xD0) now
+    double pitch = 0.0;      // camera pitch now
+    double yawTurn = 0.0;    // latched turn
+    double pitchTurn = 0.0;
+    bool tickFrame = false;  // this frame ran a tick (n > 0)
+};
+
+void RotateAboutWorldZ(float axis[9], double angle) {
+    const double c = std::cos(angle);
+    const double s = std::sin(angle);
+    for (int row = 0; row < 3; ++row) {
+        const double x = axis[row * 3 + 0];
+        const double y = axis[row * 3 + 1];
+        axis[row * 3 + 0] = static_cast<float>(x * c - y * s);
+        axis[row * 3 + 1] = static_cast<float>(x * s + y * c);
+    }
+}
+
+// Rotates forward (row 0) and up (row 2) about the left axis (row 1) so that
+// forward moves toward up by angle.
+void RotateForwardTowardUp(float axis[9], double angle) {
+    const double c = std::cos(angle);
+    const double s = std::sin(angle);
+    for (int column = 0; column < 3; ++column) {
+        const double forward = axis[column];
+        const double up = axis[6 + column];
+        axis[column] = static_cast<float>(forward * c + up * s);
+        axis[6 + column] = static_cast<float>(up * c - forward * s);
+    }
+}
+
+// Computes the latched view axis from the tick's view axis. Returns the gate;
+// on kLatchApplied and kLatchIdle, latched holds the axis to present.
+LateLatchGate ComputeLateLatch(const unsigned char* game, const float raw[9], float latched[9],
+                               LateLatchSample& sample) {
+    LateLatchState& state = g_lateLatch;
+    const unsigned char* clock = game + kClockOffset;
+    const std::int32_t ticks = ReadAt<std::int32_t>(clock, kClockFrameTickCountOffset);
+    sample.tickFrame = ticks > 0;
+    if (ticks > 0) {
+        const double delta = ReadAt<float>(clock, kSimulationTimerDeltaOffset);
+        if (std::isfinite(delta) && delta > 0.0) {
+            state.haveTick = true;
+            state.tickCount = ticks;
+            state.tickDelta = delta;
+        }
+    }
+
+    auto* player = static_cast<unsigned char*>(ReadPlayerEntity());
+    if (player == nullptr) {
+        return kLatchNoPlayer;
+    }
+    const auto lookup = reinterpret_cast<ComponentLookupFn>(
+        g_executableBase + ByBuild(0x877720, 0x9FAAC0));
+    const void* typeInfo =
+        reinterpret_cast<const void*>(g_executableBase + ByBuild(0x39AED60, 0x3C06920));
+    const auto* machine = static_cast<const unsigned char*>(lookup(player, typeInfo, 0));
+    if (machine == nullptr) {
+        return kLatchNoComponents;
+    }
+    const auto* controller = ReadAt<const unsigned char*>(machine, kStateMachineControllerOffset);
+    const auto* physics = ReadAt<const unsigned char*>(machine, kStateMachinePhysicsOffset);
+    const auto* camera = ReadAt<const unsigned char*>(machine, kStateMachineCameraOffset);
+    const auto* turn = physics != nullptr
+        ? ReadAt<const unsigned char*>(physics, kPhysicsComponentControllerOffset)
+        : nullptr;
+    if (controller == nullptr || camera == nullptr || turn == nullptr) {
+        return kLatchNoComponents;
+    }
+    sample.yaw = ReadAt<float>(turn, kPhysicsYawOffset);
+    sample.pitch = ReadAt<float>(camera, kCameraPitchOffset);
+    memcpy(latched, raw, sizeof(float) * 9);
+    if (!state.haveTick) {
+        return kLatchNoClock;
+    }
+    if (!ResolveLateLatchCvars()) {
+        return kLatchCvars;
+    }
+    if (GameLogicBlocksInput(game)) {
+        return kLatchLogicState;
+    }
+    // The dispatch empties the list when the game state or text input gate
+    // fails (0x7E705D); these are the listener's remaining gates.
+    const unsigned char* inputs = LateLatchInputs();
+    if (inputs == nullptr) {
+        return kLatchInputs;
+    }
+    const std::int32_t bindingSet = ReadAt<std::int32_t>(inputs, 0);
+    if ((bindingSet != 1 && bindingSet != 2) ||
+        bindingSet != ReadAt<std::int32_t>(controller, kControllerBindingSetOffset) ||
+        ReadAt<std::int32_t>(inputs, kInputsTextInputOffset) > 0) {
+        return kLatchInputs;
+    }
+    if (!CameraTakesMouseLook(camera)) {
+        return kLatchCameraMode;
+    }
+    if (!NavigationStateActive(machine)) {
+        return kLatchNotNavigating;
+    }
+    if (ReadAt<unsigned char>(controller, kControllerIsPadOffset) != 0) {
+        return kLatchPad;
+    }
+
+    // The view must be the entity-yaw / camera-pitch build: rows forward,
+    // left, up; left = (-sin yaw, cos yaw, 0); forward z = +-sin(pitch).
+    const double leftDot = -std::sin(sample.yaw) * raw[3] + std::cos(sample.yaw) * raw[4];
+    if (!(leftDot > std::cos(kLatchFrameToleranceRadians))) {
+        return kLatchViewFrame;
+    }
+    const double sinPitch = std::sin(sample.pitch);
+    if (std::abs(std::abs(raw[2]) - std::abs(sinPitch)) > std::sin(kLatchFrameToleranceRadians)) {
+        return kLatchViewFrame;
+    }
+    if (std::abs(sinPitch) > 0.05) {
+        const int sign = raw[2] * sinPitch > 0.0 ? 1 : -1;
+        if (state.pitchSign != 0 && state.pitchSign != sign) {
+            Log("MouseLateLatch: the view's pitch sign changed (%d -> %d); the latch is off.",
+                state.pitchSign, sign);
+            g_lateLatchRuntimeEnabled.store(false, std::memory_order_relaxed);
+            return kLatchPitchSign;
+        }
+        state.pitchSign = sign;
+    }
+
+    // Sum the queued mouse look exactly as the listener does.
+    const unsigned char* list = game + kInputEventListOffset;
+    const auto* events = ReadAt<const unsigned char*>(list, 0);
+    const std::uint32_t count = ReadAt<std::uint32_t>(list, 8) & 0xFFFFFF;
+    if (count > kInputEventLimit || (count != 0 && events == nullptr)) {
+        return kLatchInputs;
+    }
+    double sumValue = 0.0;
+    double sumValue2 = 0.0;
+    bool any = false;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const unsigned char* event = events + index * kInputEventSize;
+        if (ReadAt<std::int32_t>(event, 0) != kInputActionLook) {
+            continue;
+        }
+        if (ReadAt<std::int32_t>(event, 4) != kInputKeyMouse) {
+            return kLatchOtherInput;  // stick look assigns; the tick decides
+        }
+        sumValue += ReadAt<float>(event, 8);
+        sumValue2 += ReadAt<float>(event, 0xC);
+        any = true;
+    }
+    if (!any) {
+        return kLatchIdle;
+    }
+    if (state.pitchSign == 0) {
+        return kLatchPitchSign;
+    }
+
+    const double clampValue = ReadAt<float>(g_lateLatchCvars.clamp, kCVarFloatOffset);
+    const double sensitivity = ReadAt<float>(g_lateLatchCvars.sensitivity, kCVarFloatOffset);
+    const bool invert = ReadAt<std::int32_t>(g_lateLatchCvars.invert, kCVarIntegerOffset) != 0;
+    if (!(clampValue > 0.0) || !std::isfinite(sensitivity)) {
+        return kLatchCvars;
+    }
+    // look = raw / (n/120) / 60 * g_mouseSensitivity (scaler with the n/120
+    // patch); rate = look * Tm (cam+0x251B0, the mouse turn speed of the last
+    // tick); the tick turns by rate * dtE.
+    const double tickLength = static_cast<double>(state.tickCount) / kNativeTicksPerSecond;
+    const double gain = sensitivity / 60.0 / tickLength *
+                        ReadAt<float>(camera, kCameraMouseTurnSpeedOffset);
+    const double dt = state.tickDelta;
+    const double yawRate = (-sumValue / clampValue) * gain;
+    const double pitchRate = (sumValue2 / clampValue) * (invert ? -1.0 : 1.0) * gain;
+    const double yawLimited =
+        LimitTurnRate(yawRate, ReadAt<float>(turn, kPhysicsYawRateOffset), turn, dt);
+    const double pitchLimited =
+        LimitTurnRate(pitchRate, ReadAt<float>(camera, kCameraPitchRateOffset), turn, dt);
+    sample.yawTurn = LatchedTurnRate(yawRate, yawLimited) * dt;
+    const double limitA = ReadAt<float>(camera, kCameraPitchLimitAOffset);
+    const double limitB = ReadAt<float>(camera, kCameraPitchLimitBOffset);
+    const double pitch = Clamp(sample.pitch + LatchedTurnRate(pitchRate, pitchLimited) * dt,
+                               std::min(limitA, limitB), std::max(limitA, limitB));
+    sample.pitchTurn = pitch - sample.pitch;
+    if (!std::isfinite(sample.yawTurn) || !std::isfinite(sample.pitchTurn)) {
+        return kLatchCvars;
+    }
+    RotateForwardTowardUp(latched, state.pitchSign * sample.pitchTurn);
+    RotateAboutWorldZ(latched, sample.yawTurn);
+    return kLatchApplied;
+}
+
+double AxisAngleDegrees(const float a[9], const float b[9]) {
+    const Quaternion qa = MatrixToQuaternion(a);
+    const Quaternion qb = MatrixToQuaternion(b);
+    const double dot = Clamp(std::abs(QuaternionDot(qa, qb)), 0.0, 1.0);
+    return 2.0 * std::acos(dot) * 180.0 / kPi;
+}
+
+// [Diagnostics] LateLatchLog: on each tick frame after a latched frame, how
+// far the last presented (latched) and unlatched rotations were from the
+// rotation the tick produced, and the latched yaw/pitch against the tick's.
+// Input that arrived after the last frame before the tick is in the error.
+void NoteLateLatchDiagnostics(LateLatchGate gate, const float raw[9],
+                              const float latched[9], const LateLatchSample& sample) {
+    LateLatchState& state = g_lateLatch;
+    ++state.gates[gate];
+    if (!g_lateLatchLog) {
+        return;
+    }
+    if (sample.tickFrame) {
+        if (state.lastFrameLatched) {
+            ++state.compared;
+            state.sumLatchedError += AxisAngleDegrees(state.lastLatchedAxis, raw);
+            state.sumUnlatchedError += AxisAngleDegrees(state.lastRawAxis, raw);
+            state.sumYawError += std::abs(WrapRadians(sample.yaw - state.lastPredictedYaw));
+            state.sumYawTurn += std::abs(WrapRadians(sample.yaw - state.lastTickYaw));
+            state.sumPitchError += std::abs(sample.pitch - state.lastPredictedPitch);
+            state.sumPitchTurn += std::abs(sample.pitch - state.lastTickPitch);
+        }
+        state.lastTickYaw = sample.yaw;
+        state.lastTickPitch = sample.pitch;
+        state.lastFrameLatched = false;
+    } else {
+        state.lastFrameLatched = gate == kLatchApplied;
+        memcpy(state.lastLatchedAxis, latched, sizeof(state.lastLatchedAxis));
+        memcpy(state.lastRawAxis, raw, sizeof(state.lastRawAxis));
+        state.lastPredictedYaw = sample.yaw + sample.yawTurn;
+        state.lastPredictedPitch = sample.pitch + sample.pitchTurn;
+    }
+
+    LARGE_INTEGER now{};
+    LARGE_INTEGER frequency{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    if (state.lastLog.QuadPart == 0) {
+        state.lastLog = now;
+        return;
+    }
+    if (now.QuadPart - state.lastLog.QuadPart < frequency.QuadPart * 10) {
+        return;
+    }
+    state.lastLog = now;
+    char gates[512]{};
+    int used = 0;
+    for (int index = 0; index < kLatchGateCount && used < static_cast<int>(sizeof(gates)); ++index) {
+        if (state.gates[index] != 0) {
+            used += snprintf(gates + used, sizeof(gates) - used, "%s%s %llu",
+                             used != 0 ? ", " : "", kLateLatchGateNames[index],
+                             static_cast<unsigned long long>(state.gates[index]));
+        }
+    }
+    const double n = state.compared != 0 ? static_cast<double>(state.compared) : 1.0;
+    Log("LateLatchLog: frames {%s}; %llu ticks after a latched frame: rotation off the tick "
+        "%.4f deg latched vs %.4f deg unlatched (mean); yaw error %.5f of %.5f rad turned, "
+        "pitch error %.5f of %.5f rad; pitch sign %d, tick n %d dtE %.6f.",
+        gates, static_cast<unsigned long long>(state.compared),
+        state.sumLatchedError / n, state.sumUnlatchedError / n, state.sumYawError / n,
+        state.sumYawTurn / n, state.sumPitchError / n, state.sumPitchTurn / n,
+        state.pitchSign, state.tickCount, state.tickDelta);
+    for (std::uint64_t& counter : state.gates) {
+        counter = 0;
+    }
+    state.compared = 0;
+    state.sumLatchedError = state.sumUnlatchedError = 0.0;
+    state.sumYawError = state.sumYawTurn = 0.0;
+    state.sumPitchError = state.sumPitchTurn = 0.0;
+}
+
+// Called from ApplyPrediction with the tick's view axis; true replaces the
+// presented rotation with the latched one.
+bool ApplyMouseLateLatch(const unsigned char* game, const float raw[9], float presented[9]) {
+    if (!g_mouseLateLatch || !g_lateLatchRuntimeEnabled.load(std::memory_order_relaxed) ||
+        g_d2Build == D2_BUILD_UNKNOWN) {
+        return false;
+    }
+    LateLatchSample sample{};
+    float latched[9]{};
+    memcpy(latched, raw, sizeof(latched));
+    const LateLatchGate gate = ComputeLateLatch(game, raw, latched, sample);
+    NoteLateLatchDiagnostics(gate, raw, latched, sample);
+    if (gate != kLatchApplied && gate != kLatchIdle) {
+        return false;
+    }
+    memcpy(presented, latched, sizeof(latched));
+    return true;
+}
+
+void ToggleMouseLateLatch() {
+    if (!g_mouseLateLatch) {
+        Log("Alt+Shift+F10: MouseLateLatch is disabled by configuration.");
+        return;
+    }
+    const bool nowEnabled = !g_lateLatchRuntimeEnabled.load(std::memory_order_relaxed);
+    g_lateLatchRuntimeEnabled.store(nowEnabled, std::memory_order_relaxed);
+    PlayToggleCue(nowEnabled ? ToggleCue::On : ToggleCue::Off);
+    Log("Alt+Shift+F10: mouse late latch %s.", nowEnabled ? "enabled" : "disabled");
+}
+
 void ApplyPrediction(void* destination, const void* source) {
     g_lastAlpha = std::numeric_limits<double>::quiet_NaN();
     TryApplyEngineFrameLimiter();
@@ -5217,6 +5808,8 @@ void ApplyPrediction(void* destination, const void* source) {
     const bool shiftIsDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
     if (f10IsDown && !g_f10WasDown && controlIsDown && altIsDown) {
         ToggleScreenParticleCorrection();
+    } else if (f10IsDown && !g_f10WasDown && altIsDown && shiftIsDown) {
+        ToggleMouseLateLatch();
     } else if (f10IsDown && !g_f10WasDown && controlIsDown && shiftIsDown) {
         ToggleRealTimeTurnPrediction();
     } else if (f10IsDown && !g_f10WasDown && controlIsDown && g_overlay) {
@@ -5259,13 +5852,19 @@ void ApplyPrediction(void* destination, const void* source) {
 
     Transform predicted{};
     double alpha = 0.0;
+    const bool realTimeTurn = UseRealTimeTurnPrediction();
     if (!PredictCamera(g_prediction, source, scaledTime, simulationTime, raw,
-                       UseRealTimeTurnPrediction(),
+                       realTimeTurn,
                        kMaximumStateInterval * SampleIntervalScale(), predicted,
                        alpha, CameraBehindDelay())) {
         return;
     }
     g_lastAlpha = alpha;
+    // Mouse look: the rotation the next tick will turn to with the input
+    // already queued, in place of the real-time rule's extrapolation.
+    if (realTimeTurn) {
+        ApplyMouseLateLatch(game, raw.axis, predicted.axis);
+    }
     if (IsFinite(predicted)) {
         WriteTransform(destination, predicted);
     }
