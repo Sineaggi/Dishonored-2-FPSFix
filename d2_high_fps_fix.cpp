@@ -519,6 +519,11 @@ bool g_stabilizeMouseSensitivity = false;
 // [Fix] HudCameraPrediction: 0 off, 1 on, 2 diagnostic (alternates off/on
 // every 5 s and logs both). See HookInGameSlot28 / HookMarkerUpdate.
 int g_hudCameraPrediction = 1;
+// [Fix] HudMarkersAfterCamera: on tick frames, order the component manager's
+// stage-7 task (in-game state update, HUD markers) after arkCpntPlayerCamera,
+// the same declaration the crosshair has. Read once: the update graph is
+// built once per process. See InstallHudMarkersAfterCamera.
+bool g_hudMarkersAfterCamera = true;
 bool g_stabilizeFirstPersonHands = false;
 bool g_realTimeTurnPrediction = false;
 bool g_sunCascadeReuseFix = true;  // [Fix] SunCascadeReuseFix (vanilla sun cascade collapse after loads)
@@ -1299,6 +1304,7 @@ void LoadConfiguration() {
     g_stabilizeMouseSensitivity = GetPrivateProfileIntW(
         L"Fix", L"StabilizeMouseSensitivity", 1, path) != 0;
     g_hudCameraPrediction = static_cast<int>(GetPrivateProfileIntW(L"Fix", L"HudCameraPrediction", 1, path));
+    g_hudMarkersAfterCamera = GetPrivateProfileIntW(L"Fix", L"HudMarkersAfterCamera", 1, path) != 0;
     g_stabilizeFirstPersonHands = GetPrivateProfileIntW(
         L"Fix", L"StabilizeFirstPersonHands", 0, path) != 0;
     g_realTimeTurnPrediction = GetPrivateProfileIntW(
@@ -8077,11 +8083,13 @@ void UpdateAutoAbSchedule(const PresentationContext& context) {
 const void* g_lastCopySource = nullptr;
 void NoteHudPoseAtCopy(const Transform& rendered);
 void NoteHudRawAtCopy(const void* source);
+void NoteTickMarkersAtCopy(const void* source);
 
 extern "C" void* __fastcall HookCopyView(void* destination, const void* source) {
     void* result = g_originalCopyView(destination, source);
     g_lastCopySource = source;
     NoteHudRawAtCopy(source);
+    NoteTickMarkersAtCopy(source);
     const Transform rawCamera = ReadTransform(destination);
     NoteCameraCutCopyView(source, rawCamera);
     UpdateClockTimeScaleMonitor();
@@ -19421,6 +19429,9 @@ using PassThrough12FnH = std::uint64_t(__fastcall*)(std::uint64_t, std::uint64_t
 PassThrough12FnH g_originalInGameSlot28 = nullptr;
 PassThrough12FnH g_originalMarkerUpdate = nullptr;
 thread_local bool t_hudNoTickStateUpdate = false;
+// Return RVA of the in-game state slot +0x28 call that is running on this
+// thread (tick frames and the bodies after the copy), 0 outside it.
+thread_local std::uintptr_t t_hudSlotCaller = 0;
 std::uint64_t g_hudNoTickSlotCalls = 0;
 bool g_hudPoseValid = false;   // this frame's markers used g_hudPose
 bool g_hudPosePredicted = false;
@@ -19446,10 +19457,14 @@ LARGE_INTEGER g_hudLastLog{};
 std::uint64_t __fastcall HookInGameSlot28(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d,
                                           std::uint64_t e, std::uint64_t f, std::uint64_t g, std::uint64_t h,
                                           std::uint64_t i, std::uint64_t j, std::uint64_t k, std::uint64_t l) {
-    const bool noTick = reinterpret_cast<std::uintptr_t>(_ReturnAddress()) ==
-                        g_executableBase + ByBuild(0x8AD413, 0xA39057);
+    const std::uintptr_t returnRva = reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - g_executableBase;
+    const bool noTick = returnRva == ByBuild(0x8AD413, 0xA39057);
     if (!noTick) {
-        return g_originalInGameSlot28(a, b, c, d, e, f, g, h, i, j, k, l);
+        const std::uintptr_t previous = t_hudSlotCaller;
+        t_hudSlotCaller = returnRva;
+        const std::uint64_t result = g_originalInGameSlot28(a, b, c, d, e, f, g, h, i, j, k, l);
+        t_hudSlotCaller = previous;
+        return result;
     }
     ++g_hudNoTickSlotCalls;
     t_hudNoTickStateUpdate = true;
@@ -19531,10 +19546,101 @@ bool EvaluatePredictionWithoutAdvancing(const void* view, const Transform& raw, 
            IsFinite(predicted);
 }
 
+// Tick-frame marker pose check (HudMarkersAfterCamera). Each marker update
+// outside the no-tick body samples the raw view pose, keyed by the slot +0x28
+// caller; the next view copy compares it with the raw pose the frame renders
+// from. Equal bytes = the markers saw this frame's camera; different = they
+// ran before the camera job wrote it (or after the copy, for the later bodies).
+struct TickMarkerCallerStats {
+    std::uintptr_t caller = 0;
+    std::uint64_t calls = 0;
+    std::uint64_t compared = 0;
+    std::uint64_t changed = 0;
+    double sumAngle = 0.0;
+    double maxAngle = 0.0;
+};
+constexpr std::size_t kTickMarkerCallers = 6;
+TickMarkerCallerStats g_tickMarkerStats[kTickMarkerCallers];
+struct TickMarkerSample {
+    std::size_t statsIndex;
+    ViewPoseBytes bytes;
+    Transform pose;
+};
+TickMarkerSample g_tickMarkerPending[4];
+std::size_t g_tickMarkerPendingCount = 0;
+SRWLOCK g_tickMarkerLock = SRWLOCK_INIT;
+
+void NoteTickMarkerPose(std::uintptr_t caller) {
+    if (g_hudCameraPrediction == 0) {
+        return;
+    }
+    const void* view = g_lastCopySource;
+    if (view == nullptr) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_tickMarkerLock);
+    std::size_t index = kTickMarkerCallers;
+    for (std::size_t i = 0; i < kTickMarkerCallers; ++i) {
+        if (g_tickMarkerStats[i].caller == caller || g_tickMarkerStats[i].calls == 0) {
+            g_tickMarkerStats[i].caller = caller;
+            index = i;
+            break;
+        }
+    }
+    if (index < kTickMarkerCallers) {
+        ++g_tickMarkerStats[index].calls;
+        if (g_tickMarkerPendingCount < std::size(g_tickMarkerPending)) {
+            TickMarkerSample& sample = g_tickMarkerPending[g_tickMarkerPendingCount++];
+            sample.statsIndex = index;
+            sample.bytes = ReadViewPoseBytes(view);
+            sample.pose = ReadTransform(view);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_tickMarkerLock);
+}
+
+void NoteTickMarkersAtCopy(const void* source) {
+    AcquireSRWLockExclusive(&g_tickMarkerLock);
+    if (source != nullptr && g_tickMarkerPendingCount != 0) {
+        const ViewPoseBytes now = ReadViewPoseBytes(source);
+        const Transform pose = ReadTransform(source);
+        for (std::size_t i = 0; i < g_tickMarkerPendingCount; ++i) {
+            const TickMarkerSample& sample = g_tickMarkerPending[i];
+            TickMarkerCallerStats& stats = g_tickMarkerStats[sample.statsIndex];
+            ++stats.compared;
+            if (memcmp(&now, &sample.bytes, sizeof(now)) != 0) {
+                ++stats.changed;
+                const double angle = RotationDistanceDegrees(sample.pose, pose);
+                stats.sumAngle += angle;
+                stats.maxAngle = std::max(stats.maxAngle, angle);
+            }
+        }
+    }
+    g_tickMarkerPendingCount = 0;
+    ReleaseSRWLockExclusive(&g_tickMarkerLock);
+}
+
+void LogTickMarkerStats() {
+    AcquireSRWLockShared(&g_tickMarkerLock);
+    for (const TickMarkerCallerStats& stats : g_tickMarkerStats) {
+        if (stats.calls == 0) {
+            continue;
+        }
+        Log("HudMarkersAfterCamera=%d: markers from slot caller +0x%llX: calls %llu, compared at copy %llu, "
+            "view pose differed %llu (mean %.4f max %.4f deg when it did).",
+            g_hudMarkersAfterCamera ? 1 : 0, static_cast<unsigned long long>(stats.caller),
+            static_cast<unsigned long long>(stats.calls), static_cast<unsigned long long>(stats.compared),
+            static_cast<unsigned long long>(stats.changed),
+            stats.changed ? stats.sumAngle / static_cast<double>(stats.changed) : 0.0, stats.maxAngle);
+    }
+    ReleaseSRWLockShared(&g_tickMarkerLock);
+}
+
 std::uint64_t __fastcall HookMarkerUpdate(std::uint64_t a, std::uint64_t b, std::uint64_t c, std::uint64_t d,
                                                 std::uint64_t e, std::uint64_t f, std::uint64_t g, std::uint64_t h,
                                                 std::uint64_t i, std::uint64_t j, std::uint64_t k, std::uint64_t l) {
     if (!t_hudNoTickStateUpdate) {
+        NoteTickMarkerPose(t_hudSlotCaller);
         return g_originalMarkerUpdate(a, b, c, d, e, f, g, h, i, j, k, l);
     }
     ++g_hudCalls;
@@ -19610,6 +19716,10 @@ void NoteHudPoseAtCopy(const Transform& rendered) {
         g_hudStats[0].maxAngle, mean(g_hudStats[0], g_hudStats[0].sumDistance),
         static_cast<unsigned long long>(g_hudStats[1].frames), mean(g_hudStats[1], g_hudStats[1].sumAngle),
         g_hudStats[1].maxAngle, mean(g_hudStats[1], g_hudStats[1].sumDistance));
+    LogTickMarkerStats();
+    Log("HudMarkersAfterCamera: order record %s.", g_hudOrderState == 2 ? "appended before the graph build"
+                                                  : g_hudOrderState == 1 ? "patched, but the graph build has not run since"
+                                                                         : "not installed");
 }
 
 constexpr D2Addr kMarkerUpdateAddr = {
@@ -19617,6 +19727,118 @@ constexpr D2Addr kMarkerUpdateAddr = {
     {{0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0xB9, 0x96, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9},
      {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0xB9, 0x96, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9}},
     {16, 16}, {0, 0}, "func (HUD marker update; push rbx / sub rsp,20h / cmp byte [rcx+96h],0 / mov rbx,rcx)"};
+
+// HudMarkersAfterCamera (re-corpus notes/fpsfix-requests.md 1b addition 2).
+// The component update graph is built once, by 0x7E93F0 [GOG 0x94C5F0],
+// called from the idGameLocal constructor at 0x8A4054 [0xA2EF6F]. Before that
+// call, one extra record goes into the arkCpntManagerUpdate descriptor's
+// stage-7 list: "after arkCpntPlayerCamera", the record the crosshair declares
+// (0x726266 [0x8618CA]). Steam has the adder AddStageDependency 0x706F60; GOG
+// inlines it, so the record is built here and passed to the list append
+// 0x840800 with the list at descriptor+0xA8. The build call's rel32 is pointed
+// at a stub that appends once and jumps to the build with the registers intact.
+int g_hudOrderState = 0;  // 0 not installed, 1 call patched, 2 record appended
+std::atomic<bool> g_hudOrderAppended{false};
+
+struct ComponentDependencyRecord {  // 0x18 bytes, copied by the list append
+    const void* prerequisiteType;
+    const char* reason;
+    bool exactType;
+    unsigned char padding[7];
+};
+
+extern "C" void __fastcall AppendMarkerAfterCameraRecord() {
+    if (g_hudOrderAppended.exchange(true)) {
+        return;  // the descriptor lives for the process: append only once
+    }
+    const std::uintptr_t base = g_executableBase;
+    const auto* reason = reinterpret_cast<const char*>(base + ByBuild(0x1B655A0, 0x1E93F90));
+    if (g_d2Build == D2_BUILD_STEAM) {
+        using AddStageDependencyFn = void(__fastcall*)(void* descriptor, const void* type, int stage,
+                                                       const char* reason, bool exactType);
+        reinterpret_cast<AddStageDependencyFn>(base + 0x706F60)(
+            reinterpret_cast<void*>(base + 0x39F2A70), reinterpret_cast<const void*>(base + 0x39D7480), 7,
+            reason, false);
+    } else {
+        using ListAppendFn = void(__fastcall*)(void* list, const ComponentDependencyRecord* record);
+        ComponentDependencyRecord record{};
+        record.prerequisiteType = reinterpret_cast<const void*>(base + 0x3C28C60);
+        record.reason = reason;
+        record.exactType = false;
+        reinterpret_cast<ListAppendFn>(base + 0x840800)(reinterpret_cast<void*>(base + 0x3C3FCA8), &record);
+    }
+    g_hudOrderState = 2;
+}
+
+bool InstallHudMarkersAfterCamera() {
+    if (!g_hudMarkersAfterCamera || (g_d2Build != D2_BUILD_STEAM && g_d2Build != D2_BUILD_GOG)) {
+        return false;
+    }
+    const std::uintptr_t base = g_executableBase;
+    const bool steam = g_d2Build == D2_BUILD_STEAM;
+    auto* buildCall = reinterpret_cast<unsigned char*>(base + (steam ? 0x8A4054 : 0xA2EF6F));
+    const unsigned char buildCallBytes[2][5] = {{0xE8, 0x97, 0x53, 0xF4, 0xFF}, {0xE8, 0x7C, 0xD6, 0xF1, 0xFF}};
+    // The crosshair's stage-7 record: proves the adder/append address.
+    const auto* crosshairCall = reinterpret_cast<const unsigned char*>(base + (steam ? 0x726266 : 0x8618CA));
+    const unsigned char crosshairBytes[2][5] = {{0xE8, 0xF5, 0x0C, 0xFE, 0xFF}, {0xE8, 0x31, 0xEF, 0xFD, 0xFF}};
+    static const char kReason[] = "need final camera position";
+    const auto* reason = reinterpret_cast<const char*>(base + (steam ? 0x1B655A0 : 0x1E93F90));
+    if (memcmp(buildCall, buildCallBytes[steam ? 0 : 1], 5) != 0 ||
+        memcmp(crosshairCall, crosshairBytes[steam ? 0 : 1], 5) != 0 ||
+        memcmp(reason, kReason, sizeof(kReason)) != 0) {
+        Log("HudMarkersAfterCamera not installed: bytes do not match this build "
+            "(or the update graph was already built and the call site changed).");
+        return false;
+    }
+    const std::uintptr_t build = base + (steam ? 0x7E93F0 : 0x94C5F0);
+    enum : std::size_t { kAppendFn, kBuildFn, kSlots };
+    StubBuilder b;
+    // Entered by call (rsp = 8 mod 16). Keep the build's arguments.
+    b.emit({0x51, 0x52, 0x41, 0x50, 0x41, 0x51});        // push rcx, rdx, r8, r9  (rsp = 8 mod 16)
+    b.emit({0x48, 0x83, 0xEC, 0x68});                    // sub rsp,68h            (aligned)
+    b.emit({0x0F, 0x11, 0x44, 0x24, 0x20});              // movups [rsp+20h],xmm0
+    b.emit({0x0F, 0x11, 0x4C, 0x24, 0x30});              // movups [rsp+30h],xmm1
+    b.emit({0x0F, 0x11, 0x54, 0x24, 0x40});              // movups [rsp+40h],xmm2
+    b.emit({0x0F, 0x11, 0x5C, 0x24, 0x50});              // movups [rsp+50h],xmm3
+    b.emitRip({0xFF, 0x15}, kAppendFn);                  // call [rip+Append]
+    b.emit({0x0F, 0x10, 0x44, 0x24, 0x20});              // movups xmm0,[rsp+20h]
+    b.emit({0x0F, 0x10, 0x4C, 0x24, 0x30});              // movups xmm1,[rsp+30h]
+    b.emit({0x0F, 0x10, 0x54, 0x24, 0x40});              // movups xmm2,[rsp+40h]
+    b.emit({0x0F, 0x10, 0x5C, 0x24, 0x50});              // movups xmm3,[rsp+50h]
+    b.emit({0x48, 0x83, 0xC4, 0x68});                    // add rsp,68h
+    b.emit({0x41, 0x59, 0x41, 0x58, 0x5A, 0x59});        // pop r9, r8, rdx, rcx
+    b.emitRip({0xFF, 0x25}, kBuildFn);                   // jmp [rip+build]  (returns to the constructor)
+    const std::uintptr_t slots[kSlots] = {reinterpret_cast<std::uintptr_t>(&AppendMarkerAfterCameraRecord), build};
+    unsigned char* stub = b.Commit(reinterpret_cast<std::uintptr_t>(buildCall), slots, kSlots);
+    if (stub == nullptr) {
+        Log("HudMarkersAfterCamera not installed: no stub memory near the build call.");
+        return false;
+    }
+    const std::int64_t rel = reinterpret_cast<std::intptr_t>(stub) - (reinterpret_cast<std::intptr_t>(buildCall) + 5);
+    if (rel < INT32_MIN || rel > INT32_MAX) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        Log("HudMarkersAfterCamera not installed: stub out of call range.");
+        return false;
+    }
+    const std::int32_t rel32 = static_cast<std::int32_t>(rel);
+    DWORD oldProtection = 0;
+    if (!VirtualProtect(buildCall + 1, 4, PAGE_EXECUTE_READWRITE, &oldProtection)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        Log("HudMarkersAfterCamera not installed: VirtualProtect failed.");
+        return false;
+    }
+    memcpy(buildCall + 1, &rel32, sizeof(rel32));
+    FlushInstructionCache(GetCurrentProcess(), buildCall, 5);
+    DWORD ignored = 0;
+    VirtualProtect(buildCall + 1, 4, oldProtection, &ignored);
+    if (g_hudOrderState == 0) {
+        g_hudOrderState = 1;
+    }
+    Log("Installed HudMarkersAfterCamera (component manager after the player camera in stage 7, "
+        "build call +0x%llX, %s).",
+        static_cast<unsigned long long>(buildCall - reinterpret_cast<unsigned char*>(base)), BuildName());
+    return true;
+}
 
 bool InstallHudCameraPredictionHook() {
     if (g_hudCameraPrediction == 0) {
@@ -19682,6 +19904,7 @@ DWORD WINAPI InstallThread(void*) {
     }
     if (InstallHook()) {
         InstallMouseLookDeltaPatch();
+        InstallHudMarkersAfterCamera();
         InstallHudCameraPredictionHook();
         InstallSourceLevelHooks();
         if (g_sourceLevelInstalled) {
