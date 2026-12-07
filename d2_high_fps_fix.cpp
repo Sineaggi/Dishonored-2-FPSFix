@@ -188,10 +188,6 @@ struct GameBuildLayout {
     // The Steam pose-upload function returns a bool in AL only, leaving the
     // upper bits of RAX unspecified.
     bool skinnedPoseUploadReturnsByte;
-    // Builds where the shadow caster-list builders have not been located
-    // force ShadowTransforms off instead of failing the whole plugin.
-    bool shadowCasterBuildSupported;
-    std::array<HookSiteLayout, 2> shadowCasterBuild;
     // Source-level transform layer (SourceLevelTransforms). Builds where the
     // render-world flush and render-model MarkDirty/Commit have not been
     // located leave this unsupported and the layer disables itself.
@@ -262,17 +258,6 @@ constexpr GameBuildLayout kGogLayout = {
         0x80, 0xB9, 0xB1, 0x1F, 0x00, 0x00, 0x00,
     }},
     false,
-    true,
-    {{
-        {0x3CA3B0, 15, {
-            0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10,
-            0x48, 0x89, 0x4C, 0x24, 0x08,
-        }},
-        {0x3CACE0, 15, {
-            0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10,
-            0x48, 0x89, 0x4C, 0x24, 0x08,
-        }},
-    }},
     // Source-level layer and load-screen gate: mapped from the Steam layout by
     // tools/gog (d2_addresses.h, 2026-12-03). Same vtable slots and object
     // offsets; GOG's MarkDirty/Commit inline their first flag writes.
@@ -332,8 +317,6 @@ constexpr GameBuildLayout kSteamLayout = {
         0x80, 0xB9, 0xB1, 0x1F, 0x00, 0x00, 0x00,
     }},
     true,
-    false,
-    {},
     true,
     {0x1B08868, {0x238A50, 0x239790, 0x239120, 0x2396D0}},
     0xD8,
@@ -417,17 +400,6 @@ constexpr std::size_t kSourceDirtyCapacity = 32768;
 // restored and the track is dropped.
 constexpr std::uint32_t kSourceIdleTicksBeforeDrop = 3;
 
-constexpr std::size_t kShadowCasterBuildHookLength = 15;
-constexpr unsigned char
-    kExpectedShadowCasterBuildBytes[2][kShadowCasterBuildHookLength] = {
-    {0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10,
-     0x48, 0x89, 0x4C, 0x24, 0x08},
-    {0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x54, 0x24, 0x10,
-     0x48, 0x89, 0x4C, 0x24, 0x08},
-};
-constexpr std::size_t kShadowCasterEntryStride = 0x30;
-constexpr std::size_t kShadowCasterMatrixPointerOffset = 0x08;
-constexpr std::size_t kShadowCasterProxyCapacity = 4096;
 
 constexpr std::size_t kSkinnedModelSize = 0x2130;
 constexpr std::size_t kSkinnedPoseUploadFlagsOffset = 0x1FB0;
@@ -453,9 +425,6 @@ constexpr double kMaximumWorldStateInterval = 0.050;
 constexpr double kMaximumWorldPositionJump = 64.0;
 constexpr double kMaximumWorldRotationJumpDegrees = 90.0;
 constexpr std::uint64_t kWorldTransformStaleFrames = 600;
-constexpr std::size_t kShadowCorrectionCapacity = 4096;
-constexpr std::size_t kShadowCorrectionProbeLimit = 32;
-constexpr std::uint64_t kShadowCorrectionMaximumAge = 2;
 
 constexpr std::size_t kViewOriginOffset = 0xA8;
 constexpr std::size_t kViewOriginDuplicateOffset = 0xC0;
@@ -472,7 +441,6 @@ constexpr double kPi = 3.14159265358979323846;
 HMODULE g_pluginModule = nullptr;
 std::uintptr_t g_executableBase = 0;
 void* g_relay = nullptr;
-std::array<void*, 2> g_shadowCasterBuildTrampolines{};
 void* g_skinnedPoseUploadTrampoline = nullptr;
 bool g_mouseLookDeltaPatched = false;
 // The float the mouse-look stub fills each tick (n/120), for the
@@ -506,7 +474,6 @@ bool g_realTimeTurnPrediction = false;
 bool g_sunCascadeReuseFix = true;  // [Fix] SunCascadeReuseFix (vanilla sun cascade collapse after loads)
 bool g_interpolateWorldTransforms = false;
 bool g_interpolateCinematicTransforms = false;
-bool g_interpolateShadowTransforms = false;
 bool g_interpolateFirstPersonSkeletons = false;
 bool g_interpolateWorldSkeletons = false;
 bool g_interpolateCinematicSkeletons = false;
@@ -652,16 +619,6 @@ std::atomic<int> g_frameLimiterState{0};
 std::atomic<int> g_mouseStabilizationState{0};
 std::atomic<int> g_worldTransformRenderState{0};
 std::atomic<std::uint64_t> g_worldTransformAdjustedCount{0};
-std::atomic<std::uint64_t> g_shadowMatrixCalls{0};
-std::atomic<std::uint64_t> g_shadowMatrixDirectMatches{0};
-std::atomic<std::uint64_t> g_shadowMatrixContentMatches{0};
-std::atomic<std::uint64_t> g_shadowMatrixAmbiguousMatches{0};
-std::atomic<std::uint64_t> g_shadowMatrixAdjusted{0};
-std::atomic<std::uint64_t> g_shadowMatrixCacheMisses{0};
-std::atomic<std::uint64_t> g_shadowMatrixUnreadable{0};
-std::atomic<std::uint64_t> g_shadowCasterProxyCalls{0};
-std::atomic<std::uint64_t> g_shadowCasterProxyLists{0};
-std::atomic<std::uint64_t> g_shadowCasterProxyCapacityMisses{0};
 std::atomic<int> g_worldSkeletalRenderState{0};
 std::atomic<std::uint64_t> g_worldSkeletalAdjustedCount{0};
 std::atomic<int> g_firstPersonSkeletalRenderState{0};
@@ -736,13 +693,6 @@ using CopyViewFn = void*(__fastcall*)(void*, const void*);
 CopyViewFn g_originalCopyView = nullptr;
 
 
-using ShadowCasterBuildFnA = unsigned char(__fastcall*)(
-    void*, void*, std::uint64_t*, float*, void*, float);
-using ShadowCasterBuildFnB = unsigned char(__fastcall*)(
-    void*, void*, std::uint64_t*, float*, void*, float, std::uint32_t, void*);
-ShadowCasterBuildFnA g_originalShadowCasterBuildA = nullptr;
-ShadowCasterBuildFnB g_originalShadowCasterBuildB = nullptr;
-
 using SkinnedPoseUploadFn = std::uint64_t(__fastcall*)(void*, void*);
 SkinnedPoseUploadFn g_originalSkinnedPoseUpload = nullptr;
 
@@ -781,16 +731,6 @@ PredictionState g_prediction;
 struct Matrix4 {
     float values[16]{};
 };
-
-struct ShadowCasterProxyStorage {
-    alignas(16) std::array<unsigned char,
-        kShadowCasterProxyCapacity * kShadowCasterEntryStride> entries{};
-    alignas(16) std::array<Matrix4, kShadowCasterProxyCapacity> matrices{};
-    std::array<unsigned char, kShadowCasterProxyCapacity> corrected{};
-    bool active = false;
-};
-
-thread_local ShadowCasterProxyStorage g_shadowCasterProxyStorage;
 
 struct RenderCorrectionState {
     Matrix4 currentDelta{};
@@ -849,19 +789,6 @@ bool RuntimeTransformInterpolationEnabled();
 bool RuntimeSkeletalInterpolationEnabled();
 bool RuntimeFirstPersonHandsEnabled();
 
-
-struct ShadowCorrectionEntry {
-    const void* matrix = nullptr;
-    std::uint64_t matrixHash = 0;
-    Matrix4 currentDelta{};
-    std::uint64_t presentationSerial = 0;
-};
-
-SRWLOCK g_shadowCorrectionLock = SRWLOCK_INIT;
-std::array<ShadowCorrectionEntry, kShadowCorrectionCapacity>
-    g_shadowCorrectionsByPointer{};
-std::array<ShadowCorrectionEntry, kShadowCorrectionCapacity>
-    g_shadowCorrectionsByContent{};
 
 struct SkeletalDiagnostics {
     std::atomic<std::uint64_t> calls{0};
@@ -1228,8 +1155,6 @@ void LoadConfiguration() {
         L"Interpolation", L"WorldTransforms", 0, path) != 0;
     g_interpolateCinematicTransforms = GetPrivateProfileIntW(
         L"Interpolation", L"CinematicTransforms", 0, path) != 0;
-    g_interpolateShadowTransforms = GetPrivateProfileIntW(
-        L"Interpolation", L"ShadowTransforms", 0, path) != 0;
     g_interpolateFirstPersonSkeletons = GetPrivateProfileIntW(
         L"Interpolation", L"FirstPersonSkeletons", 0, path) != 0;
     g_interpolateWorldSkeletons = GetPrivateProfileIntW(
@@ -1322,7 +1247,7 @@ void LoadConfiguration() {
         L"Diagnostics", L"TimeScaleLog", 1, path) != 0;
     Log("Configuration: UnlockAbove120=%u, MaxFPS=%d, StabilizeMouseSensitivity=%u, "
         "StabilizeFirstPersonHands=%u, RealTimeTurnPrediction=%u, "
-        "WorldTransforms=%u, CinematicTransforms=%u, ShadowTransforms=%u, "
+        "WorldTransforms=%u, CinematicTransforms=%u, "
         "FirstPersonSkeletons=%u, WorldSkeletons=%u, "
         "CinematicSkeletons=%u, AdaptivePerformanceGate=%u, "
         "FullInterpolationInCutscenes=%u, FullInterpolationInSlowMotion=%u, "
@@ -1333,7 +1258,6 @@ void LoadConfiguration() {
         g_realTimeTurnPrediction ? 1U : 0U,
         g_interpolateWorldTransforms ? 1U : 0U,
         g_interpolateCinematicTransforms ? 1U : 0U,
-        g_interpolateShadowTransforms ? 1U : 0U,
         g_interpolateFirstPersonSkeletons ? 1U : 0U,
         g_interpolateWorldSkeletons ? 1U : 0U,
         g_interpolateCinematicSkeletons ? 1U : 0U,
@@ -1699,16 +1623,6 @@ bool ValidateHookSignatures(const ExecutableImageLayout& image) {
         }
     }
 
-    if (g_interpolateShadowTransforms && g_layout->shadowCasterBuildSupported) {
-        for (const HookSiteLayout& site : g_layout->shadowCasterBuild) {
-            if (!ValidateHookSite(image, site, "shadow caster-build hook")) {
-                Log("Shadow correction layout/signature validation failed; "
-                    "patch not installed.");
-                return false;
-            }
-        }
-    }
-
     if (g_sourceLevelTransforms && g_layout->sourceLevelSupported &&
         !ValidateSourceLevelLayout(image)) {
         Log("Source-level transform layout/signature validation failed; "
@@ -1838,11 +1752,6 @@ bool VerifyExecutableLayout() {
         return false;
     }
 
-    if (g_interpolateShadowTransforms && !selected->shadowCasterBuildSupported) {
-        g_interpolateShadowTransforms = false;
-        Log("ShadowTransforms is not yet supported on the %s executable; "
-            "shadow-transform interpolation was disabled.", selected->name);
-    }
     if (g_autoContinueLoadScreen &&
         (!selected->autoContinueSupported || !g_sourceLevelTransforms ||
          !ValidateMutableDataRange(image, selected->commonObjectRva, 0x2000,
@@ -2598,32 +2507,6 @@ bool ValidateWorldTransformInterpolationMath() {
                                rejectedReflected);
 }
 
-std::uint64_t MatrixContentHash(const Matrix4& matrix) {
-    const auto* bytes = reinterpret_cast<const unsigned char*>(&matrix);
-    std::uint64_t hash = 1469598103934665603ULL;
-    for (std::size_t index = 0; index < sizeof(matrix); ++index) {
-        hash ^= bytes[index];
-        hash *= 1099511628211ULL;
-    }
-    return hash == 0 ? 1 : hash;
-}
-
-std::size_t ShadowMatrixPointerHash(const void* matrix) {
-    std::uintptr_t value = reinterpret_cast<std::uintptr_t>(matrix) >> 4;
-    value ^= value >> 17;
-    value *= static_cast<std::uintptr_t>(0x9E3779B97F4A7C15ULL);
-    return static_cast<std::size_t>(value) &
-           (kShadowCorrectionCapacity - 1);
-}
-
-std::size_t ShadowMatrixContentHash(std::uint64_t matrixHash) {
-    matrixHash ^= matrixHash >> 33;
-    matrixHash *= 0xff51afd7ed558ccdULL;
-    matrixHash ^= matrixHash >> 33;
-    return static_cast<std::size_t>(matrixHash) &
-           (kShadowCorrectionCapacity - 1);
-}
-
 // Ownerless exact-skinned models are limited to small cinematic controls,
 // except during slow motion, where full characters (for example in takedowns)
 // may also be ownerless. Every identity, rigidity, and continuity guard still
@@ -2931,230 +2814,6 @@ bool EvaluateFirstPersonAttachment(const void* renderModel, std::uintptr_t vtabl
     presentedOut = presented;
     ReleaseSRWLockExclusive(&g_firstPersonTrackLock);
     return true;
-}
-
-ShadowCorrectionEntry* FindShadowCorrectionByPointer(const void* matrix,
-                                                     std::uint64_t serial,
-                                                     bool create) {
-    static_assert((kShadowCorrectionCapacity &
-                   (kShadowCorrectionCapacity - 1)) == 0,
-                  "Shadow correction capacity must be a power of two");
-    const std::size_t base = ShadowMatrixPointerHash(matrix);
-    ShadowCorrectionEntry* stale = nullptr;
-    for (std::size_t probe = 0; probe < kShadowCorrectionProbeLimit; ++probe) {
-        ShadowCorrectionEntry& entry =
-            g_shadowCorrectionsByPointer[(base + probe) &
-                                         (kShadowCorrectionCapacity - 1)];
-        if (entry.matrix == matrix) {
-            return &entry;
-        }
-        if (entry.matrix == nullptr) {
-            if (!create) {
-                return nullptr;
-            }
-            return &entry;
-        }
-        if (stale == nullptr &&
-            entry.presentationSerial + kWorldTransformStaleFrames < serial) {
-            stale = &entry;
-        }
-    }
-    return create ? stale : nullptr;
-}
-
-bool ReadShadowCorrection(const void* matrix, const Matrix4& raw,
-                          std::uint64_t serial, Matrix4& delta) {
-    bool direct = false;
-    bool content = false;
-    bool ambiguous = false;
-    const std::uint64_t matrixHash = MatrixContentHash(raw);
-    AcquireSRWLockShared(&g_shadowCorrectionLock);
-    ShadowCorrectionEntry* pointerEntry =
-        FindShadowCorrectionByPointer(matrix, serial, false);
-    if (pointerEntry != nullptr &&
-        pointerEntry->matrixHash == matrixHash &&
-        pointerEntry->presentationSerial + kShadowCorrectionMaximumAge >= serial) {
-        delta = pointerEntry->currentDelta;
-        direct = true;
-    } else {
-        const std::size_t base = ShadowMatrixContentHash(matrixHash);
-        const ShadowCorrectionEntry* match = nullptr;
-        for (std::size_t probe = 0; probe < kShadowCorrectionProbeLimit; ++probe) {
-            const ShadowCorrectionEntry& entry =
-                g_shadowCorrectionsByContent[(base + probe) &
-                                             (kShadowCorrectionCapacity - 1)];
-            if (entry.matrix == nullptr) {
-                break;
-            }
-            if (entry.matrixHash != matrixHash ||
-                entry.presentationSerial + kShadowCorrectionMaximumAge < serial) {
-                continue;
-            }
-            if (match == nullptr || match->matrix == entry.matrix) {
-                match = &entry;
-            } else {
-                ambiguous = true;
-                match = nullptr;
-                break;
-            }
-        }
-        if (match != nullptr) {
-            delta = match->currentDelta;
-            content = true;
-        }
-    }
-    ReleaseSRWLockShared(&g_shadowCorrectionLock);
-
-    if (direct) {
-        g_shadowMatrixDirectMatches.fetch_add(1, std::memory_order_relaxed);
-    } else if (content) {
-        g_shadowMatrixContentMatches.fetch_add(1, std::memory_order_relaxed);
-    } else if (ambiguous) {
-        g_shadowMatrixAmbiguousMatches.fetch_add(1,
-                                                  std::memory_order_relaxed);
-    } else {
-        g_shadowMatrixCacheMisses.fetch_add(1, std::memory_order_relaxed);
-    }
-    return direct || content;
-}
-
-bool BuildShadowMatrix(const float* source, Matrix4& corrected) {
-    g_shadowMatrixCalls.fetch_add(1, std::memory_order_relaxed);
-    if (!RuntimeTransformInterpolationEnabled() ||
-        !g_interpolateShadowTransforms ||
-        source == nullptr) {
-        return false;
-    }
-    // The caster list can contain entries that the engine rejects before it
-    // ever loads the full matrix.  The proxy builder examines entries before
-    // those engine-side tests, so do not assume every non-null pointer is
-    // currently readable merely because it occupies the matrix slot.
-    if (source == nullptr) {
-        g_shadowMatrixUnreadable.fetch_add(1, std::memory_order_relaxed);
-        return false;
-    }
-    Matrix4 raw{};
-    memcpy(&raw, source, sizeof(raw));
-    if (!IsFinite(raw)) {
-        return false;
-    }
-    const std::uint64_t serial =
-        g_presentationSerial.load(std::memory_order_acquire);
-    if (serial == 0) {
-        return false;
-    }
-    Matrix4 currentDelta{};
-    if (!ReadShadowCorrection(source, raw, serial, currentDelta)) {
-        return false;
-    }
-    corrected = MultiplyMatrices4(currentDelta, raw);
-    if (!IsFinite(corrected)) {
-        return false;
-    }
-    g_shadowMatrixAdjusted.fetch_add(1, std::memory_order_relaxed);
-    return true;
-}
-
-bool BuildShadowCasterProxyList(std::uint64_t* sourceList,
-                                std::uint64_t (&proxyList)[2]) {
-    g_shadowCasterProxyCalls.fetch_add(1, std::memory_order_relaxed);
-    if (!RuntimeTransformInterpolationEnabled() ||
-        !g_interpolateShadowTransforms ||
-        sourceList == nullptr) {
-        return false;
-    }
-    const std::size_t count =
-        static_cast<std::size_t>(sourceList[1] & 0x00FFFFFFULL);
-    if (count == 0) {
-        return false;
-    }
-    if (count > kShadowCasterProxyCapacity) {
-        g_shadowCasterProxyCapacityMisses.fetch_add(
-            1, std::memory_order_relaxed);
-        return false;
-    }
-    const auto* sourceEntries = reinterpret_cast<const unsigned char*>(
-        sourceList[0]);
-    const std::size_t byteCount = count * kShadowCasterEntryStride;
-    if (sourceEntries == nullptr) {
-        return false;
-    }
-
-    ShadowCasterProxyStorage& storage = g_shadowCasterProxyStorage;
-    bool anyCorrected = false;
-    for (std::size_t index = 0; index < count; ++index) {
-        const unsigned char* sourceEntry =
-            sourceEntries + index * kShadowCasterEntryStride;
-        const float* matrix = nullptr;
-        memcpy(&matrix, sourceEntry + kShadowCasterMatrixPointerOffset,
-               sizeof(matrix));
-        storage.corrected[index] = 0;
-        if (matrix != nullptr &&
-            BuildShadowMatrix(matrix, storage.matrices[index])) {
-            storage.corrected[index] = 1;
-            anyCorrected = true;
-        }
-    }
-    if (!anyCorrected) {
-        return false;
-    }
-
-    memcpy(storage.entries.data(), sourceEntries, byteCount);
-    for (std::size_t index = 0; index < count; ++index) {
-        if (storage.corrected[index] == 0) {
-            continue;
-        }
-        unsigned char* proxyEntry =
-            storage.entries.data() + index * kShadowCasterEntryStride;
-        const float* correctedMatrix = storage.matrices[index].values;
-        memcpy(proxyEntry + kShadowCasterMatrixPointerOffset,
-               &correctedMatrix, sizeof(correctedMatrix));
-    }
-    proxyList[0] = reinterpret_cast<std::uint64_t>(storage.entries.data());
-    proxyList[1] = sourceList[1];
-    g_shadowCasterProxyLists.fetch_add(1, std::memory_order_relaxed);
-    return true;
-}
-
-extern "C" unsigned char __fastcall HookShadowCasterBuildA(
-    void* state, void* parameter, std::uint64_t* casterList, float* origin,
-    void* viewMatrix, float clipDistance) {
-    ShadowCasterProxyStorage& storage = g_shadowCasterProxyStorage;
-    if (storage.active) {
-        return g_originalShadowCasterBuildA(
-            state, parameter, casterList, origin, viewMatrix, clipDistance);
-    }
-    storage.active = true;
-    std::uint64_t proxyList[2]{};
-    std::uint64_t* selectedList =
-        BuildShadowCasterProxyList(casterList, proxyList) ? proxyList
-                                                          : casterList;
-    const unsigned char result = g_originalShadowCasterBuildA(
-        state, parameter, selectedList, origin, viewMatrix, clipDistance);
-    storage.active = false;
-    return result;
-}
-
-extern "C" unsigned char __fastcall HookShadowCasterBuildB(
-    void* state, void* parameter, std::uint64_t* casterList, float* origin,
-    void* viewMatrix, float clipDistance, std::uint32_t maskIndex,
-    void* maskContext) {
-    ShadowCasterProxyStorage& storage = g_shadowCasterProxyStorage;
-    if (storage.active) {
-        return g_originalShadowCasterBuildB(
-            state, parameter, casterList, origin, viewMatrix, clipDistance,
-            maskIndex, maskContext);
-    }
-    storage.active = true;
-    std::uint64_t proxyList[2]{};
-    std::uint64_t* selectedList =
-        BuildShadowCasterProxyList(casterList, proxyList) ? proxyList
-                                                          : casterList;
-    const unsigned char result = g_originalShadowCasterBuildB(
-        state, parameter, selectedList, origin, viewMatrix, clipDistance,
-        maskIndex, maskContext);
-    storage.active = false;
-    return result;
 }
 
 // Change detection for joint palettes. Processes eight bytes per step (a
@@ -4855,8 +4514,7 @@ bool ReadPresentationContext(PresentationContext& context) {
 
 bool HasConfiguredTransformInterpolationLayers() {
     return g_interpolateWorldTransforms ||
-           g_interpolateCinematicTransforms ||
-           g_interpolateShadowTransforms;
+           g_interpolateCinematicTransforms;
 }
 
 bool HasConfiguredSkeletalInterpolationLayers() {
@@ -15895,84 +15553,6 @@ HRESULT MailboxResizeBuffers(IDXGISwapChain* swapChain, UINT bufferCount, UINT w
     return result;
 }
 
-bool InstallShadowCasterBuildHooks() {
-    if (!g_interpolateShadowTransforms) {
-        Log("Shadow-transform interpolation is disabled by configuration.");
-        return false;
-    }
-    const std::array<HookSiteLayout, 2>& sites = g_layout->shadowCasterBuild;
-    std::array<unsigned char*, 2> entries{};
-    const std::array<const void*, 2> hooks = {
-        reinterpret_cast<const void*>(&HookShadowCasterBuildA),
-        reinterpret_cast<const void*>(&HookShadowCasterBuildB),
-    };
-    for (std::size_t index = 0; index < entries.size(); ++index) {
-        const HookSiteLayout& site = sites[index];
-        entries[index] = reinterpret_cast<unsigned char*>(
-            g_executableBase + site.rva);
-        if (memcmp(entries[index], site.bytes.data(), site.length) != 0) {
-            Log("Shadow caster-build entry %llu bytes do not match; shadow "
-                "transforms were not installed.",
-                static_cast<unsigned long long>(index));
-            return false;
-        }
-        auto* trampoline = static_cast<unsigned char*>(VirtualAlloc(
-            nullptr, 0x1000, MEM_RESERVE | MEM_COMMIT,
-            PAGE_EXECUTE_READWRITE));
-        if (trampoline == nullptr) {
-            for (void* allocation : g_shadowCasterBuildTrampolines) {
-                if (allocation != nullptr) {
-                    VirtualFree(allocation, 0, MEM_RELEASE);
-                }
-            }
-            g_shadowCasterBuildTrampolines = {};
-            Log("Unable to allocate shadow caster-build trampolines; shadow "
-                "transforms were not installed.");
-            return false;
-        }
-        memcpy(trampoline, entries[index], site.length);
-        WriteAbsoluteIndirectJump(trampoline + site.length,
-                                  entries[index] + site.length);
-        FlushInstructionCache(GetCurrentProcess(), trampoline,
-                              site.length + kAbsoluteJumpLength);
-        g_shadowCasterBuildTrampolines[index] = trampoline;
-    }
-
-    const std::size_t protectedLength = static_cast<std::size_t>(
-        entries.back() - entries.front()) + sites.back().length;
-    DWORD oldProtection = 0;
-    if (!VirtualProtect(entries.front(), protectedLength,
-                        PAGE_EXECUTE_READWRITE, &oldProtection)) {
-        for (void* allocation : g_shadowCasterBuildTrampolines) {
-            VirtualFree(allocation, 0, MEM_RELEASE);
-        }
-        g_shadowCasterBuildTrampolines = {};
-        Log("VirtualProtect failed for shadow caster-build entries; shadow "
-            "transforms were not installed.");
-        return false;
-    }
-    g_originalShadowCasterBuildA = reinterpret_cast<ShadowCasterBuildFnA>(
-        g_shadowCasterBuildTrampolines[0]);
-    g_originalShadowCasterBuildB = reinterpret_cast<ShadowCasterBuildFnB>(
-        g_shadowCasterBuildTrampolines[1]);
-    for (std::size_t index = 0; index < entries.size(); ++index) {
-        unsigned char patch[kMaximumHookLength]{};
-        memset(patch, 0x90, sizeof(patch));
-        WriteAbsoluteIndirectJump(patch, hooks[index]);
-        memcpy(entries[index], patch, sites[index].length);
-    }
-    FlushInstructionCache(GetCurrentProcess(), entries.front(),
-                          protectedLength);
-    DWORD ignored = 0;
-    VirtualProtect(entries.front(), protectedLength, oldProtection, &ignored);
-
-    Log("Installed coherent renderer-only shadow caster-list proxies at build "
-        "RVAs 0x%llX and 0x%llX.",
-        static_cast<unsigned long long>(sites[0].rva),
-        static_cast<unsigned long long>(sites[1].rva));
-    return true;
-}
-
 // Makes the mouse-look scaler divide by the tick's unscaled length, n/120 s
 // (n = substeps this tick, int32 at clock+0x198), in place of timer 0's real
 // frame time. The scaler runs once per tick and the look counts it divides
@@ -18467,7 +18047,6 @@ DWORD WINAPI InstallThread(void*) {
         }
         InstallCameraCutLogHooks();
         InstallSkinnedPoseUploadHook();
-        InstallShadowCasterBuildHooks();
         if (g_renderWorldExportEnabled) {
             InstallViewParmSetupHook();
             InstallModelMatricesHook();
