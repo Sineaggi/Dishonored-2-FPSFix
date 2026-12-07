@@ -859,6 +859,10 @@ struct PresentationContext {
     // Slow motion only: how far presentation trails scaledTime, so the
     // presented time never passes the newest tick (see UpdatePresentDelay).
     double presentDelay = 0.0;
+    // This frame presents one tick behind (PresentOneTickBehind, or slow
+    // motion with its present-behind rule); every reader tests this field so
+    // one frame never mixes rules.
+    bool presentBehind = false;
     std::uint64_t serial = 0;
     bool valid = false;
 };
@@ -886,6 +890,8 @@ void PublishPresentationContext();
 bool ReadPresentationContext(PresentationContext& context);
 double SampleIntervalScale();
 bool PresentBehindActive(double intervalScale);
+struct PresentationContext;
+bool PresentBehindActive(const PresentationContext& context);
 void ChoosePresentBehindForFrame();
 double CameraBehindDelay();
 double PresentBehindAlpha(double presentTime, double previousTime, double currentTime);
@@ -3255,7 +3261,7 @@ bool BuildWorldTransformCorrection(const void* renderModel,
         context.scaledTime, track->previousTime,
         track->currentTime + kNativeSimulationStep * context.intervalScale);
     const double alpha =
-        PresentBehindActive(context.intervalScale)
+        PresentBehindActive(context)
             ? PresentBehindAlpha(context.scaledTime - context.presentDelay, track->previousTime, track->currentTime)
             : (targetTime - track->previousTime) / interval;
     Matrix4 target{};
@@ -3481,7 +3487,7 @@ bool EvaluateFirstPersonAttachment(const void* renderModel, std::uintptr_t vtabl
     }
 
     const double alpha =
-        PresentBehindActive(context.intervalScale)
+        PresentBehindActive(context)
             ? PresentBehindAlpha(context.scaledTime - context.presentDelay, track->previousTime, track->currentTime)
             : Clamp((context.scaledTime - track->previousTime) / interval, kMinimumAlpha,
                     kMaximumAlpha);
@@ -5095,7 +5101,7 @@ bool PrepareSkeletalPose(
         pairInterval > kTimeEpsilon &&
         pairInterval <= kMaximumSkeletalStateInterval * context.intervalScale) {
         const double alpha =
-            PresentBehindActive(context.intervalScale)
+            PresentBehindActive(context)
                 ? PresentBehindAlpha(context.scaledTime - context.presentDelay, track->previousTime,
                                      track->simulationTime)
                 : Clamp((context.scaledTime - track->previousTime) / pairInterval,
@@ -6094,6 +6100,7 @@ void PreparePresentationContext() {
                         std::isfinite(context.simulationTime);
         if (context.valid) {
             UpdatePresentDelay(g_presentDelayState, context);
+            context.presentBehind = PresentBehindActive(context.intervalScale);
         }
     }
     g_preparedContext = context;
@@ -6482,6 +6489,10 @@ void LogHandsSmoothness(const char* label, HandsSmoothnessStats& stats) {
 bool PresentBehindActive(double intervalScale) {
     return g_presentBehindThisFrame.load(std::memory_order_relaxed) ||
            (intervalScale > 1.0 + 1.0e-6 && g_slowMotionPresentBehind.load(std::memory_order_relaxed));
+}
+
+bool PresentBehindActive(const PresentationContext& context) {
+    return context.presentBehind;
 }
 
 void ChoosePresentBehindForFrame() {
@@ -9033,7 +9044,7 @@ void UpdateSourceTrack(SourceTrack& track, const PresentationContext& context,
             const double targetTime = Clamp(context.scaledTime, track.previousTime,
                                             track.currentTime + kNativeSimulationStep);
             const double alpha =
-                PresentBehindActive(context.intervalScale)
+                PresentBehindActive(context)
                     ? PresentBehindAlpha(context.scaledTime - context.presentDelay, track.previousTime,
                                          track.currentTime)
                     : (targetTime - track.previousTime) / interval;

@@ -210,7 +210,7 @@ CadenceResult RunCadence(double fps, double jitter, double rounding, TurnSource 
         double alpha = 0.0;
         const bool applied = PredictCamera(
             state, sourceView, clock.scaled, clock.simulation, raw, realTimeTurn,
-            kMaximumStateInterval * intervalScale, predicted, alpha);
+            kMaximumStateInterval * intervalScale, predicted, alpha, -1.0);
         if (compareReference) {
             Transform expected{};
             double expectedAlpha = 0.0;
