@@ -526,15 +526,6 @@ int g_hudCameraPrediction = 1;
 bool g_hudMarkersAfterCamera = true;
 bool g_stabilizeFirstPersonHands = false;
 bool g_realTimeTurnPrediction = false;
-// [Fix] PresentOneTickBehind: 0 = present at the current time (extrapolate past
-// the newest tick, the shipped behaviour), 1 = present one tick behind at every
-// speed (pure interpolation between the last two ticks, as slow motion already
-// does), 2 = diagnostic, alternates 0/1 every 5 s. Camera position follows the
-// same time; with RealTimeTurnPrediction the camera's rotation keeps the
-// current-time rule, so turning does not take the extra tick.
-int g_presentOneTickBehind = 0;
-// Chosen once per frame at the view copy, so every reader of one frame agrees.
-std::atomic<bool> g_presentBehindThisFrame{false};
 bool g_sunCascadeReuseFix = true;  // [Fix] SunCascadeReuseFix (vanilla sun cascade collapse after loads)
 bool g_interpolateWorldTransforms = false;
 bool g_interpolateCinematicTransforms = false;
@@ -856,13 +847,9 @@ struct PresentationContext {
     double simulationTime = 0.0;
     // Stretches the sample-interval limits while slow motion lengthens ticks.
     double intervalScale = 1.0;
-    // Slow motion only: how far presentation trails scaledTime, so the
-    // presented time never passes the newest tick (see UpdatePresentDelay).
+    // How far presentation trails scaledTime: every frame presents one tick
+    // behind, between the last two ticks (see UpdatePresentDelay).
     double presentDelay = 0.0;
-    // This frame presents one tick behind (PresentOneTickBehind, or slow
-    // motion with its present-behind rule); every reader tests this field so
-    // one frame never mixes rules.
-    bool presentBehind = false;
     std::uint64_t serial = 0;
     bool valid = false;
 };
@@ -889,15 +876,9 @@ std::atomic<std::uint64_t> g_presentationSerial{0};
 void PublishPresentationContext();
 bool ReadPresentationContext(PresentationContext& context);
 double SampleIntervalScale();
-bool PresentBehindActive(double intervalScale);
-struct PresentationContext;
-bool PresentBehindActive(const PresentationContext& context);
-void ChoosePresentBehindForFrame();
 double CameraBehindDelay();
 double PresentBehindAlpha(double presentTime, double previousTime, double currentTime);
 void UpdatePresentDelay(PresentDelayState& state, PresentationContext& context);
-void NoteSlowMotionHandsOutput(const void* model, const void* palette, std::uint32_t joints,
-                               double alpha);
 bool RuntimeTransformInterpolationEnabled();
 bool RuntimeSkeletalInterpolationEnabled();
 bool RuntimeFirstPersonHandsEnabled();
@@ -1324,7 +1305,6 @@ void LoadConfiguration() {
     g_hudMarkersAfterCamera = GetPrivateProfileIntW(L"Fix", L"HudMarkersAfterCamera", 1, path) != 0;
     g_stabilizeFirstPersonHands = GetPrivateProfileIntW(
         L"Fix", L"StabilizeFirstPersonHands", 0, path) != 0;
-    g_presentOneTickBehind = static_cast<int>(GetPrivateProfileIntW(L"Fix", L"PresentOneTickBehind", 0, path));
     g_realTimeTurnPrediction = GetPrivateProfileIntW(
         L"Fix", L"RealTimeTurnPrediction", 1, path) != 0;
     g_sunCascadeReuseFix = GetPrivateProfileIntW(
@@ -1425,10 +1405,6 @@ void LoadConfiguration() {
     }
     g_logTimeScale = GetPrivateProfileIntW(
         L"Diagnostics", L"TimeScaleLog", 1, path) != 0;
-    Log("Configuration: PresentOneTickBehind=%d (%s).", g_presentOneTickBehind,
-        g_presentOneTickBehind == 1   ? "interpolate one tick behind at every speed"
-        : g_presentOneTickBehind == 2 ? "diagnostic: alternate every 5 s"
-                                      : "present at the current time");
     Log("Configuration: UnlockAbove120=%u, MaxFPS=%d, StabilizeMouseSensitivity=%u, "
         "StabilizeFirstPersonHands=%u, RealTimeTurnPrediction=%u, "
         "WorldTransforms=%u, CinematicTransforms=%u, ShadowTransforms=%u, "
@@ -3256,14 +3232,8 @@ bool BuildWorldTransformCorrection(const void* renderModel,
         return false;
     }
 
-    // Extrapolate at most one tick, which slow motion lengthens.
-    const double targetTime = Clamp(
-        context.scaledTime, track->previousTime,
-        track->currentTime + kNativeSimulationStep * context.intervalScale);
     const double alpha =
-        PresentBehindActive(context)
-            ? PresentBehindAlpha(context.scaledTime - context.presentDelay, track->previousTime, track->currentTime)
-            : (targetTime - track->previousTime) / interval;
+        PresentBehindAlpha(context.scaledTime - context.presentDelay, track->previousTime, track->currentTime);
     Matrix4 target{};
     if (!InterpolateWorldMatrices(track->previous, track->current, alpha,
                                   target)) {
@@ -3487,10 +3457,7 @@ bool EvaluateFirstPersonAttachment(const void* renderModel, std::uintptr_t vtabl
     }
 
     const double alpha =
-        PresentBehindActive(context)
-            ? PresentBehindAlpha(context.scaledTime - context.presentDelay, track->previousTime, track->currentTime)
-            : Clamp((context.scaledTime - track->previousTime) / interval, kMinimumAlpha,
-                    kMaximumAlpha);
+        PresentBehindAlpha(context.scaledTime - context.presentDelay, track->previousTime, track->currentTime);
     Matrix4 presentedLocal{};
     if (!InterpolateWorldMatrices(track->previous, track->current, alpha,
                                   presentedLocal)) {
@@ -5100,12 +5067,8 @@ bool PrepareSkeletalPose(
          track->lastPresentedSerial != context.serial) &&
         pairInterval > kTimeEpsilon &&
         pairInterval <= kMaximumSkeletalStateInterval * context.intervalScale) {
-        const double alpha =
-            PresentBehindActive(context)
-                ? PresentBehindAlpha(context.scaledTime - context.presentDelay, track->previousTime,
-                                     track->simulationTime)
-                : Clamp((context.scaledTime - track->previousTime) / pairInterval,
-                        kMinimumAlpha, kMaximumAlpha);
+        const double alpha = PresentBehindAlpha(context.scaledTime - context.presentDelay,
+                                                track->previousTime, track->simulationTime);
         memcpy(output.data(), palette, paletteBytes);
         // Both stored palettes were accepted as rigid when they were sampled.
         adjusted = d2_pose::InterpolateJointPalettes(
@@ -5119,9 +5082,6 @@ bool PrepareSkeletalPose(
             prepared.outputChecksum = HashJointPalette(output.data(), jointCount);
             prepared.alpha = alpha;
             prepared.firstPerson = firstPerson;
-            if (firstPerson) {
-                NoteSlowMotionHandsOutput(renderModel, output.data(), jointCount, alpha);
-            }
             prepared.cinematic = cinematic;
             g_skeletalDiagnostics.preparedUploads.fetch_add(
                 1, std::memory_order_relaxed);
@@ -6086,7 +6046,6 @@ PresentationContext g_preparedContext{};
 bool g_preparedContextReady = false;
 
 void PreparePresentationContext() {
-    ChoosePresentBehindForFrame();
     PresentationContext context{};
     auto* game = *reinterpret_cast<unsigned char**>(g_executableBase + g_layout->gamePointerRva);
     if (game != nullptr && *reinterpret_cast<std::uintptr_t*>(game) ==
@@ -6100,18 +6059,16 @@ void PreparePresentationContext() {
                         std::isfinite(context.simulationTime);
         if (context.valid) {
             UpdatePresentDelay(g_presentDelayState, context);
-            context.presentBehind = PresentBehindActive(context.intervalScale);
         }
     }
     g_preparedContext = context;
     g_preparedContextReady = true;
 }
 
-// The camera's presentation delay for this frame, or -1 for the current-time rule.
+// The camera's presentation delay for this frame (the world's), or -1 when the
+// clock could not be read and the camera keeps the current-time rule.
 double CameraBehindDelay() {
-    return g_presentBehindThisFrame.load(std::memory_order_relaxed) && g_preparedContext.valid
-               ? g_preparedContext.presentDelay
-               : -1.0;
+    return g_preparedContext.valid ? g_preparedContext.presentDelay : -1.0;
 }
 
 void PublishPresentationContext() {
@@ -6394,119 +6351,6 @@ double SampleIntervalScale() {
     return g_clockTimeScaleMonitor.intervalScale;
 }
 
-// Slow motion stretches one tick over many frames (at 5 %, ~20 native tick
-// lengths, ~167 ms of real time). Presenting "now" between samples then means
-// extrapolating a whole long tick ahead: skeletons overshoot (alpha up to 2) and
-// snap back when the next pose arrives, and world models, whose extrapolation
-// is capped at one native tick, freeze and step. While slow motion holds
-// (intervalScale > 1) presentation trails the newest tick instead: pure
-// interpolation, continuous across pair changes. Ctrl+SlowMotionKey compares.
-std::atomic<bool> g_slowMotionPresentBehind{true};
-
-// Slow-motion smoothness of the first-person hands: per presented frame, the
-// summed joint translation change of the output palette. Even motion has
-// steps near their mean; a step that overshoots and snaps shows as a large
-// max and spread. Logged when slow motion ends, and once for normal speed.
-struct HandsSmoothnessStats {
-    std::uint64_t frames = 0;
-    std::uint64_t extrapolated = 0;  // alpha > 1
-    double alphaMin = 1.0e9;
-    double alphaMax = -1.0e9;
-    double stepSum = 0.0;
-    double stepSquares = 0.0;
-    double stepMax = 0.0;
-    std::uint64_t reversals = 0;  // motion direction of the root-most moving joint flips
-};
-HandsSmoothnessStats g_handsSlowStats;
-HandsSmoothnessStats g_handsNormalStats;
-const void* g_handsLastModel = nullptr;
-std::uint64_t g_handsLastSerial = 0;
-std::array<float, 3 * kMaximumJointCount> g_handsLastTranslation{};
-double g_handsLastDelta[3]{};
-
-void NoteSlowMotionHandsOutput(const void* model, const void* palettePointer,
-                               std::uint32_t joints, double alpha) {
-    if (!g_logTimeScale || joints == 0 || joints > kMaximumJointCount) {
-        return;
-    }
-    const auto* palette = static_cast<const d2_pose::JointMatrix*>(palettePointer);
-    const std::uint64_t serial = g_presentationSerial.load(std::memory_order_relaxed);
-    const bool continuous = model == g_handsLastModel && serial == g_handsLastSerial + 1;
-    HandsSmoothnessStats& stats =
-        g_clockTimeScaleMonitor.slowMotion ? g_handsSlowStats : g_handsNormalStats;
-    double step = 0.0;
-    double delta[3]{};
-    for (std::uint32_t joint = 0; joint < joints; ++joint) {
-        const float x = palette[joint].values[3];
-        const float y = palette[joint].values[7];
-        const float z = palette[joint].values[11];
-        if (continuous) {
-            const double dx = x - g_handsLastTranslation[joint * 3 + 0];
-            const double dy = y - g_handsLastTranslation[joint * 3 + 1];
-            const double dz = z - g_handsLastTranslation[joint * 3 + 2];
-            step += std::sqrt(dx * dx + dy * dy + dz * dz);
-            delta[0] += dx;
-            delta[1] += dy;
-            delta[2] += dz;
-        }
-        g_handsLastTranslation[joint * 3 + 0] = x;
-        g_handsLastTranslation[joint * 3 + 1] = y;
-        g_handsLastTranslation[joint * 3 + 2] = z;
-    }
-    if (continuous && std::isfinite(step)) {
-        ++stats.frames;
-        stats.extrapolated += alpha > 1.0 + 1.0e-6;
-        stats.alphaMin = std::min(stats.alphaMin, alpha);
-        stats.alphaMax = std::max(stats.alphaMax, alpha);
-        stats.stepSum += step;
-        stats.stepSquares += step * step;
-        stats.stepMax = std::max(stats.stepMax, step);
-        const double dot = delta[0] * g_handsLastDelta[0] + delta[1] * g_handsLastDelta[1] +
-                           delta[2] * g_handsLastDelta[2];
-        stats.reversals += dot < 0.0;
-    }
-    memcpy(g_handsLastDelta, delta, sizeof(delta));
-    g_handsLastModel = model;
-    g_handsLastSerial = serial;
-}
-
-void LogHandsSmoothness(const char* label, HandsSmoothnessStats& stats) {
-    if (stats.frames == 0) {
-        return;
-    }
-    const double mean = stats.stepSum / static_cast<double>(stats.frames);
-    const double variance =
-        std::max(0.0, stats.stepSquares / static_cast<double>(stats.frames) - mean * mean);
-    Log("Hands smoothness (%s, present-behind %s): %llu frames, alpha %.2f..%.2f "
-        "(%llu extrapolated), joint step mean %.4f sd %.4f max %.4f, direction reversals %llu.",
-        label, g_slowMotionPresentBehind.load(std::memory_order_relaxed) ? "on" : "off",
-        static_cast<unsigned long long>(stats.frames), stats.alphaMin, stats.alphaMax,
-        static_cast<unsigned long long>(stats.extrapolated), mean, std::sqrt(variance),
-        stats.stepMax, static_cast<unsigned long long>(stats.reversals));
-    stats = {};
-}
-
-bool PresentBehindActive(double intervalScale) {
-    return g_presentBehindThisFrame.load(std::memory_order_relaxed) ||
-           (intervalScale > 1.0 + 1.0e-6 && g_slowMotionPresentBehind.load(std::memory_order_relaxed));
-}
-
-bool PresentBehindActive(const PresentationContext& context) {
-    return context.presentBehind;
-}
-
-void ChoosePresentBehindForFrame() {
-    bool on = g_presentOneTickBehind == 1;
-    if (g_presentOneTickBehind == 2) {
-        LARGE_INTEGER now{};
-        LARGE_INTEGER frequency{};
-        QueryPerformanceCounter(&now);
-        QueryPerformanceFrequency(&frequency);
-        on = ((now.QuadPart / (frequency.QuadPart * 5)) & 1) != 0;
-    }
-    g_presentBehindThisFrame.store(on, std::memory_order_relaxed);
-}
-
 double PresentBehindAlpha(double presentTime, double previousTime, double currentTime) {
     const double interval = currentTime - previousTime;
     if (!(interval > kTimeEpsilon)) {
@@ -6516,12 +6360,10 @@ double PresentBehindAlpha(double presentTime, double previousTime, double curren
 }
 
 void UpdatePresentDelay(PresentDelayState& state, PresentationContext& context) {
-    if (!(context.intervalScale > 1.0 + 1.0e-6) && !g_presentBehindThisFrame.load(std::memory_order_relaxed)) {
-        state.active = false;
-        context.presentDelay = 0.0;
-        return;
-    }
     const double lead = context.scaledTime - context.simulationTime;
+    if (state.active && context.simulationTime < state.tickTime) {
+        state.active = false;  // the clock restarted (a load): forget the old leads
+    }
     if (!state.active) {
         state.active = true;
         state.tickTime = context.simulationTime;
@@ -6622,7 +6464,6 @@ void UpdateClockTimeScaleMonitor() {
             Log("Slow motion detected: simulation ticks at %.0f%% of the native "
                 "rate (timer3 %.3f, timer4 %.3f, scaled %.3f).",
                 tick.tickRate * 100.0, scales.timer3, scales.timer4, scales.scaled);
-            LogHandsSmoothness("normal speed before it", g_handsNormalStats);
         }
     }
     if (monitor.slowMotion || transition == SlowMotionTransition::Ended) {
@@ -6636,7 +6477,6 @@ void UpdateClockTimeScaleMonitor() {
             std::max(monitor.periodMaximumIntervalScale, monitor.intervalScale);
     }
     if (transition == SlowMotionTransition::Ended && g_logTimeScale) {
-        LogHandsSmoothness("slow motion", g_handsSlowStats);
         Log("Normal time resumed after %.2f s of slow motion: deepest tick rate "
             "%.0f%% of native, longest simulation step between frames %.1f ms "
             "(interpolation limit up to %.0f ms).",
@@ -7538,8 +7378,10 @@ void ResetPrediction(PredictionState& state, const void* source, double simulati
 }
 
 // Advances the camera history with this frame's raw renderer camera and
-// evaluates it at the scaled presentation time; false leaves the raw camera.
-// Position follows the simulation-time spacing of the two samples. Mouse look
+// evaluates it at the presentation time; false leaves the raw camera.
+// Position is interpolated one tick behind (scaledTime - behindDelay, the same
+// time as the world); a negative behindDelay (clock unreadable, tests) uses
+// the current time instead. Mouse look
 // is applied once per game frame from input gathered in real time, so with
 // realTimeTurn the rotation follows the scaled time between the frames that
 // produced the samples instead: raw on every frame that ran a tick, and
@@ -7592,7 +7434,8 @@ bool PredictCamera(PredictionState& state, const void* source, double scaledTime
     double rotationAlpha = alpha;
     const double captureInterval = state.currentCaptureTime - state.previousCaptureTime;
     if (realTimeTurn && captureInterval > kTimeEpsilon) {
-        // Mouse look: rotation stays at the current time in both modes.
+        // Mouse look: rotation stays at the current time, so turning does not
+        // take the extra tick.
         rotationAlpha = Clamp((scaledTime - state.previousCaptureTime) / captureInterval,
                               kMinimumAlpha, kMaximumAlpha);
     }
@@ -9040,14 +8883,8 @@ void UpdateSourceTrack(SourceTrack& track, const PresentationContext& context,
         if (!SourcePairBlendable(track, context.intervalScale)) {
             track.hasPair = false;
         } else {
-            const double interval = track.currentTime - track.previousTime;
-            const double targetTime = Clamp(context.scaledTime, track.previousTime,
-                                            track.currentTime + kNativeSimulationStep);
-            const double alpha =
-                PresentBehindActive(context)
-                    ? PresentBehindAlpha(context.scaledTime - context.presentDelay, track.previousTime,
-                                         track.currentTime)
-                    : (targetTime - track.previousTime) / interval;
+            const double alpha = PresentBehindAlpha(context.scaledTime - context.presentDelay,
+                                                    track.previousTime, track.currentTime);
             Matrix4 target{};
             Matrix4 targetInverse{};
             if (InterpolateWorldMatrices(track.previous, track.current, alpha, target) &&
@@ -18556,16 +18393,6 @@ void UpdateSlowMotionKey() {
     const bool pressed = down && !g_slowMotionKeyWasDown;
     g_slowMotionKeyWasDown = down;
     if (!pressed) {
-        return;
-    }
-    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) {
-        // Comparison only: slow-motion presentation one tick behind (default)
-        // or the old extrapolation.
-        const bool now = !g_slowMotionPresentBehind.load(std::memory_order_relaxed);
-        g_slowMotionPresentBehind.store(now, std::memory_order_relaxed);
-        PlayToggleCue(now ? ToggleCue::On : ToggleCue::Off);
-        Log("Ctrl+SlowMotionKey: slow-motion presentation %s.",
-            now ? "one tick behind (interpolation)" : "at the current time (extrapolation)");
         return;
     }
     if (gameLocal == nullptr) {
