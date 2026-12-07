@@ -403,45 +403,13 @@ void TestIntervalScale() {
           "a clock that went backwards kept the old scale");
 }
 
-void TestSlowMotionOverride() {
-    g_fullInterpolationInSlowMotion = true;
-    AdaptiveInterpolationGateState gate{};
-    gate.initialized = true;
-    gate.mode = AdaptiveInterpolationMode::Off;
-    ApplyAdaptiveInterpolationModeFlags(gate.mode);
-    PresentationContext context{};
-    context.valid = true;
-    context.scaledTime = 10.0;
-    context.simulationTime = 10.0;
-    const auto layersOn = [] {
-        return g_transformInterpolationRuntimeEnabled.load() &&
-               g_skeletalInterpolationRuntimeEnabled.load();
-    };
-    const auto layersOff = [] {
-        return !g_transformInterpolationRuntimeEnabled.load() &&
-               !g_skeletalInterpolationRuntimeEnabled.load();
-    };
-
+void TestSlowMotionJointLimit() {
     g_slowMotionActive.store(true);
-    Check(UpdateSlowMotionInterpolationOverride(gate, context) && layersOn(),
-          "slow motion did not enable every layer over an off gate");
     Check(OwnerlessSkinnedJointLimit() == kMaximumJointCount,
           "slow motion did not admit ownerless characters");
-    gate.cutsceneOverride = true;
     g_slowMotionActive.store(false);
-    Check(!UpdateSlowMotionInterpolationOverride(gate, context) && layersOn(),
-          "the end of slow motion dropped layers during a cutscene");
     Check(OwnerlessSkinnedJointLimit() == kMaximumCinematicJointCount,
           "ownerless characters stayed admitted after slow motion");
-    gate.cutsceneOverride = false;
-    ApplyAdaptiveInterpolationRuntimeFlags(gate);
-    Check(layersOff(), "the gate's off mode did not return after both overrides");
-
-    g_fullInterpolationInSlowMotion = false;
-    g_slowMotionActive.store(true);
-    Check(!UpdateSlowMotionInterpolationOverride(gate, context) && layersOff(),
-          "FullInterpolationInSlowMotion=0 still enabled layers");
-    g_slowMotionActive.store(false);
 }
 
 // The old per-draw hands path, kept here as a test helper: the presented
@@ -589,7 +557,7 @@ int main() {
     TestClockTickScale();
     TestSlowMotionState();
     TestIntervalScale();
-    TestSlowMotionOverride();
+    TestSlowMotionJointLimit();
     TestFirstPersonTransforms();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d camera-prediction/slow-motion checks failed.\n", g_failures);

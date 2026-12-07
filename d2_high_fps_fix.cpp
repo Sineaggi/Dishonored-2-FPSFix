@@ -119,7 +119,6 @@ constexpr std::size_t kGameLogicStackCountOffset = 0x530;
 constexpr std::uint32_t kGameLogicStackLimit = 32;
 constexpr std::int32_t kGameLogicStateInGame = 1;
 constexpr std::int32_t kGameLogicStateCinematic = 5;
-constexpr std::int32_t kGameLogicStateCount = 17;
 
 // The clock is an array of 0x50-byte timers (0 real, 1 scaled, 2 simulation)
 // whose delta is at +0x28; idGameLocal vtable slot 28 returns timer[index].
@@ -477,11 +476,7 @@ bool g_interpolateCinematicTransforms = false;
 bool g_interpolateFirstPersonSkeletons = false;
 bool g_interpolateWorldSkeletons = false;
 bool g_interpolateCinematicSkeletons = false;
-bool g_enableAdaptiveInterpolation = false;
-bool g_fullInterpolationInCutscenes = false;
-bool g_fullInterpolationInSlowMotion = false;
 bool g_enableTelemetry = false;
-bool g_enableInterpolationAbProbe = false;
 bool g_toggleSounds = true;
 bool g_overlay = false;
 // [Fix] PresentMode: 0 = the game's own sync interval, 1 = mailbox (windowed
@@ -587,10 +582,6 @@ float g_slowMotionEaseIn = 0.0f;
 float g_slowMotionEaseOut = 0.0f;
 int g_devGuiScale = 0;
 bool g_autoContinueLoadScreen = false;
-bool g_autoAbSchedule = false;
-int g_autoAbSegmentSeconds = 20;
-int g_autoAbRounds = 2;
-bool g_autoAbQuitWhenDone = false;
 bool g_sourceLevelTransforms = false;
 bool g_sourceLevelWrites = false;
 bool g_sourceLevelHands = false;
@@ -604,34 +595,28 @@ bool g_renderWorldExportEnabled = true;
 // counts once per second (for testing the export).
 bool g_renderWorldExportLog = false;
 bool g_shadowDrawTrace = false;  // [Diagnostics] ShadowDrawTrace: shadow draw callers
-std::atomic<std::uint64_t> g_abSourceFlushTicks{0};
-std::atomic<std::uint64_t> g_abSourceFlushOriginalTicks{0};
-std::atomic<std::uint64_t> g_abSourceWrites{0};
+// QPC ticks spent in each hook in total and inside the original engine
+// function; the difference is the plugin's own CPU cost. Measured only while
+// the overlay (which shows them) is enabled.
+std::atomic<std::uint64_t> g_costSourceFlushTicks{0};
+std::atomic<std::uint64_t> g_costSourceFlushOriginalTicks{0};
+std::atomic<std::uint64_t> g_costSourceWrites{0};
+std::atomic<std::uint64_t> g_costSkeletalHookTicks{0};
+std::atomic<std::uint64_t> g_costSkeletalOriginalTicks{0};
 bool SourceLevelWritesSelected();
 void LogWindMaterials();
 void ReadTestLoadSettings();
 bool SourceHandsSelected();
 bool g_logTimeScale = false;
-std::atomic<bool> g_adaptiveInterpolationManualOverride{false};
 std::atomic<int> g_unlockState{0};
 // 0 = not resolved yet, 1 = engine limiter in use, 2 = unavailable.
 std::atomic<int> g_frameLimiterState{0};
 std::atomic<int> g_mouseStabilizationState{0};
 std::atomic<int> g_worldTransformRenderState{0};
-std::atomic<std::uint64_t> g_worldTransformAdjustedCount{0};
 std::atomic<int> g_worldSkeletalRenderState{0};
 std::atomic<std::uint64_t> g_worldSkeletalAdjustedCount{0};
 std::atomic<int> g_firstPersonSkeletalRenderState{0};
 std::atomic<std::uint64_t> g_firstPersonSkeletalAdjustedCount{0};
-std::atomic<std::uint64_t> g_abRenderModelHookCalls{0};
-std::atomic<std::uint64_t> g_abFirstPersonRootCorrections{0};
-std::atomic<std::uint64_t> g_abSkeletalHookCalls{0};
-// QPC ticks spent in each hook in total and inside the original engine
-// function; the difference is the plugin's own CPU cost. Probe-only.
-std::atomic<std::uint64_t> g_abRenderModelHookTicks{0};
-std::atomic<std::uint64_t> g_abRenderModelOriginalTicks{0};
-std::atomic<std::uint64_t> g_abSkeletalHookTicks{0};
-std::atomic<std::uint64_t> g_abSkeletalOriginalTicks{0};
 
 struct WorldTransformDiagnostics {
     std::atomic<std::uint64_t> candidates{0};
@@ -944,21 +929,8 @@ struct SkeletalPreparedUpload {
     bool cinematic = false;
 };
 
-constexpr double kAbProbeWarmupSeconds = 2.0;
-constexpr double kAbProbeHistogramBinMilliseconds = 0.25;
-constexpr std::size_t kAbProbeHistogramBinCount = 401;
 
-struct InterpolationAbCounterSnapshot {
-    std::uint64_t renderModelHookCalls = 0;
-    std::uint64_t firstPersonRootCorrections = 0;
-    std::uint64_t worldCandidates = 0;
-    std::uint64_t worldAdjustments = 0;
-    std::uint64_t skeletalHookCalls = 0;
-    std::uint64_t skeletalPrepareCalls = 0;
-    std::uint64_t skeletalAdjustments = 0;
-    std::uint64_t forcedUploads = 0;
-    std::uint64_t renderModelHookTicks = 0;
-    std::uint64_t renderModelOriginalTicks = 0;
+struct PluginCostCounters {
     std::uint64_t skeletalHookTicks = 0;
     std::uint64_t skeletalOriginalTicks = 0;
     std::uint64_t sourceFlushTicks = 0;
@@ -966,82 +938,8 @@ struct InterpolationAbCounterSnapshot {
     std::uint64_t sourceWrites = 0;
 };
 
-struct InterpolationAbProbeState {
-    bool capturing = false;
-    bool hasPreviousFrame = false;
-    bool samplingStarted = false;
-    bool transformInterpolationEnabled = true;
-    bool skeletalInterpolationEnabled = true;
-    bool firstPersonHandsEnabled = true;
-    bool sourceLevelTransforms = false;
-    std::uint64_t segmentId = 0;
-    std::uint64_t startPresentationSerial = 0;
-    std::uint64_t sampleStartPresentationSerial = 0;
-    std::uint64_t lastPresentationSerial = 0;
-    LARGE_INTEGER frequency{};
-    LARGE_INTEGER segmentStartCounter{};
-    LARGE_INTEGER previousFrameCounter{};
-    double previousScaledTime = 0.0;
-    double previousSimulationTime = 0.0;
-    std::uint64_t warmupFrames = 0;
-    std::uint64_t sampledFrames = 0;
-    std::uint64_t cadenceFrames = 0;
-    std::uint64_t zeroTickFrames = 0;
-    std::uint64_t oneTickFrames = 0;
-    std::uint64_t multipleTickFrames = 0;
-    std::uint64_t invalidCadenceFrames = 0;
-    double sampledSeconds = 0.0;
-    double simulationTicks = 0.0;
-    double minimumFrameMilliseconds = std::numeric_limits<double>::infinity();
-    double maximumFrameMilliseconds = 0.0;
-    std::array<std::uint64_t, kAbProbeHistogramBinCount> histogram{};
-    InterpolationAbCounterSnapshot countersAtStart{};
-};
 
-InterpolationAbProbeState g_interpolationAbProbe;
-std::uint64_t g_nextInterpolationAbSegmentId = 1;
 
-enum class AdaptiveInterpolationMode {
-    All,
-    TransformsOnly,
-    Off,
-};
-
-constexpr double kAdaptiveWindowSimulationTicks = 180.0;
-constexpr double kAdaptiveAllMinimumFps = 130.0;
-constexpr double kAdaptiveTransformsMinimumFps = 125.0;
-constexpr double kAdaptiveAllRecoveryFps = 150.0;
-constexpr double kAdaptiveTransformsRecoveryFps = 135.0;
-constexpr double kAdaptiveAllCostRefreshMinimumFps = 200.0;
-constexpr double kAdaptiveTransformCostRefreshMinimumFps = 180.0;
-constexpr double kAdaptiveCostRefreshFrameTimeRatio = 0.75;
-constexpr std::uint32_t kAdaptiveRecoveryWindowCount = 2;
-
-struct AdaptiveInterpolationGateState {
-    AdaptiveInterpolationMode mode = AdaptiveInterpolationMode::All;
-    bool initialized = false;
-    bool learnSkeletalPenalty = false;
-    bool learnTransformPenalty = false;
-    double previousScaledTime = 0.0;
-    double previousSimulationTime = 0.0;
-    double windowFrames = 0.0;
-    double windowSimulationTicks = 0.0;
-    double lastAllFrameSeconds = 0.0;
-    double lastTransformFrameSeconds = 0.0;
-    double skeletalPenaltySeconds = 0.0;
-    double transformPenaltySeconds = 0.0;
-    double skeletalPenaltyReferenceFrameSeconds = 0.0;
-    double transformPenaltyReferenceFrameSeconds = 0.0;
-    bool hasSkeletalPenalty = false;
-    bool hasTransformPenalty = false;
-    std::uint32_t recoveryWindows = 0;
-    bool cutsceneOverride = false;
-    bool cutsceneDetectionFailed = false;
-    bool slowMotionOverride = false;
-    std::int32_t lastGameLogicState = -1;
-};
-
-AdaptiveInterpolationGateState g_adaptiveInterpolationGate;
 
 void BuildSiblingPath(wchar_t* output, std::size_t capacity, const wchar_t* filename) {
     output[0] = L'\0';
@@ -1161,8 +1059,6 @@ void LoadConfiguration() {
         L"Interpolation", L"WorldSkeletons", 0, path) != 0;
     g_interpolateCinematicSkeletons = GetPrivateProfileIntW(
         L"Interpolation", L"CinematicSkeletons", 0, path) != 0;
-    g_enableAdaptiveInterpolation = GetPrivateProfileIntW(
-        L"Interpolation", L"AdaptivePerformanceGate", 0, path) != 0;
     g_sourceLevelTransforms = GetPrivateProfileIntW(
         L"Interpolation", L"SourceLevelTransforms", 1, path) != 0;
     g_sourceLevelWrites = g_sourceLevelTransforms &&
@@ -1182,14 +1078,8 @@ void LoadConfiguration() {
         ? std::max(0, std::min(3, static_cast<int>(GetPrivateProfileIntW(
               L"Interpolation", L"ScreenParticleCorrection", 3, path))))
         : 0, std::memory_order_relaxed);
-    g_fullInterpolationInCutscenes = GetPrivateProfileIntW(
-        L"Interpolation", L"FullInterpolationInCutscenes", 1, path) != 0;
-    g_fullInterpolationInSlowMotion = GetPrivateProfileIntW(
-        L"Interpolation", L"FullInterpolationInSlowMotion", 1, path) != 0;
     g_enableTelemetry = GetPrivateProfileIntW(
         L"Diagnostics", L"Telemetry", 0, path) != 0;
-    g_enableInterpolationAbProbe = GetPrivateProfileIntW(
-        L"Diagnostics", L"InterpolationABProbe", 0, path) != 0;
     g_toggleSounds = GetPrivateProfileIntW(
         L"Diagnostics", L"ToggleSounds", 1, path) != 0;
     g_overlay = GetPrivateProfileIntW(
@@ -1230,28 +1120,13 @@ void LoadConfiguration() {
         g_sourceLevelTransforms = true;
         g_flushHookOnly = true;
     }
-    g_autoAbSchedule = GetPrivateProfileIntW(
-        L"Diagnostics", L"AutoABSchedule", 0, path) != 0;
-    g_autoAbSegmentSeconds = std::max(5, std::min(120, static_cast<int>(
-        GetPrivateProfileIntW(L"Diagnostics", L"AutoABSegmentSeconds", 20, path))));
-    g_autoAbRounds = std::max(1, std::min(10, static_cast<int>(
-        GetPrivateProfileIntW(L"Diagnostics", L"AutoABRounds", 2, path))));
-    g_autoAbQuitWhenDone = GetPrivateProfileIntW(
-        L"Diagnostics", L"AutoABQuitWhenDone", 0, path) != 0;
-    if (g_autoAbSchedule) {
-        Log("Configuration: AutoABSchedule=1, AutoABSegmentSeconds=%d, "
-            "AutoABRounds=%d, AutoABQuitWhenDone=%u.", g_autoAbSegmentSeconds,
-            g_autoAbRounds, g_autoAbQuitWhenDone ? 1U : 0U);
-    }
     g_logTimeScale = GetPrivateProfileIntW(
         L"Diagnostics", L"TimeScaleLog", 1, path) != 0;
     Log("Configuration: UnlockAbove120=%u, MaxFPS=%d, StabilizeMouseSensitivity=%u, "
         "StabilizeFirstPersonHands=%u, RealTimeTurnPrediction=%u, "
         "WorldTransforms=%u, CinematicTransforms=%u, "
         "FirstPersonSkeletons=%u, WorldSkeletons=%u, "
-        "CinematicSkeletons=%u, AdaptivePerformanceGate=%u, "
-        "FullInterpolationInCutscenes=%u, FullInterpolationInSlowMotion=%u, "
-        "Telemetry=%u, InterpolationABProbe=%u, TimeScaleLog=%u.",
+        "CinematicSkeletons=%u, Telemetry=%u, TimeScaleLog=%u.",
         g_unlockAbove120 ? 1U : 0U, g_maxFps,
         g_stabilizeMouseSensitivity ? 1U : 0U,
         g_stabilizeFirstPersonHands ? 1U : 0U,
@@ -1261,11 +1136,7 @@ void LoadConfiguration() {
         g_interpolateFirstPersonSkeletons ? 1U : 0U,
         g_interpolateWorldSkeletons ? 1U : 0U,
         g_interpolateCinematicSkeletons ? 1U : 0U,
-        g_enableAdaptiveInterpolation ? 1U : 0U,
-        g_fullInterpolationInCutscenes ? 1U : 0U,
-        g_fullInterpolationInSlowMotion ? 1U : 0U,
         g_enableTelemetry ? 1U : 0U,
-        g_enableInterpolationAbProbe ? 1U : 0U,
         g_logTimeScale ? 1U : 0U);
     Log("Configuration: SourceLevelTransforms=%u, SourceLevelWrites=%u, "
         "SourceLevelHands=%u, ToggleSounds=%u, Overlay=%u, "
@@ -1277,29 +1148,6 @@ void LoadConfiguration() {
         Log("In ordinary play, camera rotation follows the real time between "
             "game frames, as mouse look does; Ctrl+Shift+F10 switches to the "
             "simulation-time rotation rule for comparison.");
-    }
-    if (g_enableInterpolationAbProbe) {
-        Log("A/B controls: Ctrl+F11 starts/stops a clean measurement segment; "
-            "F11 toggles all configured interpolation; Alt+F11 cycles all, "
-            "transforms-only, skeletons-only, and off; Shift+F11 toggles only "
-            "first-person root stabilization. Camera prediction, mouse "
-            "stabilization, and the FPS unlock remain unchanged.");
-        if (g_enableAdaptiveInterpolation) {
-            Log("Adaptive interpolation is suspended while "
-                "InterpolationABProbe=1 so benchmark profiles remain fixed.");
-        }
-    } else if (g_enableAdaptiveInterpolation) {
-        Log("Adaptive interpolation gate enabled: skeletal interpolation is "
-            "shed before transform interpolation, with cadence hysteresis and "
-            "measured-cost recovery.");
-        if (g_fullInterpolationInCutscenes) {
-            Log("Cutscenes keep every configured interpolation layer enabled "
-                "and are excluded from adaptive cadence measurement.");
-        }
-        if (g_fullInterpolationInSlowMotion) {
-            Log("Slow motion keeps every configured interpolation layer "
-                "enabled and is excluded from adaptive cadence measurement.");
-        }
     }
 }
 
@@ -1669,9 +1517,6 @@ bool ValidateSelectedLayout(const ExecutableImageLayout& image) {
                                       sizeof(LONG),
                                       "mouse-sensitivity cvar cache") &&
              ValidateMouseLookDeltaSite(image))) &&
-           (!g_enableAdaptiveInterpolation || !g_fullInterpolationInCutscenes ||
-            ValidateVtable(image, g_layout->cinematicGameLogicStateVtable,
-                           "cinematic game-logic state vtable")) &&
            ValidateHookSignatures(image);
 }
 
@@ -4249,13 +4094,13 @@ std::uint64_t ReadPerformanceCounter() {
 
 std::uint64_t CallOriginalSkinnedPoseUpload(void* renderModel,
                                             void* renderContext) {
-    if (!g_enableInterpolationAbProbe) {
+    if (!g_overlay) {
         return g_originalSkinnedPoseUpload(renderModel, renderContext);
     }
     const std::uint64_t start = ReadPerformanceCounter();
     const std::uint64_t result =
         g_originalSkinnedPoseUpload(renderModel, renderContext);
-    g_abSkeletalOriginalTicks.fetch_add(ReadPerformanceCounter() - start,
+    g_costSkeletalOriginalTicks.fetch_add(ReadPerformanceCounter() - start,
                                         std::memory_order_relaxed);
     return result;
 }
@@ -4281,9 +4126,6 @@ std::uint64_t UploadCpuPalette(void* renderModel, void* renderContext) {
 
 std::uint64_t HookSkinnedPoseUploadBody(
     void* renderModel, void* renderContext) {
-    if (g_enableInterpolationAbProbe) {
-        g_abSkeletalHookCalls.fetch_add(1, std::memory_order_relaxed);
-    }
     if (!RuntimeSkeletalInterpolationEnabled() ||
         (!g_interpolateWorldSkeletons &&
          !g_interpolateFirstPersonSkeletons &&
@@ -4383,13 +4225,13 @@ std::uint64_t HookSkinnedPoseUploadBody(
 
 extern "C" std::uint64_t __fastcall HookSkinnedPoseUpload(
     void* renderModel, void* renderContext) {
-    if (!g_enableInterpolationAbProbe) {
+    if (!g_overlay) {
         return HookSkinnedPoseUploadBody(renderModel, renderContext);
     }
     const std::uint64_t start = ReadPerformanceCounter();
     const std::uint64_t result =
         HookSkinnedPoseUploadBody(renderModel, renderContext);
-    g_abSkeletalHookTicks.fetch_add(ReadPerformanceCounter() - start,
+    g_costSkeletalHookTicks.fetch_add(ReadPerformanceCounter() - start,
                                     std::memory_order_relaxed);
     return result;
 }
@@ -4545,82 +4387,6 @@ bool RuntimeFirstPersonHandsEnabled() {
            g_firstPersonHandsRuntimeEnabled.load(std::memory_order_relaxed);
 }
 
-const char* AdaptiveInterpolationModeName(AdaptiveInterpolationMode mode) {
-    switch (mode) {
-        case AdaptiveInterpolationMode::All:
-            return "all";
-        case AdaptiveInterpolationMode::TransformsOnly:
-            return "transforms-only";
-        case AdaptiveInterpolationMode::Off:
-            return "off";
-    }
-    return "unknown";
-}
-
-void ApplyAdaptiveInterpolationModeFlags(AdaptiveInterpolationMode mode) {
-    g_transformInterpolationRuntimeEnabled.store(
-        mode != AdaptiveInterpolationMode::Off,
-        std::memory_order_relaxed);
-    g_skeletalInterpolationRuntimeEnabled.store(
-        mode == AdaptiveInterpolationMode::All,
-        std::memory_order_relaxed);
-}
-
-void SetAdaptiveInterpolationMode(AdaptiveInterpolationMode mode,
-                                  double measuredFps,
-                                  double predictedFps,
-                                  const char* reason) {
-    g_adaptiveInterpolationGate.mode = mode;
-    g_adaptiveInterpolationGate.recoveryWindows = 0;
-    ApplyAdaptiveInterpolationModeFlags(mode);
-    if (std::isfinite(predictedFps)) {
-        Log("Adaptive interpolation -> %s: measured cadence %.2f FPS, "
-            "predicted next-profile cadence %.2f FPS (%s).",
-            AdaptiveInterpolationModeName(mode), measuredFps, predictedFps,
-            reason);
-    } else {
-        Log("Adaptive interpolation -> %s: measured cadence %.2f FPS (%s).",
-            AdaptiveInterpolationModeName(mode), measuredFps, reason);
-    }
-}
-
-void ResetAdaptiveInterpolationWindow() {
-    g_adaptiveInterpolationGate.windowFrames = 0.0;
-    g_adaptiveInterpolationGate.windowSimulationTicks = 0.0;
-}
-
-void SuspendAdaptiveInterpolationForManualControl() {
-    if (g_enableAdaptiveInterpolation && !g_enableInterpolationAbProbe &&
-        !g_adaptiveInterpolationManualOverride.exchange(
-            true, std::memory_order_relaxed)) {
-        Log("Adaptive interpolation suspended until the next game launch "
-            "because a manual interpolation profile was selected.");
-    }
-}
-
-// While a cutscene or slow motion keeps every configured layer on, the gate's
-// own mode waits underneath and returns once neither override applies.
-void ApplyAdaptiveInterpolationRuntimeFlags(const AdaptiveInterpolationGateState& gate) {
-    if (gate.cutsceneOverride || gate.slowMotionOverride) {
-        g_transformInterpolationRuntimeEnabled.store(true, std::memory_order_relaxed);
-        g_skeletalInterpolationRuntimeEnabled.store(true, std::memory_order_relaxed);
-    } else {
-        ApplyAdaptiveInterpolationModeFlags(gate.mode);
-    }
-}
-
-// Override frames do not describe gameplay cost, nor does a window spanning
-// an override's edges, so restart measurement and drop pending cost learning.
-void RestartAdaptiveMeasurement(AdaptiveInterpolationGateState& gate,
-                                const PresentationContext& context) {
-    ResetAdaptiveInterpolationWindow();
-    gate.recoveryWindows = 0;
-    gate.learnSkeletalPenalty = false;
-    gate.learnTransformPenalty = false;
-    gate.previousScaledTime = context.scaledTime;
-    gate.previousSimulationTime = context.simulationTime;
-}
-
 // Slow motion (kill cams, executions, slowed-time powers) ramps the clock's
 // timer 3 and timer 4 scales down together. The clock update derives the tick
 // count from the larger of the two times the scaled timer's scale and divides
@@ -4759,10 +4525,6 @@ struct ClockTimeScaleMonitor {
 };
 
 ClockTimeScaleMonitor g_clockTimeScaleMonitor;
-
-bool SlowMotionActive() {
-    return g_slowMotionActive.load(std::memory_order_relaxed);
-}
 
 double SampleIntervalScale() {
     return g_clockTimeScaleMonitor.intervalScale;
@@ -4907,19 +4669,6 @@ void UpdateClockTimeScaleMonitor() {
     }
 }
 
-const char* GameLogicStateName(std::int32_t state) {
-    static constexpr const char* kNames[kGameLogicStateCount] = {
-        "none", "in-game", "pause", "notification", "read-note", "cinematic",
-        "main-menu", "journal", "power-wheel", "conversation", "black-market",
-        "results", "tutorial", "game-over", "character-choice",
-        "map-transition", "demo",
-    };
-    if (state < 0) {
-        return "empty";
-    }
-    return state < kGameLogicStateCount ? kNames[state] : "unknown";
-}
-
 struct GameLogicStackSnapshot {
     bool valid = false;
     bool cinematic = false;
@@ -4973,545 +4722,22 @@ GameLogicStackSnapshot ReadGameLogicStack() {
     return snapshot;
 }
 
-// Cutscenes are not gameplay, so a lower frame rate there is not worth
-// stepping visibly. While the cinematic game-logic state is active, keep every
-// configured layer on and leave adaptive cadence unmeasured; afterwards the
-// gate resumes in the mode it had chosen for gameplay.
-bool UpdateCutsceneInterpolationOverride(AdaptiveInterpolationGateState& gate,
-                                         const PresentationContext& context) {
-    if (!g_fullInterpolationInCutscenes || gate.cutsceneDetectionFailed) {
-        return false;
-    }
-
-    const GameLogicStackSnapshot stack = ReadGameLogicStack();
-    if (stack.cinematicStateMismatch) {
-        gate.cutsceneDetectionFailed = true;
-        Log("The cinematic game-logic slot does not hold the expected state "
-            "object; cutscene detection is disabled for this session.");
-    } else if (stack.valid && stack.top != gate.lastGameLogicState) {
-        Log("Game-logic state: %s -> %s.",
-            GameLogicStateName(gate.lastGameLogicState),
-            GameLogicStateName(stack.top));
-        gate.lastGameLogicState = stack.top;
-    }
-
-    const bool cutscene = !gate.cutsceneDetectionFailed && stack.valid && stack.cinematic;
-    if (cutscene != gate.cutsceneOverride) {
-        gate.cutsceneOverride = cutscene;
-        RestartAdaptiveMeasurement(gate, context);
-        ApplyAdaptiveInterpolationRuntimeFlags(gate);
-        if (cutscene) {
-            Log("Cutscene started: all configured interpolation layers are enabled "
-                "and adaptive measurement is paused.");
-        } else if (gate.slowMotionOverride) {
-            Log("Cutscene ended; slow motion keeps every configured "
-                "interpolation layer enabled.");
-        } else {
-            Log("Cutscene ended: adaptive interpolation resumes in %s mode.",
-                AdaptiveInterpolationModeName(gate.mode));
-        }
-    }
-    return gate.cutsceneOverride;
-}
-
-// Slow motion is where the layers matter most: the game delivers new states
-// less often than frames. Keep every configured layer on while it lasts and
-// leave adaptive cadence unmeasured, as for cutscenes.
-bool UpdateSlowMotionInterpolationOverride(AdaptiveInterpolationGateState& gate,
-                                           const PresentationContext& context) {
-    if (!g_fullInterpolationInSlowMotion) {
-        return false;
-    }
-    const bool slowMotion = SlowMotionActive();
-    if (slowMotion != gate.slowMotionOverride) {
-        gate.slowMotionOverride = slowMotion;
-        RestartAdaptiveMeasurement(gate, context);
-        ApplyAdaptiveInterpolationRuntimeFlags(gate);
-        if (slowMotion) {
-            Log("Slow motion started: all configured interpolation layers are "
-                "enabled and adaptive measurement is paused.");
-        } else if (gate.cutsceneOverride) {
-            Log("Slow motion ended; the cutscene keeps every configured "
-                "interpolation layer enabled.");
-        } else {
-            Log("Slow motion ended: adaptive interpolation resumes in %s mode.",
-                AdaptiveInterpolationModeName(gate.mode));
-        }
-    }
-    return gate.slowMotionOverride;
-}
-
-void UpdateAdaptiveInterpolationGate(const PresentationContext& context) {
-    if (!g_enableAdaptiveInterpolation || g_enableInterpolationAbProbe ||
-        g_adaptiveInterpolationManualOverride.load(std::memory_order_relaxed) ||
-        !context.valid) {
-        return;
-    }
-
-    AdaptiveInterpolationGateState& gate = g_adaptiveInterpolationGate;
-    if (!gate.initialized) {
-        gate.initialized = true;
-        gate.previousScaledTime = context.scaledTime;
-        gate.previousSimulationTime = context.simulationTime;
-        gate.mode = AdaptiveInterpolationMode::All;
-        return;
-    }
-    const bool cutscene = UpdateCutsceneInterpolationOverride(gate, context);
-    const bool slowMotion = UpdateSlowMotionInterpolationOverride(gate, context);
-    if (cutscene || slowMotion) {
-        return;
-    }
-
-    const double scaledDelta = context.scaledTime - gate.previousScaledTime;
-    const double simulationDelta =
-        context.simulationTime - gate.previousSimulationTime;
-    gate.previousScaledTime = context.scaledTime;
-    gate.previousSimulationTime = context.simulationTime;
-    if (!(scaledDelta > kTimeEpsilon) || scaledDelta > 0.25 ||
-        simulationDelta < -kTimeEpsilon || simulationDelta > 0.10) {
-        ResetAdaptiveInterpolationWindow();
-        gate.recoveryWindows = 0;
-        return;
-    }
-
-    gate.windowFrames += 1.0;
-    gate.windowSimulationTicks +=
-        std::max(0.0, simulationDelta) / kNativeSimulationStep;
-    if (gate.windowSimulationTicks < kAdaptiveWindowSimulationTicks) {
-        return;
-    }
-
-    const double cadenceFps = (1.0 / kNativeSimulationStep) *
-        gate.windowFrames / gate.windowSimulationTicks;
-    ResetAdaptiveInterpolationWindow();
-    if (!(cadenceFps > 1.0) || !std::isfinite(cadenceFps)) {
-        gate.recoveryWindows = 0;
-        return;
-    }
-    const double frameSeconds = 1.0 / cadenceFps;
-
-    if (gate.mode == AdaptiveInterpolationMode::All) {
-        gate.recoveryWindows = 0;
-        if (cadenceFps < kAdaptiveAllMinimumFps) {
-            gate.lastAllFrameSeconds = frameSeconds;
-            gate.learnSkeletalPenalty = true;
-            SetAdaptiveInterpolationMode(
-                AdaptiveInterpolationMode::TransformsOnly, cadenceFps,
-                std::numeric_limits<double>::quiet_NaN(),
-                "full interpolation lacks useful native-rate headroom");
-        }
-        return;
-    }
-
-    if (gate.mode == AdaptiveInterpolationMode::TransformsOnly) {
-        if (gate.learnSkeletalPenalty) {
-            gate.skeletalPenaltySeconds = std::max(
-                0.0, gate.lastAllFrameSeconds - frameSeconds);
-            gate.skeletalPenaltyReferenceFrameSeconds = frameSeconds;
-            gate.hasSkeletalPenalty = true;
-            gate.learnSkeletalPenalty = false;
-            Log("Adaptive interpolation learned skeletal cost %.3f ms/frame.",
-                gate.skeletalPenaltySeconds * 1000.0);
-        }
-        if (cadenceFps < kAdaptiveTransformsMinimumFps) {
-            gate.lastTransformFrameSeconds = frameSeconds;
-            gate.learnTransformPenalty = true;
-            SetAdaptiveInterpolationMode(
-                AdaptiveInterpolationMode::Off, cadenceFps,
-                std::numeric_limits<double>::quiet_NaN(),
-                "transform-only interpolation remains below native-rate guard");
-            return;
-        }
-
-        const double predictedAllFps = gate.hasSkeletalPenalty
-            ? 1.0 / (frameSeconds + gate.skeletalPenaltySeconds)
-            : cadenceFps >= 200.0 ? cadenceFps
-                                  : std::numeric_limits<double>::quiet_NaN();
-        const bool predictedAllHasHeadroom =
-            std::isfinite(predictedAllFps) &&
-            predictedAllFps >= kAdaptiveAllRecoveryFps;
-        const bool skeletalCostContextChanged = gate.hasSkeletalPenalty &&
-            gate.skeletalPenaltyReferenceFrameSeconds > kTimeEpsilon &&
-            frameSeconds <= gate.skeletalPenaltyReferenceFrameSeconds *
-                kAdaptiveCostRefreshFrameTimeRatio &&
-            cadenceFps >= kAdaptiveAllCostRefreshMinimumFps;
-        if (predictedAllHasHeadroom || skeletalCostContextChanged) {
-            if (++gate.recoveryWindows >= kAdaptiveRecoveryWindowCount) {
-                SetAdaptiveInterpolationMode(
-                    AdaptiveInterpolationMode::All, cadenceFps,
-                    predictedAllFps,
-                    predictedAllHasHeadroom
-                        ? "measured headroom supports full interpolation"
-                        : "scene cadence improved enough to refresh skeletal cost");
-            }
-        } else {
-            gate.recoveryWindows = 0;
-        }
-        return;
-    }
-
-    if (gate.learnTransformPenalty) {
-        gate.transformPenaltySeconds = std::max(
-            0.0, gate.lastTransformFrameSeconds - frameSeconds);
-        gate.transformPenaltyReferenceFrameSeconds = frameSeconds;
-        gate.hasTransformPenalty = true;
-        gate.learnTransformPenalty = false;
-        Log("Adaptive interpolation learned transform cost %.3f ms/frame.",
-            gate.transformPenaltySeconds * 1000.0);
-    }
-    const double predictedTransformFps = gate.hasTransformPenalty
-        ? 1.0 / (frameSeconds + gate.transformPenaltySeconds)
-        : cadenceFps >= 180.0 ? cadenceFps
-                              : std::numeric_limits<double>::quiet_NaN();
-    const bool predictedTransformsHaveHeadroom =
-        std::isfinite(predictedTransformFps) &&
-        predictedTransformFps >= kAdaptiveTransformsRecoveryFps;
-    const bool transformCostContextChanged = gate.hasTransformPenalty &&
-        gate.transformPenaltyReferenceFrameSeconds > kTimeEpsilon &&
-        frameSeconds <= gate.transformPenaltyReferenceFrameSeconds *
-            kAdaptiveCostRefreshFrameTimeRatio &&
-        cadenceFps >= kAdaptiveTransformCostRefreshMinimumFps;
-    if (predictedTransformsHaveHeadroom || transformCostContextChanged) {
-        if (++gate.recoveryWindows >= kAdaptiveRecoveryWindowCount) {
-            SetAdaptiveInterpolationMode(
-                AdaptiveInterpolationMode::TransformsOnly, cadenceFps,
-                predictedTransformFps,
-                predictedTransformsHaveHeadroom
-                    ? "measured headroom supports transform interpolation"
-                    : "scene cadence improved enough to refresh transform cost");
-        }
-    } else {
-        gate.recoveryWindows = 0;
-    }
-}
-
-InterpolationAbCounterSnapshot CaptureInterpolationAbCounters() {
-    InterpolationAbCounterSnapshot counters{};
-    counters.renderModelHookCalls =
-        g_abRenderModelHookCalls.load(std::memory_order_relaxed);
-    counters.firstPersonRootCorrections =
-        g_abFirstPersonRootCorrections.load(std::memory_order_relaxed);
-    counters.worldCandidates =
-        g_worldDiagnostics.candidates.load(std::memory_order_relaxed);
-    counters.worldAdjustments =
-        g_worldTransformAdjustedCount.load(std::memory_order_relaxed);
-    counters.skeletalHookCalls =
-        g_abSkeletalHookCalls.load(std::memory_order_relaxed);
-    counters.skeletalPrepareCalls =
-        g_skeletalDiagnostics.calls.load(std::memory_order_relaxed);
-    counters.skeletalAdjustments =
-        g_skeletalDiagnostics.adjustedUploads.load(std::memory_order_relaxed);
-    counters.forcedUploads =
-        g_skeletalDiagnostics.forcedUploads.load(std::memory_order_relaxed);
-    counters.renderModelHookTicks =
-        g_abRenderModelHookTicks.load(std::memory_order_relaxed);
-    counters.renderModelOriginalTicks =
-        g_abRenderModelOriginalTicks.load(std::memory_order_relaxed);
+PluginCostCounters CapturePluginCostCounters() {
+    PluginCostCounters counters{};
     counters.skeletalHookTicks =
-        g_abSkeletalHookTicks.load(std::memory_order_relaxed);
+        g_costSkeletalHookTicks.load(std::memory_order_relaxed);
     counters.skeletalOriginalTicks =
-        g_abSkeletalOriginalTicks.load(std::memory_order_relaxed);
+        g_costSkeletalOriginalTicks.load(std::memory_order_relaxed);
     counters.sourceFlushTicks =
-        g_abSourceFlushTicks.load(std::memory_order_relaxed);
+        g_costSourceFlushTicks.load(std::memory_order_relaxed);
     counters.sourceFlushOriginalTicks =
-        g_abSourceFlushOriginalTicks.load(std::memory_order_relaxed);
-    counters.sourceWrites = g_abSourceWrites.load(std::memory_order_relaxed);
+        g_costSourceFlushOriginalTicks.load(std::memory_order_relaxed);
+    counters.sourceWrites = g_costSourceWrites.load(std::memory_order_relaxed);
     return counters;
 }
 
 std::uint64_t CounterDelta(std::uint64_t current, std::uint64_t previous) {
     return current >= previous ? current - previous : 0;
-}
-
-double InterpolationAbPercentile(double percentile) {
-    const std::uint64_t sampleCount = g_interpolationAbProbe.sampledFrames;
-    if (sampleCount == 0) {
-        return std::numeric_limits<double>::quiet_NaN();
-    }
-    const std::uint64_t target = static_cast<std::uint64_t>(
-        std::ceil(percentile * static_cast<double>(sampleCount)));
-    std::uint64_t cumulative = 0;
-    for (std::size_t index = 0;
-         index < g_interpolationAbProbe.histogram.size(); ++index) {
-        cumulative += g_interpolationAbProbe.histogram[index];
-        if (cumulative >= target) {
-            return (static_cast<double>(index) + 0.5) *
-                   kAbProbeHistogramBinMilliseconds;
-        }
-    }
-    return (static_cast<double>(kAbProbeHistogramBinCount) - 0.5) *
-           kAbProbeHistogramBinMilliseconds;
-}
-
-void LogInterpolationAbTiming(const InterpolationAbCounterSnapshot& current,
-                              double averageFrameMilliseconds) {
-    const InterpolationAbCounterSnapshot& start =
-        g_interpolationAbProbe.countersAtStart;
-    const double frames = static_cast<double>(
-        g_interpolationAbProbe.sampledFrames);
-    const double ticksPerMillisecond =
-        static_cast<double>(g_interpolationAbProbe.frequency.QuadPart) / 1000.0;
-    if (!(frames > 0.0) || !(ticksPerMillisecond > 0.0)) {
-        return;
-    }
-    const auto perFrame = [&](std::uint64_t now, std::uint64_t then) {
-        return static_cast<double>(CounterDelta(now, then)) /
-               ticksPerMillisecond / frames;
-    };
-    const double modelTotal =
-        perFrame(current.renderModelHookTicks, start.renderModelHookTicks);
-    const double modelEngine =
-        perFrame(current.renderModelOriginalTicks, start.renderModelOriginalTicks);
-    const double poseTotal =
-        perFrame(current.skeletalHookTicks, start.skeletalHookTicks);
-    const double poseEngine =
-        perFrame(current.skeletalOriginalTicks, start.skeletalOriginalTicks);
-    const double flushTotal =
-        perFrame(current.sourceFlushTicks, start.sourceFlushTicks);
-    const double flushEngine =
-        perFrame(current.sourceFlushOriginalTicks, start.sourceFlushOriginalTicks);
-    const double modelPlugin = std::max(0.0, modelTotal - modelEngine);
-    const double posePlugin = std::max(0.0, poseTotal - poseEngine);
-    const double flushPlugin = std::max(0.0, flushTotal - flushEngine);
-    const double pluginTotal = modelPlugin + posePlugin + flushPlugin;
-    Log("A/B segment %llu hook CPU per sampled frame (all threads): "
-        "modelHook plugin=%.3fms engine=%.3fms calls=%.1f; poseHook "
-        "plugin=%.3fms engine=%.3fms calls=%.1f; sourceFlush plugin=%.3fms "
-        "engine=%.3fms writes=%.1f; plugin total=%.3fms "
-        "(%.1f%% of the %.3fms average frame).",
-        static_cast<unsigned long long>(g_interpolationAbProbe.segmentId),
-        modelPlugin, modelEngine,
-        static_cast<double>(CounterDelta(current.renderModelHookCalls,
-                                         start.renderModelHookCalls)) / frames,
-        posePlugin, poseEngine,
-        static_cast<double>(CounterDelta(current.skeletalHookCalls,
-                                         start.skeletalHookCalls)) / frames,
-        flushPlugin, flushEngine,
-        static_cast<double>(CounterDelta(current.sourceWrites,
-                                         start.sourceWrites)) / frames,
-        pluginTotal,
-        averageFrameMilliseconds > 0.0
-            ? 100.0 * pluginTotal / averageFrameMilliseconds : 0.0,
-        averageFrameMilliseconds);
-}
-
-void ReportInterpolationAbSegment(const char* reason) {
-    if (!g_interpolationAbProbe.capturing) {
-        return;
-    }
-
-    const InterpolationAbCounterSnapshot current =
-        CaptureInterpolationAbCounters();
-    if (g_interpolationAbProbe.sampledFrames == 0 ||
-        !(g_interpolationAbProbe.sampledSeconds > 0.0)) {
-        Log("A/B segment %llu ended (%s): transforms=%s(%s) skeletons=%s hands=%s, "
-            "serial=%llu..%llu; no post-warm-up samples were captured.",
-            static_cast<unsigned long long>(g_interpolationAbProbe.segmentId),
-            reason,
-            g_interpolationAbProbe.transformInterpolationEnabled ? "on" : "off",
-            g_interpolationAbProbe.sourceLevelTransforms ? "source" : "per-draw",
-            g_interpolationAbProbe.skeletalInterpolationEnabled ? "on" : "off",
-            g_interpolationAbProbe.firstPersonHandsEnabled ? "on" : "off",
-            static_cast<unsigned long long>(
-                g_interpolationAbProbe.startPresentationSerial),
-            static_cast<unsigned long long>(
-                g_interpolationAbProbe.lastPresentationSerial));
-        return;
-    }
-
-    const double averageFrameMilliseconds =
-        1000.0 * g_interpolationAbProbe.sampledSeconds /
-        static_cast<double>(g_interpolationAbProbe.sampledFrames);
-    const double averageFps =
-        static_cast<double>(g_interpolationAbProbe.sampledFrames) /
-        g_interpolationAbProbe.sampledSeconds;
-    const double cadenceFps =
-        g_interpolationAbProbe.simulationTicks > kTimeEpsilon
-            ? (1.0 / kNativeSimulationStep) *
-                  static_cast<double>(g_interpolationAbProbe.cadenceFrames) /
-                  g_interpolationAbProbe.simulationTicks
-            : std::numeric_limits<double>::quiet_NaN();
-
-    Log("A/B segment %llu ended (%s): transforms=%s(%s) skeletons=%s hands=%s, "
-        "serial=%llu..%llu, warmup=%.1fs/%llu frames, sample=%.3fs/%llu "
-        "frames; avg=%.3fms %.2fFPS, p50=%.3fms p95=%.3fms p99=%.3fms "
-        "min=%.3fms max=%.3fms; cadence=%.2fFPS ticks[zero=%llu one=%llu "
-        "multi=%llu invalid=%llu]; work[modelHooks=%llu fpRoots=%llu "
-        "worldCandidates=%llu worldAdjusted=%llu poseHooks=%llu "
-        "posePrepareCalls=%llu poseAdjusted=%llu forcedUploads=%llu].",
-        static_cast<unsigned long long>(g_interpolationAbProbe.segmentId),
-        reason,
-        g_interpolationAbProbe.transformInterpolationEnabled ? "on" : "off",
-        g_interpolationAbProbe.sourceLevelTransforms ? "source" : "per-draw",
-        g_interpolationAbProbe.skeletalInterpolationEnabled ? "on" : "off",
-        g_interpolationAbProbe.firstPersonHandsEnabled ? "on" : "off",
-        static_cast<unsigned long long>(
-            g_interpolationAbProbe.sampleStartPresentationSerial),
-        static_cast<unsigned long long>(
-            g_interpolationAbProbe.lastPresentationSerial),
-        kAbProbeWarmupSeconds,
-        static_cast<unsigned long long>(g_interpolationAbProbe.warmupFrames),
-        g_interpolationAbProbe.sampledSeconds,
-        static_cast<unsigned long long>(g_interpolationAbProbe.sampledFrames),
-        averageFrameMilliseconds, averageFps,
-        InterpolationAbPercentile(0.50),
-        InterpolationAbPercentile(0.95),
-        InterpolationAbPercentile(0.99),
-        g_interpolationAbProbe.minimumFrameMilliseconds,
-        g_interpolationAbProbe.maximumFrameMilliseconds,
-        cadenceFps,
-        static_cast<unsigned long long>(g_interpolationAbProbe.zeroTickFrames),
-        static_cast<unsigned long long>(g_interpolationAbProbe.oneTickFrames),
-        static_cast<unsigned long long>(
-            g_interpolationAbProbe.multipleTickFrames),
-        static_cast<unsigned long long>(
-            g_interpolationAbProbe.invalidCadenceFrames),
-        static_cast<unsigned long long>(CounterDelta(
-            current.renderModelHookCalls,
-            g_interpolationAbProbe.countersAtStart.renderModelHookCalls)),
-        static_cast<unsigned long long>(CounterDelta(
-            current.firstPersonRootCorrections,
-            g_interpolationAbProbe.countersAtStart.firstPersonRootCorrections)),
-        static_cast<unsigned long long>(CounterDelta(
-            current.worldCandidates,
-            g_interpolationAbProbe.countersAtStart.worldCandidates)),
-        static_cast<unsigned long long>(CounterDelta(
-            current.worldAdjustments,
-            g_interpolationAbProbe.countersAtStart.worldAdjustments)),
-        static_cast<unsigned long long>(CounterDelta(
-            current.skeletalHookCalls,
-            g_interpolationAbProbe.countersAtStart.skeletalHookCalls)),
-        static_cast<unsigned long long>(CounterDelta(
-            current.skeletalPrepareCalls,
-            g_interpolationAbProbe.countersAtStart.skeletalPrepareCalls)),
-        static_cast<unsigned long long>(CounterDelta(
-            current.skeletalAdjustments,
-            g_interpolationAbProbe.countersAtStart.skeletalAdjustments)),
-        static_cast<unsigned long long>(CounterDelta(
-            current.forcedUploads,
-            g_interpolationAbProbe.countersAtStart.forcedUploads)));
-    LogInterpolationAbTiming(current, averageFrameMilliseconds);
-}
-
-void StartInterpolationAbSegment() {
-    g_interpolationAbProbe = {};
-    if (!QueryPerformanceFrequency(&g_interpolationAbProbe.frequency) ||
-        g_interpolationAbProbe.frequency.QuadPart <= 0 ||
-        !QueryPerformanceCounter(&g_interpolationAbProbe.segmentStartCounter)) {
-        Log("A/B probe could not initialize the performance counter.");
-        return;
-    }
-    g_interpolationAbProbe.capturing = true;
-    g_interpolationAbProbe.transformInterpolationEnabled =
-        RuntimeTransformInterpolationEnabled();
-    g_interpolationAbProbe.skeletalInterpolationEnabled =
-        RuntimeSkeletalInterpolationEnabled();
-    g_interpolationAbProbe.firstPersonHandsEnabled =
-        RuntimeFirstPersonHandsEnabled();
-    g_interpolationAbProbe.sourceLevelTransforms = SourceLevelWritesSelected();
-    g_interpolationAbProbe.segmentId = g_nextInterpolationAbSegmentId++;
-    g_interpolationAbProbe.startPresentationSerial =
-        g_presentationSerial.load(std::memory_order_acquire);
-    g_interpolationAbProbe.lastPresentationSerial =
-        g_interpolationAbProbe.startPresentationSerial;
-    Log("A/B segment %llu started: transforms=%s(%s) skeletons=%s hands=%s at "
-        "presentation serial %llu; first %.1f seconds are warm-up.",
-        static_cast<unsigned long long>(g_interpolationAbProbe.segmentId),
-        g_interpolationAbProbe.transformInterpolationEnabled ? "on" : "off",
-        g_interpolationAbProbe.sourceLevelTransforms ? "source" : "per-draw",
-        g_interpolationAbProbe.skeletalInterpolationEnabled ? "on" : "off",
-        g_interpolationAbProbe.firstPersonHandsEnabled ? "on" : "off",
-        static_cast<unsigned long long>(
-            g_interpolationAbProbe.startPresentationSerial),
-        kAbProbeWarmupSeconds);
-    QueryPerformanceCounter(&g_interpolationAbProbe.segmentStartCounter);
-}
-
-void StopInterpolationAbSegment(const char* reason) {
-    ReportInterpolationAbSegment(reason);
-    g_interpolationAbProbe.capturing = false;
-    g_interpolationAbProbe.hasPreviousFrame = false;
-}
-
-void RecordInterpolationAbFrame(const PresentationContext& context) {
-    if (!g_enableInterpolationAbProbe ||
-        !g_interpolationAbProbe.capturing || !context.valid) {
-        return;
-    }
-
-    LARGE_INTEGER now{};
-    if (!QueryPerformanceCounter(&now)) {
-        return;
-    }
-    g_interpolationAbProbe.lastPresentationSerial = context.serial;
-    if (!g_interpolationAbProbe.hasPreviousFrame) {
-        g_interpolationAbProbe.previousFrameCounter = now;
-        g_interpolationAbProbe.previousScaledTime = context.scaledTime;
-        g_interpolationAbProbe.previousSimulationTime = context.simulationTime;
-        g_interpolationAbProbe.hasPreviousFrame = true;
-        return;
-    }
-
-    const double counterFrequency = static_cast<double>(
-        g_interpolationAbProbe.frequency.QuadPart);
-    const double elapsedSeconds = static_cast<double>(
-        now.QuadPart - g_interpolationAbProbe.previousFrameCounter.QuadPart) /
-        counterFrequency;
-    const double sinceSegmentStart = static_cast<double>(
-        now.QuadPart - g_interpolationAbProbe.segmentStartCounter.QuadPart) /
-        counterFrequency;
-    const double scaledDelta =
-        context.scaledTime - g_interpolationAbProbe.previousScaledTime;
-    const double simulationDelta =
-        context.simulationTime - g_interpolationAbProbe.previousSimulationTime;
-    g_interpolationAbProbe.previousFrameCounter = now;
-    g_interpolationAbProbe.previousScaledTime = context.scaledTime;
-    g_interpolationAbProbe.previousSimulationTime = context.simulationTime;
-
-    if (sinceSegmentStart < kAbProbeWarmupSeconds) {
-        ++g_interpolationAbProbe.warmupFrames;
-        return;
-    }
-    if (!g_interpolationAbProbe.samplingStarted) {
-        g_interpolationAbProbe.samplingStarted = true;
-        g_interpolationAbProbe.sampleStartPresentationSerial = context.serial;
-        g_interpolationAbProbe.countersAtStart = CaptureInterpolationAbCounters();
-        return;
-    }
-    if (!(elapsedSeconds > 0.0) || elapsedSeconds > 0.5) {
-        ++g_interpolationAbProbe.invalidCadenceFrames;
-        return;
-    }
-
-    const double frameMilliseconds = elapsedSeconds * 1000.0;
-    ++g_interpolationAbProbe.sampledFrames;
-    g_interpolationAbProbe.sampledSeconds += elapsedSeconds;
-    g_interpolationAbProbe.minimumFrameMilliseconds = std::min(
-        g_interpolationAbProbe.minimumFrameMilliseconds, frameMilliseconds);
-    g_interpolationAbProbe.maximumFrameMilliseconds = std::max(
-        g_interpolationAbProbe.maximumFrameMilliseconds, frameMilliseconds);
-    const std::size_t histogramIndex = std::min<std::size_t>(
-        static_cast<std::size_t>(frameMilliseconds /
-                                 kAbProbeHistogramBinMilliseconds),
-        kAbProbeHistogramBinCount - 1);
-    ++g_interpolationAbProbe.histogram[histogramIndex];
-
-    if (scaledDelta > kTimeEpsilon && scaledDelta <= 0.5 &&
-        simulationDelta >= -kTimeEpsilon && simulationDelta <= 0.5) {
-        const double ticks = std::max(0.0, simulationDelta) /
-                             kNativeSimulationStep;
-        g_interpolationAbProbe.simulationTicks += ticks;
-        ++g_interpolationAbProbe.cadenceFrames;
-        if (ticks < 0.5) {
-            ++g_interpolationAbProbe.zeroTickFrames;
-        } else if (ticks < 1.5) {
-            ++g_interpolationAbProbe.oneTickFrames;
-        } else {
-            ++g_interpolationAbProbe.multipleTickFrames;
-        }
-    } else {
-        ++g_interpolationAbProbe.invalidCadenceFrames;
-    }
 }
 
 
@@ -5530,8 +4756,6 @@ enum class ToggleCue {
     On,
     Off,
     Unavailable,
-    SegmentStart,
-    SegmentStop,
 };
 
 SRWLOCK g_toggleToneLock = SRWLOCK_INIT;
@@ -5595,12 +4819,6 @@ void PlayToggleCue(ToggleCue cue) {
         case ToggleCue::Unavailable:
             QueueToggleTones({{220, 180}});
             break;
-        case ToggleCue::SegmentStart:
-            QueueToggleTones({{1800, 25}});
-            break;
-        case ToggleCue::SegmentStop:
-            QueueToggleTones({{1800, 25}, {0, 60}, {1800, 25}});
-            break;
     }
 }
 
@@ -5624,36 +4842,19 @@ void PlayProfileCue(int index) {
     }
 }
 
-void HandleInterpolationAbControls() {
+void HandleInterpolationToggles() {
     const bool f11IsDown = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
     if (f11IsDown && !g_f11WasDown) {
-        const bool controlIsDown =
-            (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
         const bool altIsDown =
             (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
         const bool shiftIsDown =
             (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-        if (controlIsDown) {
-            if (!g_enableInterpolationAbProbe) {
-                PlayToggleCue(ToggleCue::Unavailable);
-                Log("Ctrl+F11: A/B measurement is unavailable because "
-                    "Diagnostics/InterpolationABProbe is disabled.");
-            } else if (g_interpolationAbProbe.capturing) {
-                PlayToggleCue(ToggleCue::SegmentStop);
-                StopInterpolationAbSegment("Ctrl+F11 stop");
-                Log("Ctrl+F11: A/B measurement stopped; travel frames will "
-                    "not be sampled.");
-            } else {
-                PlayToggleCue(ToggleCue::SegmentStart);
-                StartInterpolationAbSegment();
-            }
-        } else if (altIsDown) {
+        if (altIsDown) {
             if (!HasConfiguredInterpolationLayers()) {
                 PlayToggleCue(ToggleCue::Unavailable);
                 Log("Alt+F11: no interpolation layers are enabled by "
                     "configuration.");
             } else {
-                SuspendAdaptiveInterpolationForManualControl();
                 const bool transformsEnabled =
                     g_transformInterpolationRuntimeEnabled.load(
                         std::memory_order_relaxed);
@@ -5672,10 +4873,6 @@ void HandleInterpolationAbControls() {
                     nextTransforms = false;
                     nextSkeletons = false;
                 }
-                const bool wasCapturing = g_interpolationAbProbe.capturing;
-                if (wasCapturing) {
-                    StopInterpolationAbSegment("Alt+F11 profile change");
-                }
                 g_transformInterpolationRuntimeEnabled.store(
                     nextTransforms, std::memory_order_relaxed);
                 g_skeletalInterpolationRuntimeEnabled.store(
@@ -5688,9 +4885,6 @@ void HandleInterpolationAbControls() {
                     "skeletons=%s; first-person root remains unchanged.",
                     profileIndex, nextTransforms ? "on" : "off",
                     nextSkeletons ? "on" : "off");
-                if (wasCapturing) {
-                    StartInterpolationAbSegment();
-                }
             }
         } else if (shiftIsDown) {
             if (!g_stabilizeFirstPersonHands) {
@@ -5701,35 +4895,23 @@ void HandleInterpolationAbControls() {
                 const bool nowEnabled =
                     !g_firstPersonHandsRuntimeEnabled.load(
                         std::memory_order_relaxed);
-                const bool wasCapturing = g_interpolationAbProbe.capturing;
-                if (wasCapturing) {
-                    StopInterpolationAbSegment("Shift+F11 mode change");
-                }
                 g_firstPersonHandsRuntimeEnabled.store(
                     nowEnabled, std::memory_order_relaxed);
                 PlayToggleCue(nowEnabled ? ToggleCue::On : ToggleCue::Off);
                 Log("Shift+F11: first-person root stabilization %s; camera "
                     "prediction remains unchanged.",
                     nowEnabled ? "enabled" : "disabled");
-                if (wasCapturing) {
-                    StartInterpolationAbSegment();
-                }
             }
         } else if (!HasConfiguredInterpolationLayers()) {
             PlayToggleCue(ToggleCue::Unavailable);
             Log("F11: no interpolation layers are enabled by configuration.");
         } else {
-            SuspendAdaptiveInterpolationForManualControl();
             const bool anyEnabled =
                 g_transformInterpolationRuntimeEnabled.load(
                     std::memory_order_relaxed) ||
                 g_skeletalInterpolationRuntimeEnabled.load(
                     std::memory_order_relaxed);
             const bool nowEnabled = !anyEnabled;
-            const bool wasCapturing = g_interpolationAbProbe.capturing;
-            if (wasCapturing) {
-                StopInterpolationAbSegment("F11 mode change");
-            }
             g_transformInterpolationRuntimeEnabled.store(
                 nowEnabled, std::memory_order_relaxed);
             g_skeletalInterpolationRuntimeEnabled.store(
@@ -5738,9 +4920,6 @@ void HandleInterpolationAbControls() {
             Log("F11: configured world/skeletal/cinematic interpolation %s; "
                 "camera, mouse, unlock, and first-person root settings remain "
                 "unchanged.", nowEnabled ? "enabled" : "disabled");
-            if (wasCapturing) {
-                StartInterpolationAbSegment();
-            }
         }
     }
     g_f11WasDown = f11IsDown;
@@ -6054,7 +5233,7 @@ void ApplyPrediction(void* destination, const void* source) {
             nowEnabled ? "enabled" : "disabled");
     }
     g_f10WasDown = f10IsDown;
-    HandleInterpolationAbControls();
+    HandleInterpolationToggles();
     if (!g_enabled.load(std::memory_order_relaxed)) {
         return;
     }
@@ -6094,279 +5273,6 @@ void ApplyPrediction(void* destination, const void* source) {
 }
 
 
-// ---------------------------------------------------------------------------
-// Automated A/B schedule (Diagnostics/AutoABSchedule). Once gameplay has been
-// ticking for a warm-up period it cycles through fixed interpolation profiles,
-// records one probe segment per profile and round (interleaved so drift
-// cancels), logs a summary table, and can close the game window. It only
-// flips the same runtime switches the F11 hotkeys use; no input is simulated.
-// ---------------------------------------------------------------------------
-
-struct AutoAbProfile {
-    const char* name;
-    bool transforms;
-    bool skeletons;
-    bool source;
-    bool camera;
-    bool hands;
-};
-
-// "unlock only" also turns off camera prediction (F10) and the first-person
-// root correction (Shift+F11), leaving the FPS unlock and measurement.
-constexpr std::array<AutoAbProfile, 7> kAutoAbProfiles = {{
-    {"off", false, false, true, true, true},
-    {"transforms source", true, false, true, true, true},
-    {"transforms per-draw", true, false, false, true, true},
-    {"skeletons only", false, true, true, true, true},
-    {"all source", true, true, true, true, true},
-    {"all per-draw", true, true, false, true, true},
-    {"unlock only", false, false, true, false, false},
-}};
-constexpr std::size_t kAutoAbDefaultProfileCount = 6;
-std::vector<std::size_t> g_autoAbProfileOrder;
-constexpr double kAutoAbGameplayWarmupSeconds = 10.0;
-constexpr double kAutoAbSettleSeconds = 1.0;
-
-struct AutoAbResult {
-    std::size_t profile = 0;
-    int round = 0;
-    double fps = 0.0;
-    double p50 = 0.0;
-    double p95 = 0.0;
-    double p99 = 0.0;
-    double modelMs = 0.0;
-    double poseMs = 0.0;
-    double flushMs = 0.0;
-    double writesPerFrame = 0.0;
-    std::uint64_t frames = 0;
-};
-
-enum class AutoAbPhase { WaitingForGameplay, Settling, Recording, Done };
-
-struct AutoAbState {
-    AutoAbPhase phase = AutoAbPhase::WaitingForGameplay;
-    std::uint64_t phaseStart = 0;
-    std::uint64_t gameplayStart = 0;
-    double lastSimulationTime = 0.0;
-    std::size_t step = 0;
-    std::vector<AutoAbResult> results;
-};
-
-AutoAbState g_autoAb;
-
-double AutoAbSeconds(std::uint64_t from, std::uint64_t to) {
-    LARGE_INTEGER frequency{};
-    QueryPerformanceFrequency(&frequency);
-    return static_cast<double>(to - from) / static_cast<double>(frequency.QuadPart);
-}
-
-void ApplyAutoAbProfile(const AutoAbProfile& profile) {
-    g_enabled.store(profile.camera, std::memory_order_relaxed);
-    if (!profile.camera) {
-        g_prediction.initialized = false;
-    }
-    g_firstPersonHandsRuntimeEnabled.store(profile.hands, std::memory_order_relaxed);
-    g_transformInterpolationRuntimeEnabled.store(profile.transforms,
-                                                 std::memory_order_relaxed);
-    g_skeletalInterpolationRuntimeEnabled.store(profile.skeletons,
-                                                std::memory_order_relaxed);
-}
-
-AutoAbResult CaptureAutoAbResult(std::size_t profile, int round) {
-    AutoAbResult result{};
-    result.profile = profile;
-    result.round = round;
-    const InterpolationAbProbeState& probe = g_interpolationAbProbe;
-    result.frames = probe.sampledFrames;
-    if (probe.sampledFrames == 0 || !(probe.sampledSeconds > 0.0)) {
-        return result;
-    }
-    const double frames = static_cast<double>(probe.sampledFrames);
-    result.fps = frames / probe.sampledSeconds;
-    result.p50 = InterpolationAbPercentile(0.50);
-    result.p95 = InterpolationAbPercentile(0.95);
-    result.p99 = InterpolationAbPercentile(0.99);
-    const InterpolationAbCounterSnapshot now = CaptureInterpolationAbCounters();
-    const InterpolationAbCounterSnapshot& start = probe.countersAtStart;
-    const double ticksPerMs = static_cast<double>(probe.frequency.QuadPart) / 1000.0;
-    const auto plugin = [&](std::uint64_t total, std::uint64_t totalStart,
-                            std::uint64_t engine, std::uint64_t engineStart) {
-        const double value = static_cast<double>(CounterDelta(total, totalStart)) -
-                             static_cast<double>(CounterDelta(engine, engineStart));
-        return std::max(0.0, value) / ticksPerMs / frames;
-    };
-    result.modelMs = plugin(now.renderModelHookTicks, start.renderModelHookTicks,
-                            now.renderModelOriginalTicks, start.renderModelOriginalTicks);
-    result.poseMs = plugin(now.skeletalHookTicks, start.skeletalHookTicks,
-                           now.skeletalOriginalTicks, start.skeletalOriginalTicks);
-    result.flushMs = plugin(now.sourceFlushTicks, start.sourceFlushTicks,
-                            now.sourceFlushOriginalTicks, start.sourceFlushOriginalTicks);
-    result.writesPerFrame =
-        static_cast<double>(CounterDelta(now.sourceWrites, start.sourceWrites)) / frames;
-    return result;
-}
-
-BOOL CALLBACK AutoAbCloseWindow(HWND window, LPARAM) {
-    DWORD processId = 0;
-    GetWindowThreadProcessId(window, &processId);
-    if (processId == GetCurrentProcessId() && IsWindowVisible(window) &&
-        GetWindow(window, GW_OWNER) == nullptr) {
-        PostMessageW(window, WM_CLOSE, 0, 0);
-    }
-    return TRUE;
-}
-
-void LogAutoAbSummary() {
-    Log("Auto A/B summary (%d rounds x %zu profiles, %d s segments; plugin ms are "
-        "per frame across all threads):", g_autoAbRounds, g_autoAbProfileOrder.size(),
-        g_autoAbSegmentSeconds);
-    Log("  %-20s round  frames     FPS   p50ms  p95ms  p99ms  model   pose  flush  "
-        "writes/f", "profile");
-    for (const AutoAbResult& r : g_autoAb.results) {
-        Log("  %-20s %5d %7llu %7.1f %7.3f %6.3f %6.3f %6.3f %6.3f %6.3f %8.1f",
-            kAutoAbProfiles[r.profile].name, r.round,
-            static_cast<unsigned long long>(r.frames), r.fps, r.p50, r.p95, r.p99,
-            r.modelMs, r.poseMs, r.flushMs, r.writesPerFrame);
-    }
-    for (std::size_t profile : g_autoAbProfileOrder) {
-        double fps = 0.0, p99 = 0.0, model = 0.0, pose = 0.0, flush = 0.0;
-        int count = 0;
-        for (const AutoAbResult& r : g_autoAb.results) {
-            if (r.profile == profile && r.frames != 0) {
-                fps += r.fps; p99 += r.p99; model += r.modelMs; pose += r.poseMs;
-                flush += r.flushMs; ++count;
-            }
-        }
-        if (count != 0) {
-            Log("  mean %-15s FPS %7.1f  p99 %6.3f ms  plugin model %.3f pose %.3f "
-                "flush %.3f ms", kAutoAbProfiles[profile].name, fps / count,
-                p99 / count, model / count, pose / count, flush / count);
-        }
-    }
-}
-
-void BuildAutoAbProfileOrder() {
-    wchar_t path[MAX_PATH]{};
-    BuildSiblingPath(path, MAX_PATH, L"d2-high-fps-fix.ini");
-    wchar_t list[512]{};
-    GetPrivateProfileStringW(L"Diagnostics", L"AutoABProfiles", L"", list, 512, path);
-    char narrow[512]{};
-    WideCharToMultiByte(CP_UTF8, 0, list, -1, narrow, sizeof(narrow), nullptr, nullptr);
-    char* context = nullptr;
-    for (char* token = strtok_s(narrow, ",", &context); token != nullptr;
-         token = strtok_s(nullptr, ",", &context)) {
-        while (*token == ' ') {
-            ++token;
-        }
-        std::size_t length = strlen(token);
-        while (length != 0 && token[length - 1] == ' ') {
-            token[--length] = '\0';
-        }
-        bool found = false;
-        for (std::size_t index = 0; index < kAutoAbProfiles.size(); ++index) {
-            if (_stricmp(token, kAutoAbProfiles[index].name) == 0) {
-                g_autoAbProfileOrder.push_back(index);
-                found = true;
-                break;
-            }
-        }
-        if (!found && length != 0) {
-            Log("Auto A/B: unknown profile '%s' in AutoABProfiles was ignored.", token);
-        }
-    }
-    if (g_autoAbProfileOrder.empty()) {
-        for (std::size_t index = 0; index < kAutoAbDefaultProfileCount; ++index) {
-            g_autoAbProfileOrder.push_back(index);
-        }
-    }
-    char names[512]{};
-    for (std::size_t index : g_autoAbProfileOrder) {
-        strcat_s(names, kAutoAbProfiles[index].name);
-        strcat_s(names, "; ");
-    }
-    Log("Auto A/B profiles per round: %s", names);
-}
-
-void UpdateAutoAbSchedule(const PresentationContext& context) {
-    if (!g_autoAbSchedule || !g_enableInterpolationAbProbe ||
-        g_autoAb.phase == AutoAbPhase::Done || !context.valid) {
-        return;
-    }
-    if (g_autoAbProfileOrder.empty()) {
-        BuildAutoAbProfileOrder();
-    }
-    const std::uint64_t now = ReadPerformanceCounter();
-    const std::size_t totalSteps =
-        g_autoAbProfileOrder.size() * static_cast<std::size_t>(g_autoAbRounds);
-    switch (g_autoAb.phase) {
-        case AutoAbPhase::WaitingForGameplay: {
-            const bool ticking = context.simulationTime > g_autoAb.lastSimulationTime;
-            g_autoAb.lastSimulationTime = context.simulationTime;
-            if (!ticking) {
-                return;
-            }
-            if (g_autoAb.gameplayStart == 0) {
-                g_autoAb.gameplayStart = now;
-                Log("Auto A/B: gameplay detected; starting in %.0f s.",
-                    kAutoAbGameplayWarmupSeconds);
-                return;
-            }
-            if (AutoAbSeconds(g_autoAb.gameplayStart, now) < kAutoAbGameplayWarmupSeconds) {
-                return;
-            }
-            if (g_interpolationAbProbe.capturing) {
-                StopInterpolationAbSegment("Auto A/B takeover");
-            }
-            g_autoAb.step = 0;
-            ApplyAutoAbProfile(kAutoAbProfiles[g_autoAbProfileOrder[0]]);
-            g_autoAb.phase = AutoAbPhase::Settling;
-            g_autoAb.phaseStart = now;
-            return;
-        }
-        case AutoAbPhase::Settling:
-            if (AutoAbSeconds(g_autoAb.phaseStart, now) < kAutoAbSettleSeconds) {
-                return;
-            }
-            Log("Auto A/B step %zu/%zu: %s (round %zu).", g_autoAb.step + 1, totalSteps,
-                kAutoAbProfiles[g_autoAbProfileOrder[g_autoAb.step %
-                                                     g_autoAbProfileOrder.size()]].name,
-                g_autoAb.step / g_autoAbProfileOrder.size() + 1);
-            StartInterpolationAbSegment();
-            g_autoAb.phase = AutoAbPhase::Recording;
-            g_autoAb.phaseStart = now;
-            return;
-        case AutoAbPhase::Recording: {
-            if (AutoAbSeconds(g_autoAb.phaseStart, now) <
-                kAbProbeWarmupSeconds + static_cast<double>(g_autoAbSegmentSeconds)) {
-                return;
-            }
-            const std::size_t profile =
-                g_autoAbProfileOrder[g_autoAb.step % g_autoAbProfileOrder.size()];
-            g_autoAb.results.push_back(CaptureAutoAbResult(
-                profile, static_cast<int>(g_autoAb.step / g_autoAbProfileOrder.size()) + 1));
-            StopInterpolationAbSegment("Auto A/B step complete");
-            ++g_autoAb.step;
-            if (g_autoAb.step >= totalSteps) {
-                ApplyAutoAbProfile(kAutoAbProfiles[4]);  // everything back on
-                g_autoAb.phase = AutoAbPhase::Done;
-                LogAutoAbSummary();
-                if (g_autoAbQuitWhenDone) {
-                    Log("Auto A/B: done; closing the game window.");
-                    EnumWindows(AutoAbCloseWindow, 0);
-                }
-                return;
-            }
-            ApplyAutoAbProfile(kAutoAbProfiles[
-                g_autoAbProfileOrder[g_autoAb.step % g_autoAbProfileOrder.size()]]);
-            g_autoAb.phase = AutoAbPhase::Settling;
-            g_autoAb.phaseStart = now;
-            return;
-        }
-        case AutoAbPhase::Done:
-            return;
-    }
-}
-
 const void* g_lastCopySource = nullptr;
 void NoteHudPoseAtCopy(const Transform& rendered);
 void NoteHudRawAtCopy(const void* source);
@@ -6387,12 +5293,9 @@ extern "C" void* __fastcall HookCopyView(void* destination, const void* source) 
     NoteCameraOrigins(rawCamera, ReadTransform(destination));
     RefreshScreenParticlesForCamera(ReadTransform(destination));
     PublishPresentationContext();
-    PresentationContext probeContext{};
-    if (ReadPresentationContext(probeContext)) {
-        NoteSimulationTime(probeContext.simulationTime);
-        UpdateAdaptiveInterpolationGate(probeContext);
-        RecordInterpolationAbFrame(probeContext);
-        UpdateAutoAbSchedule(probeContext);
+    PresentationContext presented{};
+    if (ReadPresentationContext(presented)) {
+        NoteSimulationTime(presented.simulationTime);
     }
     PublishTelemetry(source, destination);
     return result;
@@ -7922,8 +6825,8 @@ void ProcessSourceLevelTracks(void* world, const PresentationContext& context,
     g_sourceCounters.activePartTracks = activeParts;
     g_sourceCounters.activeHandsTracks = activeHands;
     if (writes != 0) {
-        if (g_enableInterpolationAbProbe) {
-            g_abSourceWrites.fetch_add(writes, std::memory_order_relaxed);
+        if (g_overlay) {
+            g_costSourceWrites.fetch_add(writes, std::memory_order_relaxed);
         }
         int expected = 0;
         if (g_worldTransformRenderState.compare_exchange_strong(expected, 2)) {
@@ -13136,9 +12039,9 @@ extern "C" void __fastcall HookRenderWorldFlush(void* world, std::uintptr_t argu
     g_sourceCounters.flushEngineTicks += engineEnd - engineStart;
     g_sourceCounters.flushPluginTicks +=
         (end - start) - (engineEnd - engineStart);
-    if (g_enableInterpolationAbProbe) {
-        g_abSourceFlushTicks.fetch_add(end - start, std::memory_order_relaxed);
-        g_abSourceFlushOriginalTicks.fetch_add(engineEnd - engineStart,
+    if (g_overlay) {
+        g_costSourceFlushTicks.fetch_add(end - start, std::memory_order_relaxed);
+        g_costSourceFlushOriginalTicks.fetch_add(engineEnd - engineStart,
                                                std::memory_order_relaxed);
     }
     MaybeLogSourceLevelDiagnostics(hasContext ? context.serial
@@ -13376,9 +12279,8 @@ struct OverlayStatistics {
     bool initialized = false;
     std::uint64_t lastCounter = 0;
     std::uint64_t lastSerial = 0;
-    InterpolationAbCounterSnapshot lastCounters{};
+    PluginCostCounters lastCounters{};
     double fps = 0.0;
-    double modelMs = 0.0;
     double poseMs = 0.0;
     double flushMs = 0.0;
     double writesPerFrame = 0.0;
@@ -13396,7 +12298,7 @@ void UpdateOverlayStatistics() {
         stats.initialized = true;
         stats.lastCounter = now;
         stats.lastSerial = serial;
-        stats.lastCounters = CaptureInterpolationAbCounters();
+        stats.lastCounters = CapturePluginCostCounters();
         return;
     }
     const double seconds = static_cast<double>(now - stats.lastCounter) /
@@ -13404,7 +12306,7 @@ void UpdateOverlayStatistics() {
     if (seconds < 0.5) {
         return;
     }
-    const InterpolationAbCounterSnapshot counters = CaptureInterpolationAbCounters();
+    const PluginCostCounters counters = CapturePluginCostCounters();
     const double frames = static_cast<double>(CounterDelta(serial, stats.lastSerial));
     const double ticksPerMs = static_cast<double>(frequency.QuadPart) / 1000.0;
     const auto perFrameMs = [&](std::uint64_t total, std::uint64_t engine,
@@ -13418,10 +12320,6 @@ void UpdateOverlayStatistics() {
         return std::max(0.0, plugin) / ticksPerMs / frames;
     };
     stats.fps = frames / seconds;
-    stats.modelMs = perFrameMs(counters.renderModelHookTicks,
-                               counters.renderModelOriginalTicks,
-                               stats.lastCounters.renderModelHookTicks,
-                               stats.lastCounters.renderModelOriginalTicks);
     stats.poseMs = perFrameMs(counters.skeletalHookTicks, counters.skeletalOriginalTicks,
                               stats.lastCounters.skeletalHookTicks,
                               stats.lastCounters.skeletalOriginalTicks);
@@ -16853,9 +15751,7 @@ enum class FpsFixCvar {
     Hands,
     Blood,
     ScreenParticles,
-    AbRecord,
     Fps,
-    ModelMs,
     PoseMs,
     FlushMs,
     Count,
@@ -16881,12 +15777,8 @@ constexpr FpsFixCvarDefinition kFpsFixCvars[] = {
      0, 1, false},
     {"fpsfix_screenParticles", "3", kCvarFlagInteger,
      "FPSFix: screen-particle correction 0 off, 1 matrix, 2 pose, 3 placement", 0, 3, false},
-    {"fpsfix_abRecord", "0", kCvarFlagBool, "FPSFix: A/B probe recording (Ctrl+F11)", 0, 1,
-     false},
     {"fpsfix_fps", "0", kCvarFlagInteger, "FPSFix: frames per second (read-only)", 0, 100000,
      true},
-    {"fpsfix_modelMs", "0", kCvarFlagFloat, "FPSFix: plugin model ms per frame (read-only)", 0,
-     1000, true},
     {"fpsfix_poseMs", "0", kCvarFlagFloat, "FPSFix: plugin pose ms per frame (read-only)", 0,
      1000, true},
     {"fpsfix_flushMs", "0", kCvarFlagFloat, "FPSFix: plugin flush ms per frame (read-only)", 0,
@@ -17047,7 +15939,6 @@ LONG FpsFixRuntimeValue(FpsFixCvar which) {
             return g_firstPersonHandsRuntimeEnabled.load(std::memory_order_relaxed) ? 1 : 0;
         case FpsFixCvar::Blood: return g_forceBloodEffect.load(std::memory_order_relaxed) ? 1 : 0;
         case FpsFixCvar::ScreenParticles: return g_screenParticleMode.load(std::memory_order_relaxed);
-        case FpsFixCvar::AbRecord: return g_interpolationAbProbe.capturing ? 1 : 0;
         default: return 0;
     }
 }
@@ -17076,15 +15967,6 @@ void ApplyFpsFixCvar(FpsFixCvar which, LONG value) {
             if (g_screenParticleHookInstalled) {
                 g_screenParticleMode.store(std::max<LONG>(0, std::min<LONG>(3, value)),
                                            std::memory_order_relaxed);
-            }
-            break;
-        case FpsFixCvar::AbRecord:
-            if (g_enableInterpolationAbProbe && on != g_interpolationAbProbe.capturing) {
-                if (on) {
-                    StartInterpolationAbSegment();
-                } else {
-                    StopInterpolationAbSegment("fpsfix_abRecord");
-                }
             }
             break;
         default:
@@ -17132,8 +16014,6 @@ void SyncFpsFixCvars() {
         const OverlayStatistics& stats = g_overlayStatistics;
         SetFpsFixCvarFloat(g_fpsFixCvars[static_cast<std::size_t>(FpsFixCvar::Fps)],
                            static_cast<float>(stats.fps));
-        SetFpsFixCvarFloat(g_fpsFixCvars[static_cast<std::size_t>(FpsFixCvar::ModelMs)],
-                           static_cast<float>(stats.modelMs));
         SetFpsFixCvarFloat(g_fpsFixCvars[static_cast<std::size_t>(FpsFixCvar::PoseMs)],
                            static_cast<float>(stats.poseMs));
         SetFpsFixCvarFloat(g_fpsFixCvars[static_cast<std::size_t>(FpsFixCvar::FlushMs)],
