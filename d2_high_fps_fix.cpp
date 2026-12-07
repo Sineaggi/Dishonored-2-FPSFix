@@ -526,6 +526,15 @@ int g_hudCameraPrediction = 1;
 bool g_hudMarkersAfterCamera = true;
 bool g_stabilizeFirstPersonHands = false;
 bool g_realTimeTurnPrediction = false;
+// [Fix] PresentOneTickBehind: 0 = present at the current time (extrapolate past
+// the newest tick, the shipped behaviour), 1 = present one tick behind at every
+// speed (pure interpolation between the last two ticks, as slow motion already
+// does), 2 = diagnostic, alternates 0/1 every 5 s. Camera position follows the
+// same time; with RealTimeTurnPrediction the camera's rotation keeps the
+// current-time rule, so turning does not take the extra tick.
+int g_presentOneTickBehind = 0;
+// Chosen once per frame at the view copy, so every reader of one frame agrees.
+std::atomic<bool> g_presentBehindThisFrame{false};
 bool g_sunCascadeReuseFix = true;  // [Fix] SunCascadeReuseFix (vanilla sun cascade collapse after loads)
 bool g_interpolateWorldTransforms = false;
 bool g_interpolateCinematicTransforms = false;
@@ -877,6 +886,8 @@ void PublishPresentationContext();
 bool ReadPresentationContext(PresentationContext& context);
 double SampleIntervalScale();
 bool PresentBehindActive(double intervalScale);
+void ChoosePresentBehindForFrame();
+double CameraBehindDelay();
 double PresentBehindAlpha(double presentTime, double previousTime, double currentTime);
 void UpdatePresentDelay(PresentDelayState& state, PresentationContext& context);
 void NoteSlowMotionHandsOutput(const void* model, const void* palette, std::uint32_t joints,
@@ -1307,6 +1318,7 @@ void LoadConfiguration() {
     g_hudMarkersAfterCamera = GetPrivateProfileIntW(L"Fix", L"HudMarkersAfterCamera", 1, path) != 0;
     g_stabilizeFirstPersonHands = GetPrivateProfileIntW(
         L"Fix", L"StabilizeFirstPersonHands", 0, path) != 0;
+    g_presentOneTickBehind = static_cast<int>(GetPrivateProfileIntW(L"Fix", L"PresentOneTickBehind", 0, path));
     g_realTimeTurnPrediction = GetPrivateProfileIntW(
         L"Fix", L"RealTimeTurnPrediction", 1, path) != 0;
     g_sunCascadeReuseFix = GetPrivateProfileIntW(
@@ -1407,6 +1419,10 @@ void LoadConfiguration() {
     }
     g_logTimeScale = GetPrivateProfileIntW(
         L"Diagnostics", L"TimeScaleLog", 1, path) != 0;
+    Log("Configuration: PresentOneTickBehind=%d (%s).", g_presentOneTickBehind,
+        g_presentOneTickBehind == 1   ? "interpolate one tick behind at every speed"
+        : g_presentOneTickBehind == 2 ? "diagnostic: alternate every 5 s"
+                                      : "present at the current time");
     Log("Configuration: UnlockAbove120=%u, MaxFPS=%d, StabilizeMouseSensitivity=%u, "
         "StabilizeFirstPersonHands=%u, RealTimeTurnPrediction=%u, "
         "WorldTransforms=%u, CinematicTransforms=%u, ShadowTransforms=%u, "
@@ -6057,7 +6073,14 @@ void PublishTelemetry(const void* source, const void* destination) {
     InterlockedIncrement64(&g_telemetry->sequence);
 }
 
-void PublishPresentationContext() {
+// Read the clock and update the presentation delay once per frame, before the
+// camera is written, so the camera and every world/skeleton reader present at
+// the same time. PublishPresentationContext then publishes this context.
+PresentationContext g_preparedContext{};
+bool g_preparedContextReady = false;
+
+void PreparePresentationContext() {
+    ChoosePresentBehindForFrame();
     PresentationContext context{};
     auto* game = *reinterpret_cast<unsigned char**>(g_executableBase + g_layout->gamePointerRva);
     if (game != nullptr && *reinterpret_cast<std::uintptr_t*>(game) ==
@@ -6073,6 +6096,23 @@ void PublishPresentationContext() {
             UpdatePresentDelay(g_presentDelayState, context);
         }
     }
+    g_preparedContext = context;
+    g_preparedContextReady = true;
+}
+
+// The camera's presentation delay for this frame, or -1 for the current-time rule.
+double CameraBehindDelay() {
+    return g_presentBehindThisFrame.load(std::memory_order_relaxed) && g_preparedContext.valid
+               ? g_preparedContext.presentDelay
+               : -1.0;
+}
+
+void PublishPresentationContext() {
+    if (!g_preparedContextReady) {
+        PreparePresentationContext();
+    }
+    g_preparedContextReady = false;
+    PresentationContext context = g_preparedContext;
 
     AcquireSRWLockExclusive(&g_presentationContextLock);
     context.serial = g_presentationContext.serial + 1;
@@ -6440,8 +6480,20 @@ void LogHandsSmoothness(const char* label, HandsSmoothnessStats& stats) {
 }
 
 bool PresentBehindActive(double intervalScale) {
-    return intervalScale > 1.0 + 1.0e-6 &&
-           g_slowMotionPresentBehind.load(std::memory_order_relaxed);
+    return g_presentBehindThisFrame.load(std::memory_order_relaxed) ||
+           (intervalScale > 1.0 + 1.0e-6 && g_slowMotionPresentBehind.load(std::memory_order_relaxed));
+}
+
+void ChoosePresentBehindForFrame() {
+    bool on = g_presentOneTickBehind == 1;
+    if (g_presentOneTickBehind == 2) {
+        LARGE_INTEGER now{};
+        LARGE_INTEGER frequency{};
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&frequency);
+        on = ((now.QuadPart / (frequency.QuadPart * 5)) & 1) != 0;
+    }
+    g_presentBehindThisFrame.store(on, std::memory_order_relaxed);
 }
 
 double PresentBehindAlpha(double presentTime, double previousTime, double currentTime) {
@@ -6453,7 +6505,7 @@ double PresentBehindAlpha(double presentTime, double previousTime, double curren
 }
 
 void UpdatePresentDelay(PresentDelayState& state, PresentationContext& context) {
-    if (!(context.intervalScale > 1.0 + 1.0e-6)) {
+    if (!(context.intervalScale > 1.0 + 1.0e-6) && !g_presentBehindThisFrame.load(std::memory_order_relaxed)) {
         state.active = false;
         context.presentDelay = 0.0;
         return;
@@ -7484,7 +7536,8 @@ void ResetPrediction(PredictionState& state, const void* source, double simulati
 // longest sample spacing that may be blended.
 bool PredictCamera(PredictionState& state, const void* source, double scaledTime,
                    double simulationTime, const Transform& raw, bool realTimeTurn,
-                   double maximumInterval, Transform& predicted, double& alpha) {
+                   double maximumInterval, Transform& predicted, double& alpha,
+                   double behindDelay) {
     if (!state.initialized || state.sourceView != source ||
         simulationTime < state.currentTime - kTimeEpsilon) {
         ResetPrediction(state, source, simulationTime, scaledTime, raw);
@@ -7522,11 +7575,13 @@ bool PredictCamera(PredictionState& state, const void* source, double scaledTime
         return false;
     }
 
-    alpha = Clamp((scaledTime - state.previousTime) / interval,
-                  kMinimumAlpha, kMaximumAlpha);
+    const bool behind = behindDelay >= 0.0;
+    alpha = behind ? PresentBehindAlpha(scaledTime - behindDelay, state.previousTime, state.currentTime)
+                   : Clamp((scaledTime - state.previousTime) / interval, kMinimumAlpha, kMaximumAlpha);
     double rotationAlpha = alpha;
     const double captureInterval = state.currentCaptureTime - state.previousCaptureTime;
     if (realTimeTurn && captureInterval > kTimeEpsilon) {
+        // Mouse look: rotation stays at the current time in both modes.
         rotationAlpha = Clamp((scaledTime - state.previousCaptureTime) / captureInterval,
                               kMinimumAlpha, kMaximumAlpha);
     }
@@ -7794,7 +7849,7 @@ void ApplyPrediction(void* destination, const void* source) {
     if (!PredictCamera(g_prediction, source, scaledTime, simulationTime, raw,
                        UseRealTimeTurnPrediction(),
                        kMaximumStateInterval * SampleIntervalScale(), predicted,
-                       alpha)) {
+                       alpha, CameraBehindDelay())) {
         return;
     }
     g_lastAlpha = alpha;
@@ -8093,6 +8148,7 @@ extern "C" void* __fastcall HookCopyView(void* destination, const void* source) 
     const Transform rawCamera = ReadTransform(destination);
     NoteCameraCutCopyView(source, rawCamera);
     UpdateClockTimeScaleMonitor();
+    PreparePresentationContext();
     ApplyPrediction(destination, source);
     NoteHudPoseAtCopy(ReadTransform(destination));
     PublishRenderCorrection(rawCamera, ReadTransform(destination));
@@ -19550,7 +19606,8 @@ bool EvaluatePredictionWithoutAdvancing(const void* view, const Transform& raw, 
     PredictionState scratch = g_prediction;
     double alpha = 0.0;
     return PredictCamera(scratch, view, scaledTime, simulationTime, raw, UseRealTimeTurnPrediction(),
-                         kMaximumStateInterval * SampleIntervalScale(), predicted, alpha) &&
+                         kMaximumStateInterval * SampleIntervalScale(), predicted, alpha,
+                         CameraBehindDelay()) &&
            IsFinite(predicted);
 }
 
