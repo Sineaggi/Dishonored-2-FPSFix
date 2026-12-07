@@ -5310,6 +5310,9 @@ struct LateLatchState {
     bool lastFrameLatched = false;
     float lastLatchedAxis[9]{};
     float lastRawAxis[9]{};
+    // The rotation the existing real-time rule would have presented (the
+    // installed behaviour without the latch).
+    float lastRuleAxis[9]{};
     double lastPredictedYaw = 0.0;
     double lastPredictedPitch = 0.0;
     double lastTickYaw = 0.0;
@@ -5317,6 +5320,7 @@ struct LateLatchState {
     std::uint64_t compared = 0;
     double sumLatchedError = 0.0;
     double sumUnlatchedError = 0.0;
+    double sumRuleError = 0.0;
     double sumYawError = 0.0;
     double sumYawTurn = 0.0;
     double sumPitchError = 0.0;
@@ -5697,7 +5701,7 @@ double AxisAngleDegrees(const float a[9], const float b[9]) {
 // far the last presented (latched) and unlatched rotations were from the
 // rotation the tick produced, and the latched yaw/pitch against the tick's.
 // Input that arrived after the last frame before the tick is in the error.
-void NoteLateLatchDiagnostics(LateLatchGate gate, const float raw[9],
+void NoteLateLatchDiagnostics(LateLatchGate gate, const float raw[9], const float rule[9],
                               const float latched[9], const LateLatchSample& sample) {
     LateLatchState& state = g_lateLatch;
     ++state.gates[gate];
@@ -5709,6 +5713,7 @@ void NoteLateLatchDiagnostics(LateLatchGate gate, const float raw[9],
             ++state.compared;
             state.sumLatchedError += AxisAngleDegrees(state.lastLatchedAxis, raw);
             state.sumUnlatchedError += AxisAngleDegrees(state.lastRawAxis, raw);
+            state.sumRuleError += AxisAngleDegrees(state.lastRuleAxis, raw);
             state.sumYawError += std::abs(WrapRadians(sample.yaw - state.lastPredictedYaw));
             state.sumYawTurn += std::abs(WrapRadians(sample.yaw - state.lastTickYaw));
             state.sumPitchError += std::abs(sample.pitch - state.lastPredictedPitch);
@@ -5721,6 +5726,7 @@ void NoteLateLatchDiagnostics(LateLatchGate gate, const float raw[9],
         state.lastFrameLatched = gate == kLatchApplied;
         memcpy(state.lastLatchedAxis, latched, sizeof(state.lastLatchedAxis));
         memcpy(state.lastRawAxis, raw, sizeof(state.lastRawAxis));
+        memcpy(state.lastRuleAxis, rule, sizeof(state.lastRuleAxis));
         state.lastPredictedYaw = sample.yaw + sample.yawTurn;
         state.lastPredictedPitch = sample.pitch + sample.pitchTurn;
     }
@@ -5748,17 +5754,19 @@ void NoteLateLatchDiagnostics(LateLatchGate gate, const float raw[9],
     }
     const double n = state.compared != 0 ? static_cast<double>(state.compared) : 1.0;
     Log("LateLatchLog: frames {%s}; %llu ticks after a latched frame: rotation off the tick "
-        "%.4f deg latched vs %.4f deg unlatched (mean); yaw error %.5f of %.5f rad turned, "
+        "%.4f deg latched vs %.4f deg held at the tick vs %.4f deg real-time rule (mean); "
+        "yaw error %.5f of %.5f rad turned, "
         "pitch error %.5f of %.5f rad; pitch sign %d, tick n %d dtE %.6f.",
         gates, static_cast<unsigned long long>(state.compared),
-        state.sumLatchedError / n, state.sumUnlatchedError / n, state.sumYawError / n,
+        state.sumLatchedError / n, state.sumUnlatchedError / n, state.sumRuleError / n,
+        state.sumYawError / n,
         state.sumYawTurn / n, state.sumPitchError / n, state.sumPitchTurn / n,
         state.pitchSign, state.tickCount, state.tickDelta);
     for (std::uint64_t& counter : state.gates) {
         counter = 0;
     }
     state.compared = 0;
-    state.sumLatchedError = state.sumUnlatchedError = 0.0;
+    state.sumLatchedError = state.sumUnlatchedError = state.sumRuleError = 0.0;
     state.sumYawError = state.sumYawTurn = 0.0;
     state.sumPitchError = state.sumPitchTurn = 0.0;
 }
@@ -5774,7 +5782,7 @@ bool ApplyMouseLateLatch(const unsigned char* game, const float raw[9], float pr
     float latched[9]{};
     memcpy(latched, raw, sizeof(latched));
     const LateLatchGate gate = ComputeLateLatch(game, raw, latched, sample);
-    NoteLateLatchDiagnostics(gate, raw, latched, sample);
+    NoteLateLatchDiagnostics(gate, raw, presented, latched, sample);
     if (gate != kLatchApplied && gate != kLatchIdle) {
         return false;
     }
