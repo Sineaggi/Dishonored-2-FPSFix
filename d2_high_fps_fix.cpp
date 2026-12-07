@@ -17387,6 +17387,10 @@ bool InstallShadowCasterBuildHooks() {
 // timer answer). `mov rax,[rcx]; call [rax+0xE0]` (rcx = idGameLocal, the
 // accessor returns a pointer to a float delta) becomes `call stub` + a 4-byte
 // nop; the stub stores n * (1/120) in its own float and returns its address.
+// 1/120 is hard-coded: the exe's step float 0x2280A54 [GOG 0x24F2DAC] has no
+// writer (re-corpus notes/adaptive-tick-audit.md); a patch that changes the tick
+// step must change this too. n = 0 gives 0, which the exe's own FLT_EPSILON
+// compare after the call sends down its zero branch.
 bool InstallMouseLookDeltaPatch() {
     if (!g_stabilizeMouseSensitivity) {
         return false;
