@@ -16159,11 +16159,13 @@ void NoteWorldFreed(void* world, const char* what) {
 
 extern "C" void* __fastcall HookFreeWorld(void* world) {
     ReleaseSlowMotionBeforeWorldFree();
+    ClearLensState();
     NoteWorldFreed(world, "FreeWorld");
     return g_originalFreeWorld(world);
 }
 
 extern "C" void* __fastcall HookWorldDestructor(void* world) {
+    ClearLensState();
     NoteWorldFreed(world, "destructor");
     return g_originalWorldDestructor(world);
 }
