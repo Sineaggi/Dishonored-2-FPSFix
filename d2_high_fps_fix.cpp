@@ -530,6 +530,8 @@ bool InstallInlineHook(std::uintptr_t rva, const unsigned char* expected, std::s
                        const void* hook, void** original, const char* description);
 bool InstallInlineHookNear(std::uintptr_t rva, const unsigned char* expected, std::size_t length,
                            const void* hook, void** original, const char* description);
+void* AllocateRelayNear(std::uintptr_t callsite);
+bool PatchCallRel32(unsigned char* at, const void* target);
 // The running exe's build in d2_addresses.h terms, set with the layout.
 D2Build g_d2Build = D2_BUILD_UNKNOWN;
 const char* BuildName() {
@@ -572,6 +574,11 @@ extern bool g_cameraCutLog;
 void RefreshScreenParticlesForCamera(const Transform& raw, const Transform& predicted);
 void RefreshHandLightsForCamera(const Transform& raw, const Transform& predicted);
 void ClearHandLightState();
+void RefreshBeamsForCamera(const Transform& raw, const Transform& predicted);
+void ClearBeamState();
+void ClearLensState();
+bool LensOffsetActive();
+bool FrameRanTick();
 void ToggleForcedBloodEffect();
 void ToggleDevGui();
 void NoteSimulationTime(double simulationTime);
@@ -5883,7 +5890,7 @@ void ApplyPrediction(void* destination, const void* source) {
 
     const Transform raw = ReadTransform(destination);
     if (!std::isfinite(scaledTime) || !std::isfinite(simulationTime) ||
-        !IsFinite(raw) || !OriginsAreDuplicated(destination)) {
+        !IsFinite(raw) || !(OriginsAreDuplicated(destination) || LensOffsetActive())) {
         g_prediction.initialized = false;
         return;
     }
@@ -5909,6 +5916,186 @@ void ApplyPrediction(void* destination, const void* source) {
 }
 
 
+
+// Timepiece lens (A Crack in the Slab). Per tick, stage 7 (0x44D230 [GOG
+// 0x511580]) builds the lens view from the active view: same axis, origin
+// shifted by the era offset E; copies it with 0x444C0 [0x64A90] at 0x44D3A7
+// [0x5117C2] into the render world's lens view (read only when the lens
+// renders, 0x374EC5 copies it into the render-side view); stores the lens
+// origin in the active view's +0xC0 (otherwise a copy of the origin, which the
+// camera hook checks); and posts a one-shot render request through the render
+// system's slot 0x1B8 (0x366970 [0x409A10]: 12 plain stores), consumed by the
+// render front end every rendered frame (0x361FC2 [0x3FF73F]). With the
+// camera presented between ticks the lens would show the tick pose and only
+// update per tick. So while it is up the camera hook writes the presented pose
+// (origin + E, presented axis) into the lens view and, on frames without a
+// tick, posts the tick's request again, which renders the lens once per frame
+// as the game does at 120 FPS and below.
+bool FrameRanTick() {
+    auto* game = *reinterpret_cast<unsigned char**>(g_executableBase + g_layout->gamePointerRva);
+    if (game == nullptr) {
+        return false;
+    }
+    return ReadAt<std::int32_t>(game + kClockOffset, kClockFrameTickCountOffset) > 0;
+}
+
+struct LensRequest {
+    void* target = nullptr;      // _TimeTravelPortal image (component +0x68)
+    void* view = nullptr;
+    std::int32_t rect[6]{};
+    float maxima[4]{};
+};
+constexpr std::size_t kRenderSystemLensRequestOffset = 0x88;
+constexpr std::size_t kRenderSystemLensRequestSlot = 0x1B8;
+using LensRequestFn = void(__fastcall*)(void*, void*, void*, const std::int32_t*, const float*);
+
+struct LensState {
+    bool active = false;
+    void* copiedView = nullptr;   // destination of the stage-7 copy this tick
+    LensRequest request{};
+    Vec3 offset{};                // E = lens origin - tick camera origin
+    bool offsetValid = false;
+};
+LensState g_lens;  // main thread only
+CopyViewFn g_lensCopyOriginal = nullptr;
+
+extern "C" void* __fastcall HookLensCopyView(void* destination, const void* source) {
+    void* result = g_lensCopyOriginal(destination, source);
+    g_lens.copiedView = destination;
+    return result;
+}
+
+void* LensRenderSystem() {
+    if (g_d2Build == D2_BUILD_STEAM) {
+        void* system = nullptr;
+        memcpy(&system, reinterpret_cast<const void*>(g_executableBase + 0x22FCD70),
+               sizeof(system));
+        return system;
+    }
+    if (g_d2Build == D2_BUILD_GOG) {
+        return reinterpret_cast<void*>(g_executableBase + 0x359FB20);
+    }
+    return nullptr;
+}
+
+void ClearLensState() {
+    g_lens = LensState{};
+}
+
+// Camera hook, before prediction: notes this tick's request and the era
+// offset carried in the copied view's +0xC0.
+void UpdateLensState(const void* destination, bool tickFrame) {
+    auto* system = static_cast<unsigned char*>(LensRenderSystem());
+    if (system == nullptr || g_lensCopyOriginal == nullptr) {
+        g_lens.active = false;
+        return;
+    }
+    void* posted = nullptr;
+    memcpy(&posted, system + kRenderSystemLensRequestOffset, sizeof(posted));
+    if (posted != nullptr) {
+        LensRequest request{};
+        memcpy(&request.target, system + 0x88, sizeof(request.target));
+        memcpy(&request.view, system + 0x90, sizeof(request.view));
+        memcpy(request.rect, system + 0x98, sizeof(request.rect));
+        memcpy(request.maxima, system + 0xB0, sizeof(request.maxima));
+        g_lens.request = request;
+        g_lens.active = request.view != nullptr && request.view == g_lens.copiedView;
+    } else if (tickFrame) {
+        g_lens.active = false;  // a tick ran without a lens request
+    }
+    if (!g_lens.active) {
+        g_lens.offsetValid = false;
+        return;
+    }
+    const auto* bytes = static_cast<const unsigned char*>(destination);
+    float origin[3]{};
+    float lens[3]{};
+    memcpy(origin, bytes + kViewOriginOffset, sizeof(origin));
+    memcpy(lens, bytes + kViewOriginDuplicateOffset, sizeof(lens));
+    g_lens.offset = {static_cast<double>(lens[0]) - origin[0],
+                     static_cast<double>(lens[1]) - origin[1],
+                     static_cast<double>(lens[2]) - origin[2]};
+    g_lens.offsetValid = std::isfinite(g_lens.offset.x) && std::isfinite(g_lens.offset.y) &&
+                         std::isfinite(g_lens.offset.z);
+}
+
+bool LensOffsetActive() {
+    return g_lens.active && g_lens.offsetValid;
+}
+
+// Camera hook, after prediction: the presented pose into the lens view and
+// the active view's lens origin, and the request again on frames without one.
+void ApplyLensForCamera(void* destination, const Transform& presented) {
+    if (!LensOffsetActive() || !IsFinite(presented)) {
+        return;
+    }
+    const float lensOrigin[3] = {
+        static_cast<float>(presented.origin.x + g_lens.offset.x),
+        static_cast<float>(presented.origin.y + g_lens.offset.y),
+        static_cast<float>(presented.origin.z + g_lens.offset.z),
+    };
+    memcpy(static_cast<unsigned char*>(destination) + kViewOriginDuplicateOffset, lensOrigin,
+           sizeof(lensOrigin));
+    Transform lens = presented;
+    lens.origin = {lensOrigin[0], lensOrigin[1], lensOrigin[2]};
+    WriteTransform(g_lens.request.view, lens);
+    auto* system = static_cast<unsigned char*>(LensRenderSystem());
+    void* posted = nullptr;
+    memcpy(&posted, system + kRenderSystemLensRequestOffset, sizeof(posted));
+    if (posted == nullptr) {
+        void** vtable = *reinterpret_cast<void***>(system);
+        const auto request = reinterpret_cast<LensRequestFn>(
+            vtable[kRenderSystemLensRequestSlot / sizeof(void*)]);
+        request(system, g_lens.request.target, g_lens.request.view, g_lens.request.rect,
+                g_lens.request.maxima);
+    }
+}
+
+bool InstallLensCopyHook() {
+    if (g_d2Build == D2_BUILD_UNKNOWN) {
+        return false;
+    }
+    const bool gog = g_d2Build == D2_BUILD_GOG;
+    const std::uintptr_t siteRva = gog ? 0x5117C2 : 0x44D3A7;
+    // mov rcx,rax ; call 0x444C0 [0x64A90] ; movzx ecx,byte [rsi/rdi+0A8h]
+    const unsigned char steam[13] = {0x48, 0x8B, 0xC8, 0xE8, 0x14, 0x71, 0xBF, 0xFF,
+                                     0x0F, 0xB6, 0x8E, 0xA8, 0x00};
+    const unsigned char gogBytes[13] = {0x48, 0x8B, 0xC8, 0xE8, 0xC9, 0x32, 0xB5, 0xFF,
+                                        0x0F, 0xB6, 0x8F, 0xA8, 0x00};
+    auto* site = reinterpret_cast<unsigned char*>(g_executableBase + siteRva);
+    if (memcmp(site - 3, gog ? gogBytes : steam, sizeof(steam)) != 0) {
+        Log("Timepiece lens: view-copy call site bytes do not match; lens not corrected.");
+        return false;
+    }
+    std::int32_t rel = 0;
+    memcpy(&rel, site + 1, sizeof(rel));
+    const std::uintptr_t callee = reinterpret_cast<std::uintptr_t>(site) + 5 + rel;
+    if (callee != g_executableBase + g_layout->copyViewRva) {
+        Log("Timepiece lens: call site does not reach the view copy; lens not corrected.");
+        return false;
+    }
+    auto* relay = static_cast<unsigned char*>(
+        AllocateRelayNear(reinterpret_cast<std::uintptr_t>(site)));
+    if (relay == nullptr) {
+        return false;
+    }
+    unsigned char relayCode[12] = {0x48, 0xB8};
+    const std::uintptr_t hook = reinterpret_cast<std::uintptr_t>(&HookLensCopyView);
+    memcpy(relayCode + 2, &hook, sizeof(hook));
+    relayCode[10] = 0xFF;
+    relayCode[11] = 0xE0;
+    memcpy(relay, relayCode, sizeof(relayCode));
+    FlushInstructionCache(GetCurrentProcess(), relay, sizeof(relayCode));
+    g_lensCopyOriginal = reinterpret_cast<CopyViewFn>(callee);
+    if (!PatchCallRel32(site, relay)) {
+        g_lensCopyOriginal = nullptr;
+        return false;
+    }
+    Log("Installed the Timepiece lens view-copy hook at RVA 0x%llX.",
+        static_cast<unsigned long long>(siteRva));
+    return true;
+}
+
 const void* g_lastCopySource = nullptr;
 void NoteHudPoseAtCopy(const Transform& rendered);
 void NoteHudRawAtCopy(const void* source);
@@ -5923,12 +6110,15 @@ extern "C" void* __fastcall HookCopyView(void* destination, const void* source) 
     NoteCameraCutCopyView(source, rawCamera);
     UpdateClockTimeScaleMonitor();
     PreparePresentationContext();
+    UpdateLensState(destination, FrameRanTick());
     ApplyPrediction(destination, source);
+    ApplyLensForCamera(destination, ReadTransform(destination));
     NoteHudPoseAtCopy(ReadTransform(destination));
     PublishRenderCorrection(rawCamera, ReadTransform(destination));
     NoteCameraOrigins(rawCamera, ReadTransform(destination));
     RefreshScreenParticlesForCamera(rawCamera, ReadTransform(destination));
     RefreshHandLightsForCamera(rawCamera, ReadTransform(destination));
+    RefreshBeamsForCamera(rawCamera, ReadTransform(destination));
     PublishPresentationContext();
     PresentationContext presented{};
     if (ReadPresentationContext(presented)) {
@@ -6909,13 +7099,21 @@ constexpr std::size_t kFxTransformDepthHackOffset = 0xCC;
 // they are left to the beam correction.
 constexpr std::size_t kFxTransformBeamPointCountOffset = 0x90;
 
-bool ParticleSystemIsFirstPerson(const unsigned char* system, const unsigned char* model) {
+void NoteBeamPlacement(const unsigned char* transform);
+
+const unsigned char* ParticleSystemBeamTransform(const unsigned char* system) {
     const unsigned char* transform = nullptr;
     memcpy(&transform, system + kParticleSystemTransformOffset, sizeof(transform));
     if (transform != nullptr &&
         (ReadAt<std::uint32_t>(transform, kFxTransformBeamPointCountOffset) & 0xFFFFFF) != 0) {
-        return false;
+        return transform;
     }
+    return nullptr;
+}
+
+bool ParticleSystemIsFirstPerson(const unsigned char* system, const unsigned char* model) {
+    const unsigned char* transform = nullptr;
+    memcpy(&transform, system + kParticleSystemTransformOffset, sizeof(transform));
     if (SourceModelIsFirstPerson(model)) {
         return true;
     }
@@ -6943,6 +7141,10 @@ extern "C" std::uint64_t __fastcall HookParticleUpdate(void* system, float delta
     auto* modelBytes = static_cast<unsigned char*>(model);
     if ((bytes[kParticleSystemFlagsOffset] & kParticleSystemScreenFlag) != 0) {
         CorrectEmitterPoseNow(modelBytes, fourth);
+    } else if (const unsigned char* beam = ParticleSystemBeamTransform(bytes)) {
+        // Far Reach: the root starts at the hand; the points fade to the target.
+        NoteHandEmitterPlacement(modelBytes);
+        NoteBeamPlacement(beam);
     } else if (ParticleSystemIsFirstPerson(bytes, modelBytes)) {
         NoteHandEmitterPlacement(modelBytes);
     }
@@ -7430,10 +7632,11 @@ void ClearHandLightState() {
 
 // Camera hook, after the correction is published.
 void RefreshHandLightsForCamera(const Transform& raw, const Transform& predicted) {
+    // Also the frame stamp for beams: advance it even without the light hook.
+    const std::uint64_t frame = g_handLightFrame.fetch_add(1, std::memory_order_acq_rel);
     if (g_originalFxLightPlace == nullptr) {
         return;
     }
-    const std::uint64_t frame = g_handLightFrame.fetch_add(1, std::memory_order_acq_rel);
     const bool active =
         g_screenParticleCorrection.load(std::memory_order_relaxed) && SourceHandsActive();
     Matrix4 delta{};
@@ -7509,6 +7712,118 @@ bool InstallHandLightHook() {
         g_originalFxLightPlace = reinterpret_cast<FxLightPlaceFn>(original);
     }
     return installed;
+}
+
+
+// Far Reach beam (0x4430D0 [GOG 0x500CE0], per tick). The beam runs from the
+// hand (emitter root, model +0x1860 = the FX transform origin) through nine
+// world-space curve points to the target. The points live in the component's
+// static idList (+0x1D0, inline storage +0x1E0, capacity 9); the FX
+// expression aliases them (+0xC0 pointer, +0xC8 count = transform +0x88/+0x90),
+// and the render-side particle sim reads them live after the camera hook.
+// The hand end takes the hands' correction like every hand effect; the points
+// take it fading to none at the target: P' = P + (1 - t)(D(P) - P), with the
+// game's own curve parameter t = (i + 1) / (N + 1).
+constexpr std::size_t kBeamPointsListOffset = 0x1D0;
+constexpr std::size_t kBeamPointsInlineOffset = 0x1E0;
+constexpr std::uint32_t kBeamPointCapacity = 9;
+constexpr std::size_t kBeamPointStride = 0x10;
+
+struct BeamPlacement {
+    unsigned char* component = nullptr;
+    std::uint32_t count = 0;
+    std::array<float, kBeamPointCapacity * 3> base{};
+    std::array<float, kBeamPointCapacity * 3> written{};
+    std::uint64_t frame = 0;
+    std::uint64_t generation = 0;
+};
+SRWLOCK g_beamLock = SRWLOCK_INIT;
+BeamPlacement g_beam;
+
+void ReadBeamPoints(const unsigned char* component, std::uint32_t count,
+                    std::array<float, kBeamPointCapacity * 3>& points) {
+    points.fill(0.0f);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        memcpy(&points[i * 3], component + kBeamPointsInlineOffset + i * kBeamPointStride,
+               3 * sizeof(float));
+    }
+}
+
+// Particle wrapper, job thread: transform is the beam's FX transform.
+void NoteBeamPlacement(const unsigned char* transform) {
+    unsigned char* points = nullptr;
+    memcpy(&points, transform + 0x88, sizeof(points));
+    const std::uint32_t count = ReadAt<std::uint32_t>(transform, 0x90) & 0xFFFFFF;
+    if (points == nullptr || count == 0 || count > kBeamPointCapacity) {
+        return;
+    }
+    unsigned char* component = points - kBeamPointsInlineOffset;
+    const unsigned char* listData = nullptr;
+    memcpy(&listData, component + kBeamPointsListOffset, sizeof(listData));
+    if (listData != points ||
+        (ReadAt<std::uint32_t>(component, kBeamPointsListOffset + 8) & 0xFFFFFF) != count) {
+        return;
+    }
+    std::array<float, kBeamPointCapacity * 3> current{};
+    ReadBeamPoints(component, count, current);
+    AcquireSRWLockExclusive(&g_beamLock);
+    // The game rewrites the points only in its tick; between ticks they still
+    // hold our last correction, so the base stays.
+    if (g_beam.component != component || g_beam.count != count || current != g_beam.written) {
+        g_beam.base = current;
+    }
+    g_beam.component = component;
+    g_beam.count = count;
+    g_beam.written = current;
+    g_beam.frame = g_handLightFrame.load(std::memory_order_acquire);
+    g_beam.generation = g_sourceWorldGeneration.load(std::memory_order_acquire);
+    ReleaseSRWLockExclusive(&g_beamLock);
+}
+
+void ClearBeamState() {
+    AcquireSRWLockExclusive(&g_beamLock);
+    g_beam = BeamPlacement{};
+    ReleaseSRWLockExclusive(&g_beamLock);
+}
+
+// Camera hook, after RefreshHandLightsForCamera advanced the frame counter.
+void RefreshBeamsForCamera(const Transform& raw, const Transform& predicted) {
+    const std::uint64_t frame = g_handLightFrame.load(std::memory_order_acquire) - 1;
+    AcquireSRWLockExclusive(&g_beamLock);
+    if (g_beam.component != nullptr) {
+        Matrix4 delta{};
+        Matrix4 inverseDelta{};
+        const bool live =
+            g_beam.frame == frame &&
+            g_beam.generation == g_sourceWorldGeneration.load(std::memory_order_acquire) &&
+            g_screenParticleCorrection.load(std::memory_order_relaxed) && SourceHandsActive();
+        std::array<float, kBeamPointCapacity * 3> current{};
+        if (live) {
+            ReadBeamPoints(g_beam.component, g_beam.count, current);
+        }
+        if (!live || current != g_beam.written ||
+            !BuildCameraCorrection(raw, predicted, delta, inverseDelta)) {
+            g_beam = BeamPlacement{};
+        } else {
+            std::array<float, kBeamPointCapacity * 3> output = g_beam.base;
+            const double n = static_cast<double>(g_beam.count);
+            for (std::uint32_t i = 0; i < g_beam.count; ++i) {
+                const double weight = 1.0 - (i + 1.0) / (n + 1.0);
+                const float* p = &g_beam.base[i * 3];
+                for (int row = 0; row < 3; ++row) {
+                    const double moved = delta.values[row * 4] * p[0] +
+                                         delta.values[row * 4 + 1] * p[1] +
+                                         delta.values[row * 4 + 2] * p[2] +
+                                         delta.values[row * 4 + 3];
+                    output[i * 3 + row] = static_cast<float>(p[row] + weight * (moved - p[row]));
+                }
+                memcpy(g_beam.component + kBeamPointsInlineOffset + i * kBeamPointStride,
+                       &output[i * 3], 3 * sizeof(float));
+            }
+            g_beam.written = output;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_beamLock);
 }
 
 void ProcessSourceLevelTracks(void* world, const PresentationContext& context,
@@ -15890,6 +16205,7 @@ bool PurgeFreedModels() {
         CompactSourceTrackList();
         ClearScreenParticleState("render world freed");
         ClearHandLightState();
+        ClearBeamState();
         Log("Render world freed: forgot %llu tracks.", static_cast<unsigned long long>(dropped));
     }
     g_freedModelsScratch.clear();
@@ -17278,7 +17594,7 @@ bool EvaluatePredictionWithoutAdvancing(const void* view, const Transform& raw, 
     memcpy(&scaledTime, clock + kScaledTimeOffset, sizeof(scaledTime));
     memcpy(&simulationTime, clock + kSimulationTimeOffset, sizeof(simulationTime));
     if (!std::isfinite(scaledTime) || !std::isfinite(simulationTime) || !IsFinite(raw) ||
-        !OriginsAreDuplicated(view)) {
+        !(OriginsAreDuplicated(view) || LensOffsetActive())) {
         return false;
     }
     PredictionState scratch = g_prediction;
@@ -17683,6 +17999,7 @@ DWORD WINAPI InstallThread(void*) {
         if (g_sourceLevelInstalled) {
             InstallScreenParticleHook();
             InstallHandLightHook();
+            InstallLensCopyHook();
         }
         InstallCameraCutLogHooks();
         InstallSkinnedPoseUploadHook();
