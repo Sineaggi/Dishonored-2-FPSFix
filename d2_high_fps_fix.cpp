@@ -7291,6 +7291,10 @@ constexpr std::size_t kRenderLightAxisOffset = 0x04;
 constexpr std::size_t kRenderLightOriginOffset = 0x28;
 constexpr std::size_t kRenderLightDirectionOffset = 0x4C;
 constexpr unsigned char kRenderLightDirtyTransform = 0x01;
+// Bit 0 = queued for removal, bit 1 = hidden (the commit 0x239376 skips it).
+// MarkDirty clears bit 1, so a hidden or removed light is never touched.
+constexpr std::size_t kRenderLightStateOffset = 0x218;
+constexpr unsigned char kRenderLightRemovedOrHidden = 0x03;
 
 using FxLightPlaceFn = void(__fastcall*)(void*, const float*, const void*, const float*,
                                          const float*, void*);
@@ -7369,6 +7373,11 @@ extern "C" void __fastcall HookFxLightPlace(void* fxLight, const float* scale, c
     if (light == nullptr) {
         return;
     }
+    // Includes the Steam early return (0x224A1C), which leaves the light
+    // undirtied and, when the FX hides it, hidden.
+    if ((light[kRenderLightStateOffset] & kRenderLightRemovedOrHidden) != 0) {
+        return;
+    }
     std::array<float, 12> current{};
     std::array<float, 3> direction{};
     ReadLightPose(light, current, direction);
@@ -7443,6 +7452,10 @@ void RefreshHandLightsForCamera(const Transform& raw, const Transform& predicted
             continue;
         }
         auto* light = static_cast<unsigned char*>(placement.light);
+        if ((light[kRenderLightStateOffset] & kRenderLightRemovedOrHidden) != 0) {
+            placement = HandLightPlacement{};
+            continue;
+        }
         std::array<float, 12> current{};
         std::array<float, 3> direction{};
         ReadLightPose(light, current, direction);
