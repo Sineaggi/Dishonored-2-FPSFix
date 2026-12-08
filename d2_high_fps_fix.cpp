@@ -528,6 +528,8 @@ extern std::atomic<bool> g_screenParticleCorrection;
 void ToggleScreenParticleCorrection();
 bool InstallInlineHook(std::uintptr_t rva, const unsigned char* expected, std::size_t length,
                        const void* hook, void** original, const char* description);
+bool InstallInlineHookNear(std::uintptr_t rva, const unsigned char* expected, std::size_t length,
+                           const void* hook, void** original, const char* description);
 // The running exe's build in d2_addresses.h terms, set with the layout.
 D2Build g_d2Build = D2_BUILD_UNKNOWN;
 const char* BuildName() {
@@ -568,6 +570,8 @@ bool PurgeFreedModels();
 bool ModelFreedSincePurge(const void* model);
 extern bool g_cameraCutLog;
 void RefreshScreenParticlesForCamera(const Transform& raw, const Transform& predicted);
+void RefreshHandLightsForCamera(const Transform& raw, const Transform& predicted);
+void ClearHandLightState();
 void ToggleForcedBloodEffect();
 void ToggleDevGui();
 void NoteSimulationTime(double simulationTime);
@@ -5924,6 +5928,7 @@ extern "C" void* __fastcall HookCopyView(void* destination, const void* source) 
     PublishRenderCorrection(rawCamera, ReadTransform(destination));
     NoteCameraOrigins(rawCamera, ReadTransform(destination));
     RefreshScreenParticlesForCamera(rawCamera, ReadTransform(destination));
+    RefreshHandLightsForCamera(rawCamera, ReadTransform(destination));
     PublishPresentationContext();
     PresentationContext presented{};
     if (ReadPresentationContext(presented)) {
@@ -6898,13 +6903,23 @@ void NoteHandEmitterPlacement(unsigned char* model);
 constexpr std::size_t kParticleSystemTransformOffset = 0x10;
 constexpr std::size_t kFxTransformDepthHackOffset = 0xCC;
 
+// Beam expressions (Far Reach) carry world-space control points, an idList
+// at expression +0xC0/+0xC8 (stored by 0x216FF0 from 0x4438FC), i.e. +0x88 /
+// +0x90 from the transform. Moving their emitter would shift only the hand end;
+// they are left to the beam correction.
+constexpr std::size_t kFxTransformBeamPointCountOffset = 0x90;
+
 bool ParticleSystemIsFirstPerson(const unsigned char* system, const unsigned char* model) {
+    const unsigned char* transform = nullptr;
+    memcpy(&transform, system + kParticleSystemTransformOffset, sizeof(transform));
+    if (transform != nullptr &&
+        (ReadAt<std::uint32_t>(transform, kFxTransformBeamPointCountOffset) & 0xFFFFFF) != 0) {
+        return false;
+    }
     if (SourceModelIsFirstPerson(model)) {
         return true;
     }
     // Before the model's first 0x228110 run, read the owner's value directly.
-    const unsigned char* transform = nullptr;
-    memcpy(&transform, system + kParticleSystemTransformOffset, sizeof(transform));
     if (transform == nullptr) {
         return false;
     }
@@ -7063,9 +7078,14 @@ void CorrectEmitterPoseNow(unsigned char* model, void* placementContext) {
 // placement runs in the frame's FX update (0x1A3390, every rendered frame,
 // before the packet build), so its pose belongs to the same tick as the raw
 // camera the camera hook of this frame sees; the hook applies the correction.
+// 0x227190 rewrites the origin only when the system tracks its owner's
+// position (or on its first placement) and the axis only when it tracks the
+// orientation, and it can return without placing (0x2271AF). Whatever part it
+// did not rewrite still holds our correction from the last frame, so the base
+// keeps the engine's value for that part.
 void NoteHandEmitterPlacement(unsigned char* model) {
-    std::array<float, 12> base{};
-    ReadEmitterPose(model, base);
+    std::array<float, 12> current{};
+    ReadEmitterPose(model, current);
     AcquireSRWLockExclusive(&g_screenPlacementLock);
     ScreenParticlePlacement* slot = nullptr;
     for (ScreenParticlePlacement& placement : g_screenPlacements) {
@@ -7078,11 +7098,24 @@ void NoteHandEmitterPlacement(unsigned char* model) {
         }
     }
     if (slot != nullptr) {  // table full: this one stays as placed
+        std::array<float, 12> base = current;
+        if (slot->model == model && slot->hand) {
+            const bool originKept =
+                std::equal(current.begin(), current.begin() + 3, slot->written.begin());
+            const bool axisKept =
+                std::equal(current.begin() + 3, current.end(), slot->written.begin() + 3);
+            if (originKept) {
+                std::copy(slot->base.begin(), slot->base.begin() + 3, base.begin());
+            }
+            if (axisKept) {
+                std::copy(slot->base.begin() + 3, slot->base.end(), base.begin() + 3);
+            }
+        }
         slot->model = model;
         slot->hand = true;
         slot->used = Transform{};
         slot->base = base;
-        slot->written = base;
+        slot->written = current;
         slot->placedCounter = ReadPerformanceCounter();
         memcpy(&slot->world, model + kRenderModelWorldOffset, sizeof(slot->world));
         memcpy(&slot->handle, model + kRenderModelHandleOffset, sizeof(slot->handle));
@@ -7239,6 +7272,230 @@ bool InstallScreenParticleHook() {
     g_originalParticleUpdate = reinterpret_cast<ParticleUpdateFn>(original);
     g_screenParticleHookInstalled = true;
     return true;
+}
+
+
+// Lights carried by first-person hand effects (muzzle flash, power and Heart
+// lights). The FX light placement 0x2249F0 [GOG 0x28FC80] runs in the frame's
+// FX update (job workers, before the packet build) and writes the render light
+// ([fxLight+8]) from the FX transform (5th argument, expression +0x38; posed
+// per tick with the tick camera): origin +0x28, axis +0x04 (straight copy of
+// the transform axis, same layout as an emitter pose), and +0x4C (a desc
+// vector rotated by the transform axis); then MarkDirty 0x232D90 [0x29C0F0].
+// The world flush commits dirty lights after the camera hook of the same frame
+// (RenderFrame -> Flush 0x239180 -> light job 0x239260), so the camera hook
+// moves them by the hands' correction like the hand emitters. A light is only
+// touched in the frame it was placed: an older entry is dropped untouched.
+constexpr std::size_t kFxLightRenderLightOffset = 0x08;
+constexpr std::size_t kRenderLightAxisOffset = 0x04;
+constexpr std::size_t kRenderLightOriginOffset = 0x28;
+constexpr std::size_t kRenderLightDirectionOffset = 0x4C;
+constexpr unsigned char kRenderLightDirtyTransform = 0x01;
+
+using FxLightPlaceFn = void(__fastcall*)(void*, const float*, const void*, const float*,
+                                         const float*, void*);
+using RenderLightMarkDirtyFn = void(__fastcall*)(void*, std::uint32_t);
+FxLightPlaceFn g_originalFxLightPlace = nullptr;
+
+struct HandLightPlacement {
+    void* light = nullptr;
+    std::array<float, 12> base{};     // origin, axis (emitter layout)
+    std::array<float, 3> baseDirection{};
+    std::array<float, 12> written{};
+    std::array<float, 3> writtenDirection{};
+    std::uint64_t frame = 0;           // camera-hook frame it was placed for
+    std::uint64_t generation = 0;
+};
+SRWLOCK g_handLightLock = SRWLOCK_INIT;
+std::array<HandLightPlacement, 32> g_handLights{};
+// Incremented by the camera hook after it applied the corrections; placements
+// made since carry the new value.
+std::atomic<std::uint64_t> g_handLightFrame{1};
+
+void ReadLightPose(const unsigned char* light, std::array<float, 12>& pose,
+                   std::array<float, 3>& direction) {
+    memcpy(pose.data(), light + kRenderLightOriginOffset, 3 * sizeof(float));
+    memcpy(pose.data() + 3, light + kRenderLightAxisOffset, 9 * sizeof(float));
+    memcpy(direction.data(), light + kRenderLightDirectionOffset, 3 * sizeof(float));
+}
+
+void WriteLightPose(unsigned char* light, const std::array<float, 12>& pose,
+                    const std::array<float, 3>& direction) {
+    memcpy(light + kRenderLightOriginOffset, pose.data(), 3 * sizeof(float));
+    memcpy(light + kRenderLightAxisOffset, pose.data() + 3, 9 * sizeof(float));
+    memcpy(light + kRenderLightDirectionOffset, direction.data(), 3 * sizeof(float));
+}
+
+// pose' = delta * pose in the emitter-pose layout (see WriteCorrectedEmitterPose).
+bool CorrectPoseArray(const std::array<float, 12>& base, const Matrix4& delta,
+                      std::array<float, 12>& output) {
+    Matrix4 pose{};
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            pose.values[row * 4 + column] = base[3 + column * 3 + row];
+        }
+        pose.values[row * 4 + 3] = base[row];
+    }
+    pose.values[15] = 1.0f;
+    const Matrix4 corrected = MultiplyMatrices4(delta, pose);
+    if (!IsFinite(corrected)) {
+        return false;
+    }
+    for (int row = 0; row < 3; ++row) {
+        output[row] = corrected.values[row * 4 + 3];
+        for (int column = 0; column < 3; ++column) {
+            output[3 + column * 3 + row] = corrected.values[row * 4 + column];
+        }
+    }
+    return true;
+}
+
+extern "C" void __fastcall HookFxLightPlace(void* fxLight, const float* scale, const void* params,
+                                            const float* offset, const float* transform,
+                                            void* sixth) {
+    g_originalFxLightPlace(fxLight, scale, params, offset, transform, sixth);
+    if (fxLight == nullptr || transform == nullptr ||
+        !g_screenParticleCorrection.load(std::memory_order_relaxed) || !SourceHandsActive()) {
+        return;
+    }
+    float depthHack = 0.0f;
+    memcpy(&depthHack, reinterpret_cast<const unsigned char*>(transform) +
+                           kFxTransformDepthHackOffset, sizeof(depthHack));
+    if (!std::isfinite(depthHack) || depthHack <= 0.0f || depthHack >= 100.0f) {
+        return;
+    }
+    auto* light = ReadAt<unsigned char*>(static_cast<const unsigned char*>(fxLight),
+                                         kFxLightRenderLightOffset);
+    if (light == nullptr) {
+        return;
+    }
+    std::array<float, 12> current{};
+    std::array<float, 3> direction{};
+    ReadLightPose(light, current, direction);
+    const std::uint64_t frame = g_handLightFrame.load(std::memory_order_acquire);
+    AcquireSRWLockExclusive(&g_handLightLock);
+    HandLightPlacement* slot = nullptr;
+    for (HandLightPlacement& placement : g_handLights) {
+        if (placement.light == light) {
+            slot = &placement;
+            break;
+        }
+        if (slot == nullptr && placement.light == nullptr) {
+            slot = &placement;
+        }
+    }
+    if (slot != nullptr) {
+        // As for emitters: a part the placement did not rewrite still holds
+        // our last correction; keep its engine value as the base.
+        std::array<float, 12> base = current;
+        std::array<float, 3> baseDirection = direction;
+        if (slot->light == light) {
+            if (std::equal(current.begin(), current.begin() + 3, slot->written.begin())) {
+                std::copy(slot->base.begin(), slot->base.begin() + 3, base.begin());
+            }
+            if (std::equal(current.begin() + 3, current.end(), slot->written.begin() + 3)) {
+                std::copy(slot->base.begin() + 3, slot->base.end(), base.begin() + 3);
+            }
+            if (direction == slot->writtenDirection) {
+                baseDirection = slot->baseDirection;
+            }
+        }
+        slot->light = light;
+        slot->base = base;
+        slot->baseDirection = baseDirection;
+        slot->written = current;
+        slot->writtenDirection = direction;
+        slot->frame = frame;
+        slot->generation = g_sourceWorldGeneration.load(std::memory_order_acquire);
+    }
+    ReleaseSRWLockExclusive(&g_handLightLock);
+}
+
+void ClearHandLightState() {
+    AcquireSRWLockExclusive(&g_handLightLock);
+    for (HandLightPlacement& placement : g_handLights) {
+        placement = HandLightPlacement{};
+    }
+    ReleaseSRWLockExclusive(&g_handLightLock);
+}
+
+// Camera hook, after the correction is published.
+void RefreshHandLightsForCamera(const Transform& raw, const Transform& predicted) {
+    if (g_originalFxLightPlace == nullptr) {
+        return;
+    }
+    const std::uint64_t frame = g_handLightFrame.fetch_add(1, std::memory_order_acq_rel);
+    const bool active =
+        g_screenParticleCorrection.load(std::memory_order_relaxed) && SourceHandsActive();
+    Matrix4 delta{};
+    Matrix4 inverseDelta{};
+    const bool haveDelta = active && BuildCameraCorrection(raw, predicted, delta, inverseDelta);
+    const auto markDirty = reinterpret_cast<RenderLightMarkDirtyFn>(
+        g_executableBase + ByBuild(0x232D90, 0x29C0F0));
+    const std::uint64_t generation = g_sourceWorldGeneration.load(std::memory_order_acquire);
+    AcquireSRWLockExclusive(&g_handLightLock);
+    for (HandLightPlacement& placement : g_handLights) {
+        if (placement.light == nullptr) {
+            continue;
+        }
+        if (placement.frame != frame || placement.generation != generation || !haveDelta) {
+            placement = HandLightPlacement{};  // not placed this frame: may be gone
+            continue;
+        }
+        auto* light = static_cast<unsigned char*>(placement.light);
+        std::array<float, 12> current{};
+        std::array<float, 3> direction{};
+        ReadLightPose(light, current, direction);
+        if (current != placement.written || direction != placement.writtenDirection) {
+            placement = HandLightPlacement{};
+            continue;
+        }
+        std::array<float, 12> output{};
+        if (!CorrectPoseArray(placement.base, delta, output)) {
+            continue;
+        }
+        std::array<float, 3> outputDirection{};
+        for (int row = 0; row < 3; ++row) {
+            outputDirection[row] = delta.values[row * 4] * placement.baseDirection[0] +
+                                   delta.values[row * 4 + 1] * placement.baseDirection[1] +
+                                   delta.values[row * 4 + 2] * placement.baseDirection[2];
+        }
+        WriteLightPose(light, output, outputDirection);
+        placement.written = output;
+        placement.writtenDirection = outputDirection;
+        // The Steam placement can return without dirtying the light
+        // (0x15BDD0 null, 0x224A1C); the dirty list ignores repeats.
+        markDirty(light, kRenderLightDirtyTransform);
+    }
+    ReleaseSRWLockExclusive(&g_handLightLock);
+}
+
+bool InstallHandLightHook() {
+    if (!g_screenParticleHookInstalled || g_d2Build == D2_BUILD_UNKNOWN) {
+        return false;
+    }
+    void* original = nullptr;
+    bool installed = false;
+    if (g_d2Build == D2_BUILD_STEAM) {
+        // mov [rsp+20h],rbp; push rsi; push rdi; push r12; sub rsp,0A0h
+        static const unsigned char entry[16] = {0x48, 0x89, 0x6C, 0x24, 0x20, 0x56, 0x57, 0x41,
+                                                0x54, 0x48, 0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00};
+        installed = InstallInlineHookNear(0x2249F0, entry, sizeof(entry),
+                                          reinterpret_cast<const void*>(&HookFxLightPlace),
+                                          &original, "hand FX light placement");
+    } else {
+        // mov rax,rsp; push rbx/rbp/rsi/rdi/r12/r14/r15; sub rsp,0A0h
+        static const unsigned char entry[20] = {0x48, 0x8B, 0xC4, 0x53, 0x55, 0x56, 0x57,
+                                                0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48,
+                                                0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00};
+        installed = InstallInlineHookNear(0x28FC80, entry, sizeof(entry),
+                                          reinterpret_cast<const void*>(&HookFxLightPlace),
+                                          &original, "hand FX light placement");
+    }
+    if (installed) {
+        g_originalFxLightPlace = reinterpret_cast<FxLightPlaceFn>(original);
+    }
+    return installed;
 }
 
 void ProcessSourceLevelTracks(void* world, const PresentationContext& context,
@@ -15619,6 +15876,7 @@ bool PurgeFreedModels() {
         }
         CompactSourceTrackList();
         ClearScreenParticleState("render world freed");
+        ClearHandLightState();
         Log("Render world freed: forgot %llu tracks.", static_cast<unsigned long long>(dropped));
     }
     g_freedModelsScratch.clear();
@@ -17411,6 +17669,7 @@ DWORD WINAPI InstallThread(void*) {
         InstallSourceLevelHooks();
         if (g_sourceLevelInstalled) {
             InstallScreenParticleHook();
+            InstallHandLightHook();
         }
         InstallCameraCutLogHooks();
         InstallSkinnedPoseUploadHook();
