@@ -5956,7 +5956,7 @@ struct LensState {
     Vec3 offset{};                // E = lens origin - tick camera origin
     bool offsetValid = false;
 };
-LensState g_lens;  // main thread only
+LensState g_lens;  // copiedView is written on a stage-7 job thread; the stage graph is joined before the main thread reads it
 CopyViewFn g_lensCopyOriginal = nullptr;
 
 extern "C" void* __fastcall HookLensCopyView(void* destination, const void* source) {
