@@ -148,7 +148,7 @@ FakeWorld* g_worldB = nullptr;
 unsigned char* g_model = nullptr;
 
 void StepFlushA() { Flush(*g_worldA); }
-void StepRefresh() { RefreshScreenParticlesForCamera(CameraAt(0.2f)); }
+void StepRefresh() { RefreshScreenParticlesForCamera(CameraAt(0.0f), CameraAt(0.2f)); }
 
 void FreshWorlds() {
     Reset();

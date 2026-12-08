@@ -567,7 +567,7 @@ bool InstallModelLifetimeHooks();
 bool PurgeFreedModels();
 bool ModelFreedSincePurge(const void* model);
 extern bool g_cameraCutLog;
-void RefreshScreenParticlesForCamera(const Transform& predicted);
+void RefreshScreenParticlesForCamera(const Transform& raw, const Transform& predicted);
 void ToggleForcedBloodEffect();
 void ToggleDevGui();
 void NoteSimulationTime(double simulationTime);
@@ -5923,7 +5923,7 @@ extern "C" void* __fastcall HookCopyView(void* destination, const void* source) 
     NoteHudPoseAtCopy(ReadTransform(destination));
     PublishRenderCorrection(rawCamera, ReadTransform(destination));
     NoteCameraOrigins(rawCamera, ReadTransform(destination));
-    RefreshScreenParticlesForCamera(ReadTransform(destination));
+    RefreshScreenParticlesForCamera(rawCamera, ReadTransform(destination));
     PublishPresentationContext();
     PresentationContext presented{};
     if (ReadPresentationContext(presented)) {
@@ -6883,20 +6883,53 @@ void NoteCameraOrigins(const Transform& raw, const Transform& output) {
     ReleaseSRWLockExclusive(&g_cameraOriginLock);
 }
 
+void NoteHandEmitterPlacement(unsigned char* model);
+
+// Particle systems attached to the first-person hands or weapon (power
+// casting, the Mark, the Heart, sword and gun effects, Far Reach / Shadow
+// Walk / swimming arm effects). Their transform (system+0x10, an FX
+// expression's origin/axis at +0x38/+0x44) is written per tick from an arm
+// joint or a bound entity, posed with the tick camera, while the hands are
+// drawn with the camera correction. Such a system's owner carries the
+// first-person depth hack: 0x228110 copies [system+0x10]+0xCC (expression
+// +0x104 = owner entity +0xC8) into the model's +0x18B8 (0x228191), and
+// 0x87E0A0 sets the same value on the arms, the weapon and their bound
+// children.
+constexpr std::size_t kParticleSystemTransformOffset = 0x10;
+constexpr std::size_t kFxTransformDepthHackOffset = 0xCC;
+
+bool ParticleSystemIsFirstPerson(const unsigned char* system, const unsigned char* model) {
+    if (SourceModelIsFirstPerson(model)) {
+        return true;
+    }
+    // Before the model's first 0x228110 run, read the owner's value directly.
+    const unsigned char* transform = nullptr;
+    memcpy(&transform, system + kParticleSystemTransformOffset, sizeof(transform));
+    if (transform == nullptr) {
+        return false;
+    }
+    float depthHack = 0.0f;
+    memcpy(&depthHack, transform + kFxTransformDepthHackOffset, sizeof(depthHack));
+    return std::isfinite(depthHack) && depthHack > 0.0f && depthHack < 100.0f;
+}
+
 extern "C" std::uint64_t __fastcall HookParticleUpdate(void* system, float deltaTime,
                                                        void* third, void* fourth) {
     const std::uint64_t result = g_originalParticleUpdate(system, deltaTime, third, fourth);
-    const auto* bytes = static_cast<const unsigned char*>(system);
-    if ((bytes[kParticleSystemFlagsOffset] & kParticleSystemScreenFlag) == 0) {
+    if (!g_screenParticleCorrection.load(std::memory_order_relaxed) || !SourceHandsActive()) {
         return result;
     }
+    const auto* bytes = static_cast<const unsigned char*>(system);
     void* model = nullptr;
     memcpy(&model, bytes + kParticleSystemModelOffset, sizeof(model));
     if (model == nullptr) {
         return result;
     }
-    if (g_screenParticleCorrection.load(std::memory_order_relaxed) && SourceHandsActive()) {
-        CorrectEmitterPoseNow(static_cast<unsigned char*>(model), fourth);
+    auto* modelBytes = static_cast<unsigned char*>(model);
+    if ((bytes[kParticleSystemFlagsOffset] & kParticleSystemScreenFlag) != 0) {
+        CorrectEmitterPoseNow(modelBytes, fourth);
+    } else if (ParticleSystemIsFirstPerson(bytes, modelBytes)) {
+        NoteHandEmitterPlacement(modelBytes);
     }
     return result;
 }
@@ -6922,6 +6955,10 @@ bool WriteCorrectedEmitterPose(unsigned char* model, const std::array<float, 12>
 
 struct ScreenParticlePlacement {
     void* model = nullptr;
+    // Screen particles: the camera the placement read. Hand effects: none;
+    // they were posed with this frame's tick camera and take the hands'
+    // correction (raw -> presented) in the camera hook.
+    bool hand = false;
     Transform used{};
     std::array<float, 12> base{};
     std::array<float, 12> written{};
@@ -6931,7 +6968,7 @@ struct ScreenParticlePlacement {
     std::uint64_t generation = 0;
 };
 SRWLOCK g_screenPlacementLock = SRWLOCK_INIT;
-std::array<ScreenParticlePlacement, 8> g_screenPlacements{};
+std::array<ScreenParticlePlacement, 64> g_screenPlacements{};
 
 // A placement is only re-corrected shortly after the engine made it: the
 // engine places a live screen particle every rendered frame, so an older entry
@@ -7011,6 +7048,7 @@ void CorrectEmitterPoseNow(unsigned char* model, void* placementContext) {
         slot = &g_screenPlacements[0];
     }
     slot->model = model;
+    slot->hand = false;
     slot->used = used;
     slot->base = base;
     slot->written = written;
@@ -7018,6 +7056,38 @@ void CorrectEmitterPoseNow(unsigned char* model, void* placementContext) {
     memcpy(&slot->world, model + kRenderModelWorldOffset, sizeof(slot->world));
     memcpy(&slot->handle, model + kRenderModelHandleOffset, sizeof(slot->handle));
     slot->generation = g_sourceWorldGeneration.load(std::memory_order_acquire);
+    ReleaseSRWLockExclusive(&g_screenPlacementLock);
+}
+
+// Job thread, right after the engine placed a first-person emitter. The
+// placement runs in the frame's FX update (0x1A3390, every rendered frame,
+// before the packet build), so its pose belongs to the same tick as the raw
+// camera the camera hook of this frame sees; the hook applies the correction.
+void NoteHandEmitterPlacement(unsigned char* model) {
+    std::array<float, 12> base{};
+    ReadEmitterPose(model, base);
+    AcquireSRWLockExclusive(&g_screenPlacementLock);
+    ScreenParticlePlacement* slot = nullptr;
+    for (ScreenParticlePlacement& placement : g_screenPlacements) {
+        if (placement.model == model) {
+            slot = &placement;
+            break;
+        }
+        if (slot == nullptr && placement.model == nullptr) {
+            slot = &placement;
+        }
+    }
+    if (slot != nullptr) {  // table full: this one stays as placed
+        slot->model = model;
+        slot->hand = true;
+        slot->used = Transform{};
+        slot->base = base;
+        slot->written = base;
+        slot->placedCounter = ReadPerformanceCounter();
+        memcpy(&slot->world, model + kRenderModelWorldOffset, sizeof(slot->world));
+        memcpy(&slot->handle, model + kRenderModelHandleOffset, sizeof(slot->handle));
+        slot->generation = g_sourceWorldGeneration.load(std::memory_order_acquire);
+    }
     ReleaseSRWLockExclusive(&g_screenPlacementLock);
 }
 
@@ -7097,7 +7167,7 @@ void NoteScreenPlacementOutcome(ScreenPlacementState state) {
         static_cast<unsigned long long>(counts[4]));
 }
 
-void RefreshScreenParticlesForCamera(const Transform& predicted) {
+void RefreshScreenParticlesForCamera(const Transform& raw, const Transform& predicted) {
     if (!g_screenParticleCorrection.load(std::memory_order_relaxed) || !SourceHandsActive()) {
         return;
     }
@@ -7134,7 +7204,8 @@ void RefreshScreenParticlesForCamera(const Transform& predicted) {
         }
         Matrix4 delta{};
         Matrix4 inverseDelta{};
-        if (BuildCameraCorrection(placement.used, predicted, delta, inverseDelta)) {
+        if (BuildCameraCorrection(placement.hand ? raw : placement.used, predicted, delta,
+                                  inverseDelta)) {
             WriteCorrectedEmitterPose(model, placement.base, delta, &placement.written);
         }
     }
