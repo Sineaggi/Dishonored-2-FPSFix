@@ -9432,7 +9432,7 @@ std::uint64_t StaticOwnerSetsFrom(std::size_t first) {
 }
 
 bool PatchJumpRel32(unsigned char* at, std::size_t length, const void* target) {
-    unsigned char patch[16];
+    unsigned char patch[kMaximumHookLength];
     memset(patch, 0x90, sizeof(patch));
     patch[0] = 0xE9;
     const std::int64_t rel = reinterpret_cast<std::intptr_t>(target) -
