@@ -8410,7 +8410,10 @@ enum : std::uint8_t {
     kRwClassAssembly = 4,  // the assembly itself; its parts are static models
     kRwClassBase = 5,      // idRenderModel used directly
     kRwClassGui = 6,
+    kRwClassParticle = 7,  // arkRenderModelParticleSystem (incl. mesh particles, e.g. fish schools)
 };
+// arkRenderModelParticleSystem vtable (re-corpus structs.md, engine-native-gaps.md).
+static const D2Addr kParticleRenderModelVtable = { {0x1B068B8, 0x1E50868}, {0, 0}, {{0}, {0}}, {0, 0}, {0, 0}, "vtable" };
 struct RwExtraClass {
     const D2Addr* vtable;
     std::uint8_t modelClass;
@@ -8421,6 +8424,7 @@ const RwExtraClass kRwExtraClasses[] = {
     {&D2A_arkRenderModelAssembly_1B03BC8, kRwClassAssembly},
     {&D2A_idRenderModel_1B08128, kRwClassBase},
     {&D2A_GUI_render_model_1B078C8, kRwClassGui},
+    {&kParticleRenderModelVtable, kRwClassParticle},
 };
 // Render-world handles are u16.
 constexpr std::uint32_t kRenderWorldExportMaxHandles = 0x10000;
@@ -18210,6 +18214,89 @@ extern "C" __declspec(dllexport) const void* D2RW_MaterialProgram(const void* ma
         g_rwApiReadFaults.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
+}
+
+// A surface's instancing as the draw reads it: the surface list [model+0x1C00]
+// (0x80 per surface; the index counts every entry, and the snapshot skips
+// entries without geometry, so match by material/index range when they differ)
+// -> instanceInfo_t* at surface+0x78, which BindInstancing 0x2BACE0
+// [0x3386B0] reads: +0 numInstances, +4 startInstance, +8 directInstanceBuffer
+// view, +0x10 indirectLightingInstanceBuffer view, +0x18 instanceBufferOffset
+// (uint parm). A view field of 1 means "the global g_worldInstanceData ring"
+// (flags bit 0 / bit 1); then buffer is null. The instance record layout in
+// that ring is 0x60 bytes: previous model rows X,Y,Z (3x float4) then current
+// model rows (re-corpus dx12-re-requests.md, instance data); for a model's own
+// buffer the layout is not verified. Read it on the render thread at the draw:
+// the engine rewrites these per frame. False when the surface has no
+// instancing (surface+0x78 null), on a bad index, or on a fault.
+struct D2RWInstances {
+    std::uint32_t count;
+    std::uint32_t start;
+    std::uint32_t offset;  // instanceBufferOffset
+    std::uint32_t flags;   // bit 0 buffer = global ring, bit 1 extra = global ring
+    void* buffer;          // ID3D11Buffer* of the direct instance view, or null
+    std::uint32_t byteOffset;
+    std::uint32_t stride;
+    void* extraBuffer;     // indirect-lighting instance buffer, or null
+    std::uint32_t extraByteOffset;
+    std::uint32_t extraStride;
+};
+static_assert(sizeof(D2RWInstances) == 48, "D2RWInstances layout");
+bool CopyToCaller(void* out, const void* in, std::size_t size);
+namespace {
+void ReadInstanceView(const unsigned char* view, std::uint32_t globalBit, std::uint32_t& flags,
+                      void*& buffer, std::uint32_t& byteOffset, std::uint32_t& stride) {
+    if (reinterpret_cast<std::uintptr_t>(view) == 1) {
+        flags |= globalBit;
+        return;
+    }
+    if (view == nullptr) {
+        return;
+    }
+    buffer = ReadViewBuffer(view);
+    byteOffset = ReadAt<std::uint32_t>(view, 0x10);
+    stride = ReadAt<std::uint32_t>(view, 0x18);
+}
+bool ReadSurfaceInstancesImpl(const unsigned char* model, std::uint32_t surfaceIndex, D2RWInstances& out) {
+    const auto* list = ReadAt<const unsigned char*>(model, 0x1C00);
+    if (list == nullptr) {
+        return false;
+    }
+    const auto* surfaces = ReadAt<const unsigned char*>(list, 0);
+    const std::uint32_t count = ReadAt<std::uint32_t>(list, 8) & 0xFFFFFF;
+    if (surfaces == nullptr || surfaceIndex >= count) {
+        return false;
+    }
+    const auto* info = ReadAt<const unsigned char*>(surfaces + static_cast<std::size_t>(surfaceIndex) * 0x80, 0x78);
+    if (info == nullptr) {
+        return false;
+    }
+    out = {};
+    out.count = ReadAt<std::uint32_t>(info, 0x0);
+    out.start = ReadAt<std::uint32_t>(info, 0x4);
+    out.offset = ReadAt<std::uint32_t>(info, 0x18);
+    ReadInstanceView(ReadAt<const unsigned char*>(info, 0x8), 1u, out.flags, out.buffer, out.byteOffset, out.stride);
+    ReadInstanceView(ReadAt<const unsigned char*>(info, 0x10), 2u, out.flags, out.extraBuffer,
+                     out.extraByteOffset, out.extraStride);
+    return true;
+}
+}  // namespace
+extern "C" __declspec(dllexport) bool D2RW_ReadSurfaceInstances(const void* model, std::uint32_t surfaceIndex,
+                                                                D2RWInstances* out) {
+    if (model == nullptr || out == nullptr || g_d2Build == D2_BUILD_UNKNOWN ||
+        g_apiWorldFreed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    D2RWInstances local{};
+    __try {
+        if (!ReadSurfaceInstancesImpl(static_cast<const unsigned char*>(model), surfaceIndex, local)) {
+            return false;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_rwApiReadFaults.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return CopyToCaller(out, &local, sizeof(local));
 }
 
 // The renderer default of parameter `index` (tr.defaultParmValues[index], the
