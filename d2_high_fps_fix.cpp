@@ -18181,6 +18181,37 @@ extern "C" __declspec(dllexport) std::uint32_t D2RW_ResolveParm(const void* mate
     }
 }
 
+// A material's program for `slot` (e.g. 10 PROGRAM_SHADOW, 11 its decl-11
+// form), as the parse stored it (0x2DBB90 for every slot): `row` 0 plain,
+// 1 instanced, 2 static world; grid at mat+0xA0 + (row*0x16 + slot)*8. With
+// effect != 0xFF and mat+0x49 bit 6 the per-effect table
+// [mat+0x2B0][(effect*3 + row)*0x16 + slot] is used instead, as the shadow
+// recorders 0x328C60 / 0x329120 and 0x3119A0 do. Null when the slot is empty
+// (that pass never draws the material) or on a fault. Pass the result to
+// D2RW_ResolveParm; with a null material it returns 2 exactly when the
+// program block sets the parameter.
+extern "C" __declspec(dllexport) const void* D2RW_MaterialProgram(const void* materialPointer,
+                                                                  std::uint32_t slot,
+                                                                  std::uint32_t row,
+                                                                  std::uint32_t effect) {
+    const auto* material = static_cast<const unsigned char*>(materialPointer);
+    if (material == nullptr || slot >= 0x16 || row > 2 || g_d2Build == D2_BUILD_UNKNOWN) {
+        return nullptr;
+    }
+    __try {
+        if (effect != 0xFF && (ReadAt<std::uint8_t>(material, 0x49) & 0x40) != 0) {
+            const auto* table = ReadAt<const unsigned char*>(material, 0x2B0);
+            return table == nullptr
+                ? nullptr
+                : ReadAt<const void*>(table, ((static_cast<std::size_t>(effect) * 3 + row) * 0x16 + slot) * 8);
+        }
+        return ReadAt<const void*>(material, 0xA0 + (static_cast<std::size_t>(row) * 0x16 + slot) * 8);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_rwApiReadFaults.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+}
+
 // The renderer default of parameter `index` (tr.defaultParmValues[index], the
 // value Pop restores), 16 bytes. False on an unknown build or index.
 extern "C" __declspec(dllexport) bool D2RW_ParmDefault(std::uint32_t index, float* out4) {
