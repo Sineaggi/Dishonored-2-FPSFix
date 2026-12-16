@@ -18107,6 +18107,86 @@ extern "C" __declspec(dllexport) bool D2RW_MaterialParm(const void* materialPoin
     }
 }
 
+// The value a draw sees for parameter `index`, resolved the way the recorder
+// does it: Push(program block [[program+0x10]+0x2D8]) then Push(material block),
+// so the material wins, then the program, else the renderer default
+// tr.defaultParmValues[index] (Steam 0x32FC980, GOG 0x359FF20), which Pop
+// restores after every item. `effect` picks the material's per-effect block
+// ([mat+0x90] + effect*0x20 when effect != 0xFF and mat+0x49 bit 6), as
+// 0x2D4BC0 does; pass 0xFF for the plain block (mat+0x70). `program` may be
+// null (material then default). Returns 0 on failure, else where the value came
+// from: 1 material, 2 program, 3 default. The default table can be written at
+// run time (e.g. rp_localTime), so read it on the render thread near the draw.
+namespace {
+constexpr std::uint32_t kRenderParmCount = 3112;  // values[3112] in the ctx parm table
+
+bool FindInParmBlock(const unsigned char* block, std::uint32_t index, float* out4) {
+    if (block == nullptr) {
+        return false;
+    }
+    const auto* values = ReadAt<const unsigned char*>(block, 0x0);
+    const auto* indices = ReadAt<const std::uint16_t*>(block, 0x10);
+    const std::uint32_t count = ReadAt<std::uint32_t>(block, 0x18) & 0xFFFFFF;
+    for (std::uint32_t k = 0; values != nullptr && indices != nullptr && k < count; ++k) {
+        if (indices[k] == index) {
+            memcpy(out4, values + static_cast<std::size_t>(k) * 16, 16);
+            return true;
+        }
+    }
+    return false;
+}
+
+std::uint32_t ResolveParmImpl(const void* materialPointer, const void* programPointer,
+                              std::uint32_t effect, std::uint32_t index, float* out4) {
+    if (out4 == nullptr || index >= kRenderParmCount || g_d2Build == D2_BUILD_UNKNOWN) {
+        return 0;
+    }
+    const auto* material = static_cast<const unsigned char*>(materialPointer);
+    if (material != nullptr) {
+        const unsigned char* block = material + 0x70;
+        if (effect != 0xFF && (ReadAt<std::uint8_t>(material, 0x49) & 0x40) != 0) {
+            const auto* effects = ReadAt<const unsigned char*>(material, 0x90);
+            block = effects != nullptr ? effects + static_cast<std::size_t>(effect) * 0x20 : nullptr;
+        }
+        if (FindInParmBlock(block, index, out4)) {
+            return 1;
+        }
+    }
+    const auto* program = static_cast<const unsigned char*>(programPointer);
+    if (program != nullptr) {
+        const auto* owner = ReadAt<const unsigned char*>(program, 0x10);
+        if (owner != nullptr && FindInParmBlock(owner + 0x2D8, index, out4)) {
+            return 2;
+        }
+    }
+    const std::uintptr_t defaults = ByBuild(0x32FC980, 0x359FF20);
+    if (defaults == 0) {
+        return 0;
+    }
+    memcpy(out4, reinterpret_cast<const void*>(g_executableBase + defaults +
+                                               static_cast<std::size_t>(index) * 16), 16);
+    return 3;
+}
+}  // namespace
+
+extern "C" __declspec(dllexport) std::uint32_t D2RW_ResolveParm(const void* materialPointer,
+                                                                const void* programPointer,
+                                                                std::uint32_t effect,
+                                                                std::uint32_t index, float* out4) {
+    __try {
+        return ResolveParmImpl(materialPointer, programPointer, effect, index, out4);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_rwApiReadFaults.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+}
+
+// The renderer default of parameter `index` (tr.defaultParmValues[index], the
+// value Pop restores), 16 bytes. False on an unknown build or index.
+extern "C" __declspec(dllexport) bool D2RW_ParmDefault(std::uint32_t index, float* out4) {
+    return D2RW_ResolveParm(nullptr, nullptr, 0xFF, index, out4) == 3;
+}
+
 // The main view's time and environment parameters (D2RWViewParms, version 1),
 // updated once per frame on the main thread; read it with its seqlock.
 extern "C" __declspec(dllexport) const void* D2RW_GetViewParms(std::uint32_t wantVersion) {
