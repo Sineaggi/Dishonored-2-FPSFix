@@ -18223,10 +18223,12 @@ extern "C" __declspec(dllexport) const void* D2RW_MaterialProgram(const void* ma
 // [0x3386B0] reads: +0 numInstances, +4 startInstance, +8 directInstanceBuffer
 // view, +0x10 indirectLightingInstanceBuffer view, +0x18 instanceBufferOffset
 // (uint parm). A view field of 1 means "the global g_worldInstanceData ring"
-// (flags bit 0 / bit 1); then buffer is null. The instance record layout in
-// that ring is 0x60 bytes: previous model rows X,Y,Z (3x float4) then current
-// model rows (re-corpus dx12-re-requests.md, instance data); for a model's own
-// buffer the layout is not verified. Read it on the render thread at the draw:
+// (flags bit 0 / bit 1); then buffer is null. byteOffset = the view's
+// firstElement * stride. Records are 0x60 bytes (matrixdirectinstancetype:
+// previous model rows X,Y,Z, then current rows, 3x float4 each). The vertex
+// shader reads record SV_InstanceID + instanceBufferOffset of the view, i.e.
+// byte byteOffset + (offset + i) * stride for instance i < count;
+// StartInstanceLocation (start) is not added (D3D11 SV_InstanceID excludes it). Read it on the render thread at the draw:
 // the engine rewrites these per frame. False when the surface has no
 // instancing (surface+0x78 null), on a bad index, or on a fault.
 struct D2RWInstances {
@@ -18235,8 +18237,8 @@ struct D2RWInstances {
     std::uint32_t offset;  // instanceBufferOffset
     std::uint32_t flags;   // bit 0 buffer = global ring, bit 1 extra = global ring
     void* buffer;          // ID3D11Buffer* of the direct instance view, or null
-    std::uint32_t byteOffset;
-    std::uint32_t stride;
+    std::uint32_t byteOffset;  // view firstElement * stride
+    std::uint32_t stride;      // arkBuffer StructureByteStride
     void* extraBuffer;     // indirect-lighting instance buffer, or null
     std::uint32_t extraByteOffset;
     std::uint32_t extraStride;
@@ -18253,9 +18255,17 @@ void ReadInstanceView(const unsigned char* view, std::uint32_t globalBit, std::u
     if (view == nullptr) {
         return;
     }
-    buffer = ReadViewBuffer(view);
-    byteOffset = ReadAt<std::uint32_t>(view, 0x10);
-    stride = ReadAt<std::uint32_t>(view, 0x18);
+    // arkBufferView (0x28): +0 arkBuffer*, +8 firstElement, +0xC numElements,
+    // +0x10 packed format, +0x18 cached SRV. GetSRV 0x2D36D0 [0x355620] builds
+    // a BUFFEREX SRV from these; the element stride is the arkBuffer's
+    // StructureByteStride at +0x10.
+    const auto* arkBuffer = ReadAt<const unsigned char*>(view, 0x0);
+    if (arkBuffer == nullptr) {
+        return;
+    }
+    buffer = ReadAt<void*>(arkBuffer, 0x0);
+    stride = ReadAt<std::uint32_t>(arkBuffer, 0x10);
+    byteOffset = ReadAt<std::uint32_t>(view, 0x8) * stride;
 }
 bool ReadSurfaceInstancesImpl(const unsigned char* model, std::uint32_t surfaceIndex, D2RWInstances& out) {
     const auto* list = ReadAt<const unsigned char*>(model, 0x1C00);
@@ -18297,6 +18307,13 @@ extern "C" __declspec(dllexport) bool D2RW_ReadSurfaceInstances(const void* mode
         return false;
     }
     return CopyToCaller(out, &local, sizeof(local));
+}
+
+// Diagnostics for RT: how many times model surface slices were re-read
+// (signature change or new model) since load. Flush-thread counter, read
+// without a lock; good enough for rates.
+extern "C" __declspec(dllexport) std::uint64_t D2RW_SurfaceRereads() {
+    return g_rwSurfaceRereads;
 }
 
 // The renderer default of parameter `index` (tr.defaultParmValues[index], the
