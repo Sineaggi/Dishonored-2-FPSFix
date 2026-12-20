@@ -6156,14 +6156,11 @@ void ReadForcedViewEnvironment() {
 // - D2RW_FORCEJITTER=0: zero the TAA jitter table (Steam 0x1B35F10, GOG
 //   0x1D8FA60; its only reader is BuildProjection 0x3742B0 [0x418970]), so P's
 //   shear and jitterVectors are both 0.
-// - D2RW_FORCETIME="seconds [delta]": every copy writes renderView
-//   m_absoluteTimes[1]/[3] (+0x10/+0x20, doubles) = seconds and
-//   m_deltaTimes[1]/[3] (+0x34/+0x3C, floats) = delta (default 0); these feed
-//   PerViewCB time, worldTime and localTime (setter 0x3586A0). SysTime comes
-//   from a system clock call and is not pinned.
-// - D2RW_FORCESEED=<u32>: every copy writes the view-random LCG state (Steam
-//   0x3906AE0, GOG 0x3BAA080; PerViewCB cb_viewrandom). It advances per
-//   rendered view, so values repeat only if each frame renders the same views.
+// - D2RW_FORCETIME="seconds [delta]": PerViewCB time, worldTime and
+//   localTime held (see HookPerViewSetup). SysTime comes from a system clock
+//   call and is not pinned.
+// - D2RW_FORCESEED=<u32>: the view-random LCG state (Steam 0x3906AE0, GOG
+//   0x3BAA080; PerViewCB cb_viewrandom) reset before every view's setup.
 struct ForcedConstants {
     bool time = false;
     double seconds = 0.0;
@@ -6194,13 +6191,11 @@ void ForceJitterTableZero() {
     Log("D2RW_FORCEJITTER=0: TAA jitter table zeroed (test only).");
 }
 
+// Reads D2RW_FORCETIME / D2RW_FORCESEED at startup; the per-view setter hook
+// is installed only when one of them is set.
 void ReadForcedConstantsEnvironment() {
     char text[128]{};
-    DWORD length = GetEnvironmentVariableA("D2RW_FORCEJITTER", text, sizeof(text));
-    if (length != 0 && length < sizeof(text) && strcmp(text, "0") == 0) {
-        ForceJitterTableZero();
-    }
-    length = GetEnvironmentVariableA("D2RW_FORCETIME", text, sizeof(text));
+    DWORD length = GetEnvironmentVariableA("D2RW_FORCETIME", text, sizeof(text));
     if (length != 0 && length < sizeof(text)) {
         double seconds = 0.0, delta = 0.0;
         const int n = sscanf_s(text, "%lf %lf", &seconds, &delta);
@@ -6208,39 +6203,87 @@ void ReadForcedConstantsEnvironment() {
             g_forcedConstants.time = true;
             g_forcedConstants.seconds = seconds;
             g_forcedConstants.delta = static_cast<float>(n >= 2 ? delta : 0.0);
-            Log("D2RW_FORCETIME: view times held at %.6f s, delta %.6f (test only).", seconds,
+            Log("D2RW_FORCETIME: per-view times held at %.6f s, delta %.6f (test only).", seconds,
                 static_cast<double>(g_forcedConstants.delta));
         }
     }
     length = GetEnvironmentVariableA("D2RW_FORCESEED", text, sizeof(text));
-    if (length != 0 && length < sizeof(text) && ByBuild(0x3906AE0, 0x3BAA080) != 0) {
+    if (length != 0 && length < sizeof(text)) {
         g_forcedConstants.seed = true;
         g_forcedConstants.seedValue = static_cast<std::uint32_t>(strtoul(text, nullptr, 0));
-        Log("D2RW_FORCESEED: view-random state set to 0x%08X each frame (test only).",
+        Log("D2RW_FORCESEED: view-random state 0x%08X at every per-view setup (test only).",
             g_forcedConstants.seedValue);
     }
 }
 
-void ApplyForcedConstants(void* destination) {
-    auto* bytes = static_cast<unsigned char*>(destination);
-    if (g_forcedConstants.time) {
-        memcpy(bytes + 0x10, &g_forcedConstants.seconds, sizeof(double));
-        memcpy(bytes + 0x20, &g_forcedConstants.seconds, sizeof(double));
-        memcpy(bytes + 0x34, &g_forcedConstants.delta, sizeof(float));
-        memcpy(bytes + 0x3C, &g_forcedConstants.delta, sizeof(float));
+void ReadForcedJitterEnvironment() {
+    char text[16]{};
+    const DWORD length = GetEnvironmentVariableA("D2RW_FORCEJITTER", text, sizeof(text));
+    if (length != 0 && length < sizeof(text) && strcmp(text, "0") == 0) {
+        ForceJitterTableZero();
+    }
+}
+
+// The PerViewCB setter 0x3586A0 [0x3E56C0] (rcx parm context, rdx viewDef V),
+// once per rendered view on the render side. The enqueue step 0x5BF00
+// [0x7FF10] overwrites every view's times from gameReturn_t after the view
+// copy, so the times are pinned here, in V's renderView (V+0x39D0): abs[1]
+// +0x39E0, abs[3] +0x39F0 (doubles), delta[1] +0x3A04, delta[3] +0x3A0C. The
+// view-random seed is reset here too, so every view gets the same values.
+using PerViewSetupFn = void(__fastcall*)(void*, void*);
+PerViewSetupFn g_originalPerViewSetup = nullptr;
+
+extern "C" void __fastcall HookPerViewSetup(void* parms, void* viewDef) {
+    auto* bytes = static_cast<unsigned char*>(viewDef);
+    if (bytes != nullptr && g_forcedConstants.time) {
+        memcpy(bytes + 0x39E0, &g_forcedConstants.seconds, sizeof(double));
+        memcpy(bytes + 0x39F0, &g_forcedConstants.seconds, sizeof(double));
+        memcpy(bytes + 0x3A04, &g_forcedConstants.delta, sizeof(float));
+        memcpy(bytes + 0x3A0C, &g_forcedConstants.delta, sizeof(float));
     }
     if (g_forcedConstants.seed) {
         memcpy(reinterpret_cast<void*>(g_executableBase + ByBuild(0x3906AE0, 0x3BAA080)),
                &g_forcedConstants.seedValue, sizeof(std::uint32_t));
     }
+    g_originalPerViewSetup(parms, viewDef);
+}
+
+bool InstallForcedConstantsHook() {
+    ReadForcedConstantsEnvironment();
+    if ((!g_forcedConstants.time && !g_forcedConstants.seed) || g_d2Build == D2_BUILD_UNKNOWN) {
+        return false;
+    }
+    void* original = nullptr;
+    bool installed = false;
+    if (g_d2Build == D2_BUILD_STEAM) {
+        // mov rax,rsp; mov [rax+18h],rbx; push rbp/rsi/rdi/r14/r15; lea rbp,[rax-5Fh]
+        static const unsigned char entry[18] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x18, 0x55, 0x56,
+                                                0x57, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x68, 0xA1};
+        installed = InstallInlineHookNear(0x3586A0, entry, sizeof(entry),
+                                          reinterpret_cast<const void*>(&HookPerViewSetup), &original,
+                                          "per-view constants (test pins)");
+    } else {
+        // mov rax,rsp; mov [rax+8],rbx; mov [rax+10h],rsi; mov [rax+18h],rdi; push rbp/r14/r15
+        static const unsigned char entry[20] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08,
+                                                0x48, 0x89, 0x70, 0x10, 0x48, 0x89, 0x78,
+                                                0x18, 0x55, 0x41, 0x56, 0x41, 0x57};
+        installed = InstallInlineHookNear(0x3E56C0, entry, sizeof(entry),
+                                          reinterpret_cast<const void*>(&HookPerViewSetup), &original,
+                                          "per-view constants (test pins)");
+    }
+    if (installed) {
+        g_originalPerViewSetup = reinterpret_cast<PerViewSetupFn>(original);
+    } else {
+        g_forcedConstants = ForcedConstants{};
+    }
+    return installed;
 }
 
 bool ApplyForcedView(void* destination) {
     if (!g_forcedViewEnvRead) {
         ReadForcedViewEnvironment();
-        ReadForcedConstantsEnvironment();
+        ReadForcedJitterEnvironment();
     }
-    ApplyForcedConstants(destination);
     AcquireSRWLockShared(&g_forcedViewLock);
     const ForcedView forced = g_forcedView;
     ReleaseSRWLockShared(&g_forcedViewLock);
@@ -18182,6 +18225,7 @@ DWORD WINAPI InstallThread(void*) {
             InstallHandLightHook();
             InstallLensCopyHook();
         }
+        InstallForcedConstantsHook();
         InstallCameraCutLogHooks();
         InstallSkinnedPoseUploadHook();
         if (g_renderWorldExportEnabled) {
