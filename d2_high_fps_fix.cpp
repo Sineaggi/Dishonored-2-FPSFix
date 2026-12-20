@@ -17661,8 +17661,34 @@ std::atomic<std::uint64_t> g_sunSplitEmptyReadbacks{0};
 // Diagnostics observer (ShadowDrawTrace builds): called after the writer.
 void (*g_sunSplitObserver)(void* out, void* view, float maxDistance, std::uint64_t keep) = nullptr;
 
+// Test-only (image gates): D2RW_FORCEFARS="f0 f1 f2 f3" replaces the writer's
+// four cascade fars (out[0..3]) after every call. The setup task copies out
+// to the fars it uses (Steam 0x3309920) after the call, and the reuse reads
+// those back, so every later frame uses exactly these values.
+bool g_forceFars = false;
+float g_forcedFars[4]{};
+
+void ReadForcedFarsEnvironment() {
+    char text[128]{};
+    const DWORD length = GetEnvironmentVariableA("D2RW_FORCEFARS", text, sizeof(text));
+    if (length == 0 || length >= sizeof(text)) {
+        return;
+    }
+    float f[4]{};
+    if (sscanf_s(text, "%f %f %f %f", &f[0], &f[1], &f[2], &f[3]) != 4) {
+        Log("D2RW_FORCEFARS ignored: expected four floats, got \"%s\".", text);
+        return;
+    }
+    memcpy(g_forcedFars, f, sizeof(f));
+    g_forceFars = true;
+    Log("D2RW_FORCEFARS: sun cascade fars held at %.4f %.4f %.4f %.4f (test only).", f[0], f[1], f[2], f[3]);
+}
+
 std::uint64_t __fastcall HookSunSplitWriter(void* out, void* view, float maxDistance, std::uint64_t keep) {
     const std::uint64_t result = g_originalSunSplitWriter(out, view, maxDistance, keep);
+    if (g_forceFars && out != nullptr) {
+        memcpy(out, g_forcedFars, sizeof(g_forcedFars));
+    }
     g_sunSplitCalls.fetch_add(1, std::memory_order_relaxed);
     if (g_sunCascadeReuseFix && maxDistance == 1.0f) {
         const std::uintptr_t rva = SunSplitStoredCameraRva();
@@ -18246,9 +18272,11 @@ DWORD WINAPI InstallThread(void*) {
             InstallDevGuiCvarSetHook();
         }
         InstallCameraBloodHooks();
-        if (g_sunCascadeReuseFix) {
+        ReadForcedFarsEnvironment();
+        if (g_sunCascadeReuseFix || g_forceFars) {
             InstallSunSplitWriterHook();
-        } else {
+        }
+        if (!g_sunCascadeReuseFix) {
             Log("SunCascadeReuseFix=0: the vanilla sun cascade reuse is left as is.");
         }
     }
