@@ -6151,10 +6151,96 @@ void ReadForcedViewEnvironment() {
         v[0], v[1], v[2], v[3], v[4]);
 }
 
+// Test-only per-view constants for image gates (environment, read once at the
+// first view copy, each logged):
+// - D2RW_FORCEJITTER=0: zero the TAA jitter table (Steam 0x1B35F10, GOG
+//   0x1D8FA60; its only reader is BuildProjection 0x3742B0 [0x418970]), so P's
+//   shear and jitterVectors are both 0.
+// - D2RW_FORCETIME="seconds [delta]": every copy writes renderView
+//   m_absoluteTimes[1]/[3] (+0x10/+0x20, doubles) = seconds and
+//   m_deltaTimes[1]/[3] (+0x34/+0x3C, floats) = delta (default 0); these feed
+//   PerViewCB time, worldTime and localTime (setter 0x3586A0). SysTime comes
+//   from a system clock call and is not pinned.
+// - D2RW_FORCESEED=<u32>: every copy writes the view-random LCG state (Steam
+//   0x3906AE0, GOG 0x3BAA080; PerViewCB cb_viewrandom). It advances per
+//   rendered view, so values repeat only if each frame renders the same views.
+struct ForcedConstants {
+    bool time = false;
+    double seconds = 0.0;
+    float delta = 0.0f;
+    bool seed = false;
+    std::uint32_t seedValue = 0;
+};
+ForcedConstants g_forcedConstants;  // main thread only
+
+void ForceJitterTableZero() {
+    const std::uintptr_t rva = ByBuild(0x1B35F10, 0x1D8FA60);
+    if (rva == 0) {
+        return;
+    }
+    auto* table = reinterpret_cast<float*>(g_executableBase + rva);
+    if (table[0] != 0.0625f || table[1] != -0.1875f) {
+        Log("D2RW_FORCEJITTER ignored: jitter table at RVA 0x%llX holds %g %g, not 0.0625 -0.1875.",
+            static_cast<unsigned long long>(rva), table[0], table[1]);
+        return;
+    }
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(table, 64, PAGE_READWRITE, &oldProtect)) {
+        Log("D2RW_FORCEJITTER: VirtualProtect failed (%lu).", GetLastError());
+        return;
+    }
+    memset(table, 0, 64);
+    VirtualProtect(table, 64, oldProtect, &oldProtect);
+    Log("D2RW_FORCEJITTER=0: TAA jitter table zeroed (test only).");
+}
+
+void ReadForcedConstantsEnvironment() {
+    char text[128]{};
+    DWORD length = GetEnvironmentVariableA("D2RW_FORCEJITTER", text, sizeof(text));
+    if (length != 0 && length < sizeof(text) && strcmp(text, "0") == 0) {
+        ForceJitterTableZero();
+    }
+    length = GetEnvironmentVariableA("D2RW_FORCETIME", text, sizeof(text));
+    if (length != 0 && length < sizeof(text)) {
+        double seconds = 0.0, delta = 0.0;
+        const int n = sscanf_s(text, "%lf %lf", &seconds, &delta);
+        if (n >= 1) {
+            g_forcedConstants.time = true;
+            g_forcedConstants.seconds = seconds;
+            g_forcedConstants.delta = static_cast<float>(n >= 2 ? delta : 0.0);
+            Log("D2RW_FORCETIME: view times held at %.6f s, delta %.6f (test only).", seconds,
+                static_cast<double>(g_forcedConstants.delta));
+        }
+    }
+    length = GetEnvironmentVariableA("D2RW_FORCESEED", text, sizeof(text));
+    if (length != 0 && length < sizeof(text) && ByBuild(0x3906AE0, 0x3BAA080) != 0) {
+        g_forcedConstants.seed = true;
+        g_forcedConstants.seedValue = static_cast<std::uint32_t>(strtoul(text, nullptr, 0));
+        Log("D2RW_FORCESEED: view-random state set to 0x%08X each frame (test only).",
+            g_forcedConstants.seedValue);
+    }
+}
+
+void ApplyForcedConstants(void* destination) {
+    auto* bytes = static_cast<unsigned char*>(destination);
+    if (g_forcedConstants.time) {
+        memcpy(bytes + 0x10, &g_forcedConstants.seconds, sizeof(double));
+        memcpy(bytes + 0x20, &g_forcedConstants.seconds, sizeof(double));
+        memcpy(bytes + 0x34, &g_forcedConstants.delta, sizeof(float));
+        memcpy(bytes + 0x3C, &g_forcedConstants.delta, sizeof(float));
+    }
+    if (g_forcedConstants.seed) {
+        memcpy(reinterpret_cast<void*>(g_executableBase + ByBuild(0x3906AE0, 0x3BAA080)),
+               &g_forcedConstants.seedValue, sizeof(std::uint32_t));
+    }
+}
+
 bool ApplyForcedView(void* destination) {
     if (!g_forcedViewEnvRead) {
         ReadForcedViewEnvironment();
+        ReadForcedConstantsEnvironment();
     }
+    ApplyForcedConstants(destination);
     AcquireSRWLockShared(&g_forcedViewLock);
     const ForcedView forced = g_forcedView;
     ReleaseSRWLockShared(&g_forcedViewLock);
