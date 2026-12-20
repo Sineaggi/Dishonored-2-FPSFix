@@ -6101,6 +6101,94 @@ void NoteHudPoseAtCopy(const Transform& rendered);
 void NoteHudRawAtCopy(const void* source);
 void NoteTickMarkersAtCopy(const void* source);
 
+// Test-only forced render view: when set, the copied view gets exactly this
+// origin and axis every frame, after prediction, late latch and the lens
+// offset, and before the corrections that follow the presented camera (hand
+// FX, lights, beams, screen particles, HUD), so those stay attached to it.
+// Set from D2RW_ForceRenderView, or at the first copy from the environment
+// variable D2RW_FORCEVIEW="x y z yaw pitch" (degrees; yaw about +Z from +X,
+// pitch positive = looking down, the game's m_pitch sign; no roll).
+struct ForcedView {
+    bool active = false;
+    Transform view{};
+};
+SRWLOCK g_forcedViewLock = SRWLOCK_INIT;
+ForcedView g_forcedView;
+bool g_forcedViewEnvRead = false;  // main thread only
+
+Transform ForcedViewFromAngles(double x, double y, double z, double yawDegrees, double pitchDegrees) {
+    const double yaw = yawDegrees * kPi / 180.0;
+    const double pitch = pitchDegrees * kPi / 180.0;
+    const double cy = std::cos(yaw), sy = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+    Transform t{};
+    t.origin = {x, y, z};
+    const float axis[9] = {
+        static_cast<float>(cp * cy), static_cast<float>(cp * sy), static_cast<float>(-sp),  // forward
+        static_cast<float>(-sy), static_cast<float>(cy), 0.0f,                              // left
+        static_cast<float>(sp * cy), static_cast<float>(sp * sy), static_cast<float>(cp),   // up
+    };
+    memcpy(t.axis, axis, sizeof(axis));
+    return t;
+}
+
+void ReadForcedViewEnvironment() {
+    g_forcedViewEnvRead = true;
+    char text[256]{};
+    const DWORD length = GetEnvironmentVariableA("D2RW_FORCEVIEW", text, sizeof(text));
+    if (length == 0 || length >= sizeof(text)) {
+        return;
+    }
+    double v[5]{};
+    if (sscanf_s(text, "%lf %lf %lf %lf %lf", &v[0], &v[1], &v[2], &v[3], &v[4]) != 5) {
+        Log("D2RW_FORCEVIEW ignored: expected \"x y z yaw pitch\", got \"%s\".", text);
+        return;
+    }
+    AcquireSRWLockExclusive(&g_forcedViewLock);
+    g_forcedView.active = true;
+    g_forcedView.view = ForcedViewFromAngles(v[0], v[1], v[2], v[3], v[4]);
+    ReleaseSRWLockExclusive(&g_forcedViewLock);
+    Log("Forced render view from D2RW_FORCEVIEW: origin %.4f %.4f %.4f, yaw %.4f, pitch %.4f (test only).",
+        v[0], v[1], v[2], v[3], v[4]);
+}
+
+bool ApplyForcedView(void* destination) {
+    if (!g_forcedViewEnvRead) {
+        ReadForcedViewEnvironment();
+    }
+    AcquireSRWLockShared(&g_forcedViewLock);
+    const ForcedView forced = g_forcedView;
+    ReleaseSRWLockShared(&g_forcedViewLock);
+    if (!forced.active) {
+        return false;
+    }
+    WriteTransform(destination, forced.view);
+    return true;
+}
+
+// origin: 3 floats; axis: 9 floats, rows forward, left, up (the view's own
+// layout at +0xCC). Both null turns it off. Returns false on a bad argument.
+bool ForceRenderViewImpl(const float* origin, const float* axis) {
+    if ((origin == nullptr) != (axis == nullptr)) {
+        return false;
+    }
+    Transform view{};
+    if (origin != nullptr) {
+        float o[3]{};
+        __try {
+            memcpy(o, origin, sizeof(o));
+            memcpy(view.axis, axis, sizeof(view.axis));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+        view.origin = {o[0], o[1], o[2]};
+    }
+    AcquireSRWLockExclusive(&g_forcedViewLock);
+    g_forcedView.active = origin != nullptr;
+    g_forcedView.view = view;
+    ReleaseSRWLockExclusive(&g_forcedViewLock);
+    return true;
+}
+
 extern "C" void* __fastcall HookCopyView(void* destination, const void* source) {
     void* result = g_originalCopyView(destination, source);
     g_lastCopySource = source;
@@ -6113,6 +6201,7 @@ extern "C" void* __fastcall HookCopyView(void* destination, const void* source) 
     UpdateLensState(destination, FrameRanTick());
     ApplyPrediction(destination, source);
     ApplyLensForCamera(destination, ReadTransform(destination));
+    ApplyForcedView(destination);
     NoteHudPoseAtCopy(ReadTransform(destination));
     PublishRenderCorrection(rawCamera, ReadTransform(destination));
     NoteCameraOrigins(rawCamera, ReadTransform(destination));
@@ -18314,6 +18403,13 @@ extern "C" __declspec(dllexport) bool D2RW_ReadSurfaceInstances(const void* mode
 // without a lock; good enough for rates.
 extern "C" __declspec(dllexport) std::uint64_t D2RW_SurfaceRereads() {
     return g_rwSurfaceRereads;
+}
+
+// Test-only: hold the render view at origin (3 floats) / axis (9 floats, rows
+// forward, left, up) every frame from the next view copy; both null turns it
+// off. See ForcedView (also env D2RW_FORCEVIEW="x y z yaw pitch").
+extern "C" __declspec(dllexport) bool D2RW_ForceRenderView(const float* origin, const float* axis) {
+    return ForceRenderViewImpl(origin, axis);
 }
 
 // The renderer default of parameter `index` (tr.defaultParmValues[index], the
