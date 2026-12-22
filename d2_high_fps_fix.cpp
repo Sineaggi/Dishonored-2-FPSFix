@@ -605,6 +605,13 @@ bool g_sourceLevelInstalled = false;
 bool g_flushHookOnly = false;
 // D2RW_GetSnapshot export for other mods (RenderWorldExport).
 bool g_renderWorldExportEnabled = true;
+// [Interpolation] DiagnosticHooks (default 1). 0 keeps the render-world exports
+// (view parameter hook, source-level hooks, snapshot / static world / static
+// LOD / world-free serial) but skips the export's per-draw and per-pass
+// hooks (model matrices, surface draws, static draw owners, load state,
+// frames-flushed, program binds, material overrides, shadow owner/job, pass
+// tasks), so another renderer that byte-checks those sites can run beside it.
+bool g_diagnosticHooks = true;
 // RenderWorldExportLog: builds the snapshot without a reader and logs its
 // counts once per second (for testing the export).
 bool g_renderWorldExportLog = false;
@@ -1079,6 +1086,7 @@ void LoadConfiguration() {
         GetPrivateProfileIntW(L"Interpolation", L"SourceLevelWrites", 1, path) != 0;
     g_renderWorldExportEnabled = GetPrivateProfileIntW(
         L"Interpolation", L"RenderWorldExport", 1, path) != 0;
+    g_diagnosticHooks = GetPrivateProfileIntW(L"Interpolation", L"DiagnosticHooks", 1, path) != 0;
     g_cameraCutLog = GetPrivateProfileIntW(L"Diagnostics", L"CameraCutLog", 0, path) != 0;
     g_teleportLog = GetPrivateProfileIntW(L"Diagnostics", L"TeleportLog", 0, path) != 0;
     g_mouseDeltaLog = GetPrivateProfileIntW(L"Diagnostics", L"MouseDeltaLog", 0, path) != 0;
@@ -18233,6 +18241,13 @@ DWORD WINAPI InstallThread(void*) {
         }
         if (g_renderWorldExportEnabled) {
             InstallViewParmSetupHook();
+        }
+        if (g_renderWorldExportEnabled && !g_diagnosticHooks) {
+            Log("DiagnosticHooks=0: render-world exports on; the per-draw and per-pass export hooks "
+                "(model matrices, surface draws, draw owners, load state, frames flushed, program binds, "
+                "material overrides, shadow owners, pass tasks) are not installed.");
+        }
+        if (g_renderWorldExportEnabled && g_diagnosticHooks) {
             InstallModelMatricesHook();
             InstallModelSurfaceDrawHook();
             InstallStaticDrawOwnerHooks();
