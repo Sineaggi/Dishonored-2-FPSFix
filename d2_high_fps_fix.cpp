@@ -4149,6 +4149,45 @@ std::uint64_t UploadCpuPalette(void* renderModel, void* renderContext) {
     return result;
 }
 
+// Optional scene events for the DX12 renderer (d2dp0adapter.dll): the
+// interpolated palette is visible to UploadJoints only between these two
+// calls. The adapter copies it inside PoseOverride and keeps no pointer.
+// Looked up lazily because the adapter can load after this plugin.
+using PoseOverrideFn = void(__cdecl*)(void* model, std::uint32_t version, const void* palette,
+                                      std::uint32_t jointCount, std::uint32_t jointStrideBytes,
+                                      std::uint32_t flags);
+using PoseRestoreFn = void(__cdecl*)(void* model);
+constexpr std::uint32_t kPoseOverrideVersion = 1;
+constexpr std::uint32_t kPoseOverrideFirstPerson = 1U << 0;
+constexpr std::uint32_t kPoseOverrideCinematic = 1U << 1;
+std::atomic<PoseOverrideFn> g_poseOverrideEvent{nullptr};
+std::atomic<PoseRestoreFn> g_poseRestoreEvent{nullptr};
+std::atomic<std::uint32_t> g_poseEventLookupCountdown{0};
+
+void ResolvePoseEvents() {
+    if (g_poseOverrideEvent.load(std::memory_order_acquire) != nullptr) {
+        return;
+    }
+    // GetModuleHandle is not free: retry once per 512 uploads until found.
+    if (g_poseEventLookupCountdown.fetch_add(1, std::memory_order_relaxed) % 512U != 0) {
+        return;
+    }
+    HMODULE adapter = GetModuleHandleW(L"d2dp0adapter.dll");
+    if (adapter == nullptr) {
+        return;
+    }
+    auto overrideEvent = reinterpret_cast<PoseOverrideFn>(
+        GetProcAddress(adapter, "D2SceneHook_PoseOverride"));
+    auto restoreEvent = reinterpret_cast<PoseRestoreFn>(
+        GetProcAddress(adapter, "D2SceneHook_PoseRestore"));
+    if (overrideEvent == nullptr || restoreEvent == nullptr) {
+        return;
+    }
+    g_poseRestoreEvent.store(restoreEvent, std::memory_order_release);
+    g_poseOverrideEvent.store(overrideEvent, std::memory_order_release);
+    Log("Scene pose events: D2SceneHook_PoseOverride/PoseRestore found in d2dp0adapter.dll.");
+}
+
 std::uint64_t HookSkinnedPoseUploadBody(
     void* renderModel, void* renderContext) {
     if (!RuntimeSkeletalInterpolationEnabled() ||
@@ -4171,6 +4210,21 @@ std::uint64_t HookSkinnedPoseUploadBody(
         void* replacementPalette = interpolatedPalette.data();
         memcpy(bytes + kSkinnedPoseCpuListOffset, &replacementPalette,
                sizeof(replacementPalette));
+        ResolvePoseEvents();
+        const PoseOverrideFn overrideEvent =
+            g_poseOverrideEvent.load(std::memory_order_acquire);
+        if (overrideEvent != nullptr) {
+            // The rows UploadJoints copies: the padded count (multiple of 8).
+            std::uint32_t packedPaddedJointCount = 0;
+            memcpy(&packedPaddedJointCount, bytes + kSkinnedPosePaddedCountOffset,
+                   sizeof(packedPaddedJointCount));
+            const std::uint32_t flags =
+                (prepared.firstPerson ? kPoseOverrideFirstPerson : 0U) |
+                (prepared.cinematic ? kPoseOverrideCinematic : 0U);
+            overrideEvent(renderModel, kPoseOverrideVersion, replacementPalette,
+                          packedPaddedJointCount & 0x00FFFFFFU,
+                          static_cast<std::uint32_t>(sizeof(d2_pose::JointMatrix)), flags);
+        }
         unsigned char savedUploadFlags = 0;
         signed char savedPending = 0;
         memcpy(&savedUploadFlags, bytes + kSkinnedPoseUploadFlagsOffset,
@@ -4202,6 +4256,9 @@ std::uint64_t HookSkinnedPoseUploadBody(
         }
         memcpy(bytes + kSkinnedPoseCpuListOffset, &sourcePalette,
                sizeof(sourcePalette));
+        if (overrideEvent != nullptr) {
+            g_poseRestoreEvent.load(std::memory_order_acquire)(renderModel);
+        }
         NoteUploadedPalette(renderModel, interpolatedPalette.data(),
                             SkinnedPoseUploaded(result), true);
 
