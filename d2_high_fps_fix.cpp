@@ -11930,9 +11930,13 @@ void BuildRenderWorldExport(void* world, bool worldRestarted, const Presentation
         world == nullptr || world != ReadGameRenderWorld()) {
         return;
     }
+    // A world with no models yet (just created, or emptied) is still the live
+    // world: publish it with zero models so the snapshot never keeps a freed
+    // world's pointer or a stale worldFreeSerial until the first model arrives.
     SourceWorldView view{};
     if (!ResolveSourceWorldView(world, view)) {
-        return;
+        view = SourceWorldView{};
+        view.world = world;
     }
     const std::uint64_t buildStart = ReadPerformanceCounter();
     D2_ZONE_BEGIN(zSlots, "export: slots");
